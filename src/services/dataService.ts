@@ -68,7 +68,7 @@ export const DEFAULT_SETTINGS: SystemSettings = {
   passingScore: 70,
   crossStudentBalancing: true
 };
-import { db, auth } from '../firebase/firebase';
+import { db, auth, checkFirestoreServiceAvailability } from '../firebase/firebase';
 import { ADMIN_UID } from '../firebase/config';
 import {
   collection,
@@ -1919,38 +1919,68 @@ class DataService {
       return age < 60000;
     });
 
+    let serverFetchOk = false;
+    const serverPromise = (async (): Promise<TaskSubmission[]> => {
+      try {
+        const url = userId
+          ? `/api/submissions?userId=${encodeURIComponent(userId)}`
+          : '/api/submissions';
+        const res = await fetchWithTimeout(url, { cache: 'no-store' }, 3000);
+        if (res.ok) {
+          const data = await res.json();
+          serverFetchOk = true;
+          const rawList = Array.isArray(data?.submissions) ? data.submissions : [];
+          return rawList.map((item: any) =>
+            this.normalizeSubmission(item, item?.id || item?.submissionId)
+          );
+        }
+      } catch {
+        // Express backend temporarily unreachable
+      }
+      return [];
+    })();
+
     let firestoreFetchOk = false;
     const firestorePromise = (async (): Promise<TaskSubmission[]> => {
+      const availability = await checkFirestoreServiceAvailability();
+      if (!availability.available) {
+        return [];
+      }
       try {
         const ref = collection(db, 'submissions');
         const q = userId ? query(ref, where('userId', '==', userId)) : ref;
-        const snap = await withTimeout(getDocs(q), 8000);
+        const snap = await withTimeout(getDocs(q), 6500);
         firestoreFetchOk = true;
-        if (!userId && typeof window !== 'undefined') {
-          window.dispatchEvent(new CustomEvent('virintern_submissions_loaded'));
-        }
         const list: TaskSubmission[] = [];
         snap.forEach(d => list.push(this.normalizeSubmission(d.data(), d.id)));
         return list;
       } catch (error: any) {
-        console.error('Unable to load submissions from Firestore. Check admin access and Firestore rules:', error);
-        if (!userId && typeof window !== 'undefined') {
+        const errCode = error?.code || (error?.message === 'timeout' ? 'timeout' : 'unknown');
+        console.warn('Firestore submissions query skipped/fallback:', {
+          code: errCode,
+          message: error?.message || String(error),
+        });
+        if (!userId && typeof window !== 'undefined' && !serverFetchOk) {
           window.dispatchEvent(new CustomEvent('virintern_submissions_load_error', {
-            detail: { code: error?.code || 'unknown', message: error?.message || 'Unknown Firestore error' }
+            detail: { code: errCode, message: error?.message || 'Unknown Firestore error' }
           }));
         }
         return [];
       }
     })();
 
-    const firestoreSubs = await firestorePromise;
-    // Firestore is the source of truth. Use local cache only as an offline fallback;
-    // merge very recent optimistic submissions while a write is propagating.
-    const merged = firestoreFetchOk
-      ? this.mergeSubmissionsList(firestoreSubs, recentLocal)
+    const [serverSubs, firestoreSubs] = await Promise.all([serverPromise, firestorePromise]);
+
+    if (!userId && (firestoreFetchOk || serverFetchOk) && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('virintern_submissions_loaded'));
+    }
+
+    const hasAuthoritativeSource = firestoreFetchOk || serverFetchOk;
+    const merged = hasAuthoritativeSource
+      ? this.mergeSubmissionsList(firestoreSubs, serverSubs, recentLocal)
       : this.mergeSubmissionsList(cachedLocal);
 
-    if (firestoreFetchOk || merged.length > 0) {
+    if (hasAuthoritativeSource || merged.length > 0) {
       this.setLocal(localKey, merged);
       this.emit(localKey, merged);
     }
@@ -2092,163 +2122,217 @@ class DataService {
     let targetSubId = subId;
     let targetRef = subRef;
 
-    console.info('[SUBMISSION] Firestore write started', {
-      path: `submissions/${targetSubId}`,
-      taskNumber: taskNum,
-      uid: currentUid,
-    });
-
+    const fsAvailability = await checkFirestoreServiceAvailability();
     let savedInFirestore = false;
+    let savedViaBackend = false;
     let lastError: any = null;
-    const maxAttempts = 2;
 
-    for (let attemptIdx = 0; attemptIdx < maxAttempts; attemptIdx++) {
-      let currentOp: 'getDoc' | 'setDoc' | 'updateDoc' = 'getDoc';
-      try {
-        let existingSnap: Awaited<ReturnType<typeof getDoc>> | null = null;
+    if (!fsAvailability.available && fsAvailability.reason === 'service-disabled') {
+      // Cloud Firestore API is not enabled on the Firebase project yet;
+      // persist directly to the live VirIntern server database (/api/submissions) instead of stalling on offline Firestore queues.
+      console.warn('[SUBMISSION] Cloud Firestore service unavailable on project; persisting via VirIntern backend API', {
+        path: `submissions/${targetSubId}`,
+        taskNumber: taskNum,
+      });
+      const backendPayload = buildPayload(allowedCreateFields, {
+        id: targetSubId,
+        submissionId: targetSubId,
+        status: 'submitted',
+        isManuallyVerified: false,
+        submittedAt: nowIso,
+        updatedAt: nowIso,
+      });
+      const res = await fetchWithTimeout(
+        '/api/submissions',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(backendPayload),
+        },
+        6000
+      );
+      const resJson = await res.json().catch(() => ({}));
+      if (!res.ok || !resJson?.success) {
+        if (res.status === 409) {
+          const approvedErr = new Error(
+            resJson?.error || `Task ${taskNum} has already been approved.`
+          ) as Error & { code?: string };
+          approvedErr.code = 'already-approved';
+          throw approvedErr;
+        }
+        throw new Error(
+          resJson?.error || 'Your submission could not be saved to the VirIntern database server.'
+        );
+      }
+      if (resJson.submission) {
+        Object.assign(newSub, this.normalizeSubmission(resJson.submission, targetSubId));
+      }
+      savedViaBackend = true;
+    } else {
+      console.info('[SUBMISSION] Firestore write started', {
+        path: `submissions/${targetSubId}`,
+        taskNumber: taskNum,
+        uid: currentUid,
+      });
+
+      const maxAttempts = 2;
+
+      for (let attemptIdx = 0; attemptIdx < maxAttempts; attemptIdx++) {
+        let currentOp: 'getDocFromServer' | 'setDoc' | 'updateDoc' = 'getDocFromServer';
         try {
-          existingSnap = await withTimeout(getDocFromServer(targetRef), 5000);
-        } catch (readErr: any) {
-          const readCode = readErr?.code || (readErr?.message === 'timeout' ? 'timeout' : 'unknown');
-          if (readCode === 'permission-denied' || readCode === 'unauthenticated') {
-            throw readErr;
-          }
-          // Fall back to standard getDoc if getDocFromServer hits transient network
-          existingSnap = await withTimeout(getDoc(targetRef), 4000).catch(() => null);
-        }
-
-        if (existingSnap && existingSnap.exists()) {
-          const remoteData = existingSnap.data() as Record<string, any>;
-          if (remoteData?.status === 'approved' || remoteData?.status === 'passed') {
-            const approvedErr = new Error(
-              `Task ${taskNum} has already been approved and cannot be overwritten.`
-            ) as Error & { code?: string };
-            approvedErr.code = 'already-approved';
-            throw approvedErr;
-          }
-
-          const hasLegacyDisallowedKeys = Object.keys(remoteData || {}).some(
-            (k) => !validRuleSubmissionKeys.has(k)
-          );
-
-          if (hasLegacyDisallowedKeys) {
-            // Existing legacy doc contains keys rejected by strict firestore.rules isValidSubmission;
-            // write to a clean deterministic document ID instead so update rules are not violated.
-            const fallbackDeterministicId = this.buildIdempotentSubmissionId(
-              submission.userId,
-              submission.domainId,
-              taskNum
-            );
-            const cleanId =
-              fallbackDeterministicId !== targetSubId
-                ? fallbackDeterministicId
-                : `${targetSubId}_v${Math.max(2, Number(remoteData?.attemptNumber || 1) + 1)}`.slice(0, 128);
-            const cleanRef = safeDoc('submissions', cleanId);
-            if (cleanRef) {
-              targetSubId = cleanId;
-              targetRef = cleanRef;
-              newSub.id = cleanId;
-              newSub.submissionId = cleanId;
-              newSub.attemptNumber = Math.max(
-                Number(newSub.attemptNumber || 1),
-                Number(remoteData?.attemptNumber || 0) + 1
-              );
-              currentOp = 'setDoc';
-              const createPayload = buildPayload(allowedCreateFields, {
-                id: cleanId,
-                submissionId: cleanId,
-                attemptNumber: newSub.attemptNumber,
-                status: 'submitted',
-                isManuallyVerified: false,
-                submittedAt: nowIso,
-                updatedAt: nowIso,
-              });
-              await withTimeout(setDoc(targetRef, createPayload), 10000);
-              savedInFirestore = true;
-              break;
-            }
-          }
-
-          const nextAttempt = Math.max(
-            Number(newSub.attemptNumber || 1),
-            Number(remoteData?.attemptNumber || 0) + 1
-          );
-          newSub.attemptNumber = nextAttempt;
-          currentOp = 'updateDoc';
-          const updatePayload = buildPayload(allowedUpdateFields, {
-            attemptNumber: nextAttempt,
-            status: 'submitted',
-            submittedAt: nowIso,
-            updatedAt: nowIso,
-          });
-          await withTimeout(updateDoc(targetRef, updatePayload), 10000);
-        } else {
-          currentOp = 'setDoc';
-          const createPayload = buildPayload(allowedCreateFields, {
-            id: targetSubId,
-            submissionId: targetSubId,
-            status: 'submitted',
-            isManuallyVerified: false,
-            submittedAt: nowIso,
-            updatedAt: nowIso,
-          });
-          await withTimeout(setDoc(targetRef, createPayload), 10000);
-        }
-
-        savedInFirestore = true;
-        break;
-      } catch (err: any) {
-        lastError = err;
-        const errCode = String(err?.code || (err?.message === 'timeout' ? 'timeout' : 'unknown'));
-        console.error('[SUBMISSION] Firestore write error', {
-          operation: currentOp,
-          code: errCode,
-          path: `submissions/${targetSubId}`,
-          attempt: attemptIdx + 1,
-          message: err?.message || String(err),
-        });
-
-        const isNonRetryable = [
-          'permission-denied',
-          'unauthenticated',
-          'invalid-argument',
-          'failed-precondition',
-          'already-approved',
-        ].includes(errCode);
-
-        if (isNonRetryable) {
-          break;
-        }
-
-        // If client timed out or lost connection mid-flight, verify whether the write actually succeeded on server
-        if (errCode === 'timeout' || errCode === 'deadline-exceeded' || errCode === 'unavailable') {
+          let existingSnap: Awaited<ReturnType<typeof getDoc>> | null = null;
           try {
-            const verifySnap = await withTimeout(getDocFromServer(targetRef), 4500);
-            if (verifySnap.exists()) {
-              const verifiedData = verifySnap.data() as Record<string, any>;
-              if (
-                verifiedData.submittedAt === nowIso ||
-                verifiedData.updatedAt === nowIso
-              ) {
-                console.info('[SUBMISSION] Post-timeout server check confirmed write succeeded', {
-                  path: `submissions/${targetSubId}`,
+            existingSnap = await withTimeout(getDocFromServer(targetRef), 5000);
+          } catch (readErr: any) {
+            const readCode = String(
+              readErr?.code || (readErr?.message === 'timeout' ? 'timeout' : 'unknown')
+            );
+            const isOfflineErr =
+              readCode === 'unavailable' ||
+              readCode === 'timeout' ||
+              String(readErr?.message || '').includes('offline');
+            // Never read uncommitted memoryLocalCache writes via getDoc() when server is offline;
+            // propagate offline/timeout so we don't mistakenly treat an uncommitted write as existing.
+            if (
+              readCode === 'permission-denied' ||
+              readCode === 'unauthenticated' ||
+              isOfflineErr
+            ) {
+              throw readErr;
+            }
+            existingSnap = null;
+          }
+
+          if (existingSnap && existingSnap.exists()) {
+            const remoteData = existingSnap.data() as Record<string, any>;
+            if (remoteData?.status === 'approved' || remoteData?.status === 'passed') {
+              const approvedErr = new Error(
+                `Task ${taskNum} has already been approved and cannot be overwritten.`
+              ) as Error & { code?: string };
+              approvedErr.code = 'already-approved';
+              throw approvedErr;
+            }
+
+            const hasLegacyDisallowedKeys = Object.keys(remoteData || {}).some(
+              (k) => !validRuleSubmissionKeys.has(k)
+            );
+
+            if (hasLegacyDisallowedKeys) {
+              const fallbackDeterministicId = this.buildIdempotentSubmissionId(
+                submission.userId,
+                submission.domainId,
+                taskNum
+              );
+              const cleanId =
+                fallbackDeterministicId !== targetSubId
+                  ? fallbackDeterministicId
+                  : `${targetSubId}_v${Math.max(2, Number(remoteData?.attemptNumber || 1) + 1)}`.slice(0, 128);
+              const cleanRef = safeDoc('submissions', cleanId);
+              if (cleanRef) {
+                targetSubId = cleanId;
+                targetRef = cleanRef;
+                newSub.id = cleanId;
+                newSub.submissionId = cleanId;
+                newSub.attemptNumber = Math.max(
+                  Number(newSub.attemptNumber || 1),
+                  Number(remoteData?.attemptNumber || 0) + 1
+                );
+                currentOp = 'setDoc';
+                const createPayload = buildPayload(allowedCreateFields, {
+                  id: cleanId,
+                  submissionId: cleanId,
+                  attemptNumber: newSub.attemptNumber,
+                  status: 'submitted',
+                  isManuallyVerified: false,
+                  submittedAt: nowIso,
+                  updatedAt: nowIso,
                 });
+                await withTimeout(setDoc(targetRef, createPayload), 10000);
                 savedInFirestore = true;
                 break;
               }
             }
-          } catch {
-            // Continue to retry if verify check also fails
-          }
-        }
 
-        if (attemptIdx + 1 < maxAttempts) {
-          await new Promise((resolve) => setTimeout(resolve, 600));
+            const nextAttempt = Math.max(
+              Number(newSub.attemptNumber || 1),
+              Number(remoteData?.attemptNumber || 0) + 1
+            );
+            newSub.attemptNumber = nextAttempt;
+            currentOp = 'updateDoc';
+            const updatePayload = buildPayload(allowedUpdateFields, {
+              attemptNumber: nextAttempt,
+              status: 'submitted',
+              submittedAt: nowIso,
+              updatedAt: nowIso,
+            });
+            await withTimeout(updateDoc(targetRef, updatePayload), 10000);
+          } else {
+            currentOp = 'setDoc';
+            const createPayload = buildPayload(allowedCreateFields, {
+              id: targetSubId,
+              submissionId: targetSubId,
+              status: 'submitted',
+              isManuallyVerified: false,
+              submittedAt: nowIso,
+              updatedAt: nowIso,
+            });
+            await withTimeout(setDoc(targetRef, createPayload), 10000);
+          }
+
+          savedInFirestore = true;
+          break;
+        } catch (err: any) {
+          lastError = err;
+          const errCode = String(err?.code || (err?.message === 'timeout' ? 'timeout' : 'unknown'));
+          console.warn('[SUBMISSION] Firestore write attempt failed', {
+            operation: currentOp,
+            code: errCode,
+            path: `submissions/${targetSubId}`,
+            attempt: attemptIdx + 1,
+            message: err?.message || String(err),
+          });
+
+          const isNonRetryable = [
+            'permission-denied',
+            'unauthenticated',
+            'invalid-argument',
+            'failed-precondition',
+            'already-approved',
+          ].includes(errCode);
+
+          if (isNonRetryable) {
+            break;
+          }
+
+          if (errCode === 'timeout' || errCode === 'deadline-exceeded' || errCode === 'unavailable') {
+            try {
+              const verifySnap = await withTimeout(getDocFromServer(targetRef), 4500);
+              if (verifySnap.exists()) {
+                const verifiedData = verifySnap.data() as Record<string, any>;
+                if (
+                  verifiedData.submittedAt === nowIso ||
+                  verifiedData.updatedAt === nowIso
+                ) {
+                  console.info('[SUBMISSION] Post-timeout server check confirmed write succeeded', {
+                    path: `submissions/${targetSubId}`,
+                  });
+                  savedInFirestore = true;
+                  break;
+                }
+              }
+            } catch {
+              // Continue to retry if verify check also fails
+            }
+          }
+
+          if (attemptIdx + 1 < maxAttempts) {
+            await new Promise((resolve) => setTimeout(resolve, 600));
+          }
         }
       }
     }
 
-    if (!savedInFirestore) {
+    if (!savedInFirestore && !savedViaBackend) {
       const code = String(
         lastError?.code || (lastError?.message === 'timeout' ? 'timeout' : 'unknown')
       );
@@ -2286,11 +2370,12 @@ class DataService {
       path: `submissions/${targetSubId}`,
       taskNumber: taskNum,
       attemptNumber: newSub.attemptNumber || 1,
+      storage: savedInFirestore ? 'firestore+server' : 'server',
     });
 
     const authoritativeSub: TaskSubmission = newSub;
 
-    // Persist confirmed submission to local caches only AFTER Firestore acknowledges the write
+    // Persist confirmed submission to local caches only AFTER database acknowledges the write
     const userSubs = this.getLocal<TaskSubmission[]>(`submissions_${authoritativeSub.userId}`, []);
     const filteredUserSubs = userSubs.filter(
       (s) =>
@@ -2327,7 +2412,20 @@ class DataService {
     filteredAll.unshift(authoritativeSub);
     this.setLocal('submissions', filteredAll);
 
-    // Optional non-blocking sync to local Express mirror (never blocks or fails Firestore-confirmed submission)
+    if (savedInFirestore) {
+      // Mirror Firestore-confirmed submission to Express server store
+      fetchWithTimeout(
+        '/api/submissions',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(authoritativeSub),
+        },
+        2500
+      ).catch(() => {});
+    }
+
+    // Optional non-blocking evaluation sync
     fetchWithTimeout(
       '/api/evaluations/submit-and-evaluate',
       {
@@ -2947,34 +3045,40 @@ class DataService {
 
     syncAll();
 
-    // Real-time Firestore listener so student submissions appear instantly in Admin Portal across any tab/instance
+    // Real-time Firestore listener when Cloud Firestore API is available
     let unsubFirestore: (() => void) | null = null;
-    try {
-      const subCollection = collection(db, 'submissions');
-      const q = userId ? query(subCollection, where('userId', '==', userId)) : subCollection;
-      unsubFirestore = onSnapshot(q, (snap) => {
-        if (disposed) return;
-        const fsSubs: TaskSubmission[] = [];
-        snap.forEach(d => fsSubs.push(this.normalizeSubmission(d.data(), d.id)));
-        if (!userId && typeof window !== 'undefined') {
-          window.dispatchEvent(new CustomEvent('virintern_submissions_loaded'));
-        }
-        lastFirestoreSubs = fsSubs;
-        const localSubs = getFiltered();
-        const merged = this.mergeSubmissionsList(localSubs, fsSubs);
-        const channelKey = userId ? `submissions_${userId}` : 'submissions';
-        this.setLocal(channelKey, merged);
-        callback(merged);
-
-      }, (err) => {
-        console.error('Firestore submissions listener failed:', err?.code || err?.message || err);
-        if (!userId && typeof window !== 'undefined') {
-          window.dispatchEvent(new CustomEvent('virintern_submissions_load_error', {
-            detail: { code: err?.code || 'unknown', message: err?.message || 'Unknown Firestore listener error' }
-          }));
-        }
-      });
-    } catch {}
+    checkFirestoreServiceAvailability()
+      .then((availability) => {
+        if (disposed || !availability.available) return;
+        try {
+          const subCollection = collection(db, 'submissions');
+          const q = userId ? query(subCollection, where('userId', '==', userId)) : subCollection;
+          unsubFirestore = onSnapshot(
+            q,
+            (snap) => {
+              if (disposed) return;
+              const fsSubs: TaskSubmission[] = [];
+              snap.forEach((d) => fsSubs.push(this.normalizeSubmission(d.data(), d.id)));
+              if (!userId && typeof window !== 'undefined') {
+                window.dispatchEvent(new CustomEvent('virintern_submissions_loaded'));
+              }
+              lastFirestoreSubs = fsSubs;
+              const localSubs = getFiltered();
+              const merged = this.mergeSubmissionsList(localSubs, fsSubs);
+              const channelKey = userId ? `submissions_${userId}` : 'submissions';
+              this.setLocal(channelKey, merged);
+              callback(merged);
+            },
+            (err) => {
+              console.warn(
+                'Firestore submissions listener fallback:',
+                err?.code || err?.message || err
+              );
+            }
+          );
+        } catch {}
+      })
+      .catch(() => {});
 
     const channel = userId ? `submissions_${userId}` : 'submissions';
     const unsubLocal = this.on(channel, (data) => {

@@ -1246,9 +1246,19 @@ app.post('/api/submissions', (req, res) => {
       }
     }
 
+    if (existing && (existing.status === 'approved' || existing.status === 'passed')) {
+      return res.status(409).json({
+        error: `Task ${existing.taskNumber || submission.taskNumber || ''} has already been approved and cannot be overwritten.`,
+      });
+    }
+
     const storedUser = usersStore.get(String(submission.userId));
     const resolvedName = (submission.userName && submission.userName !== 'Intern' ? submission.userName : '') || existing?.userName || storedUser?.name || 'Intern';
     const resolvedEmail = submission.userEmail || existing?.userEmail || storedUser?.email || '';
+    const isResubmitting = Boolean(existing && (!submission.status || submission.status === 'submitted' || submission.status === 'pending_review'));
+    const nextAttempt = existing
+      ? Math.max(Number(submission.attemptNumber || 1), Number(existing.attemptNumber || 0) + 1)
+      : Number(submission.attemptNumber || 1);
     const subItem: any = {
       ...(existing || {}),
       ...submission,
@@ -1257,9 +1267,11 @@ app.post('/api/submissions', (req, res) => {
       userName: resolvedName,
       userEmail: resolvedEmail,
       taskNumber: Number(submission.taskNumber || existing?.taskNumber || 1),
-      status: existing?.isManuallyVerified ? existing.status : (submission.status || 'submitted'),
+      attemptNumber: nextAttempt,
+      status: isResubmitting ? (submission.status || 'submitted') : (submission.status || existing?.status || 'submitted'),
       submittedAt: submission.submittedAt || existing?.submittedAt || new Date().toISOString(),
-      isManuallyVerified: existing?.isManuallyVerified ?? (typeof submission.isManuallyVerified === 'boolean' ? submission.isManuallyVerified : false)
+      updatedAt: submission.updatedAt || new Date().toISOString(),
+      isManuallyVerified: isResubmitting ? false : (existing?.isManuallyVerified ?? (typeof submission.isManuallyVerified === 'boolean' ? submission.isManuallyVerified : false))
     };
     submissionsStore.set(submissionId, subItem);
     saveJsonFile('submissions.json', Object.fromEntries(submissionsStore));

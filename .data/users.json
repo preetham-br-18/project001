@@ -1,0 +1,39 @@
+{
+  "5zMyE0jJrHM55OVfCYCShOOS1hx1": {
+    "uid": "5zMyE0jJrHM55OVfCYCShOOS1hx1",
+    "name": "preethamirl",
+    "email": "preethamirl@gmail.com",
+    "role": "admin",
+    "referralCode": "VIR7034",
+    "internshipStatus": "none",
+    "progress": 0,
+    "agreementAccepted": false,
+    "hasPaidPackage": false,
+    "isSuspended": false,
+    "consentShareProfile": true,
+    "consentShareResume": true,
+    "createdAt": "2026-12-02T13:39:15.507Z",
+    "updatedAt": "2026-12-02T13:39:20.757Z"
+  },
+  "49LGtmrv6XWOvfl1FqZB2IJTuYP2": {
+    "uid": "49LGtmrv6XWOvfl1FqZB2IJTuYP2",
+    "name": "Abcd",
+    "email": "abcc@gmail.com",
+    "role": "student",
+    "referralCode": "VIR3877",
+    "internshipStatus": "active",
+    "progress": 0,
+    "agreementAccepted": true,
+    "hasPaidPackage": false,
+    "isSuspended": false,
+    "consentShareProfile": true,
+    "consentShareResume": true,
+    "createdAt": "2026-12-02T15:03:36.326Z",
+    "updatedAt": "2026-12-02T15:04:00.185Z",
+    "agreementAcceptedAt": "2026-12-02T15:03:47.723Z",
+    "agreementVersion": "v1.0-2026",
+    "internshipEndDate": "2027-01-01T15:04:00.184Z",
+    "internshipStartDate": "2026-12-02T15:04:00.184Z",
+    "selectedDomain": "Artificial Intelligence and Machine Learning"
+  }
+}
