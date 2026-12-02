@@ -9,7 +9,7 @@
 
 ## Deploy
 1. Extract this ZIP and deploy the project to Vercel from the updated source.
-2. Confirm Vercel environment variables point to Firebase project `virintern-daa89`.
+2. Confirm Vercel environment variables point to Firebase project `virintern-a327c`.
 3. Publish the project's `firestore.rules` to Firebase Console > Firestore Database > Rules.
 4. Sign out and sign in again before testing.
 5. Submit one test task, then verify a document appears in Firestore > `submissions` before testing the Admin Verification Queue.

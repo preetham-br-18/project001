@@ -12,7 +12,7 @@
 
 ### 1. Deploy Firestore rules
 
-In Firebase Console, open project `virintern-daa89` → Firestore Database → Rules. Publish the `firestore.rules` file included in this project ZIP. Do not change Realtime Database rules as part of this fix.
+In Firebase Console, open project `virintern-a327c` → Firestore Database → Rules. Publish the `firestore.rules` file included in this project ZIP. Do not change Realtime Database rules as part of this fix.
 
 ### 2. Check the admin account
 
@@ -33,7 +33,7 @@ Push the extracted project to the connected Git repository or upload it through 
 
 ## If the queue still does not load
 
-The Admin Portal now displays the Firestore error. If it says `permission-denied`, verify that the correct rules were published to project `virintern-daa89` and that the signed-in admin UID/email satisfies the admin condition. If it reports a different error, use the exact message to diagnose the next issue.
+The Admin Portal now displays the Firestore error. If it says `permission-denied`, verify that the correct rules were published to project `virintern-a327c` and that the signed-in admin UID/email satisfies the admin condition. If it reports a different error, use the exact message to diagnose the next issue.
 
 ## Security action required
 

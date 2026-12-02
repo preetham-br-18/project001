@@ -277,9 +277,27 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           await dataService.saveUser(resolvedProfile);
         }
 
+        let effectiveAdminDoc: AdminUserRecord | null = adminDoc;
+        if (isBootstrapAdmin && !effectiveAdminDoc) {
+          const bootstrapAdminRecord: AdminUserRecord = {
+            uid,
+            email: email || 'preethamirl@gmail.com',
+            name: resolvedProfile.name || 'VirIntern Administrator',
+            role: 'super_admin',
+            status: 'active',
+            active: true,
+            permissions: FULL_ADMIN_PERMISSIONS,
+            grantedBy: uid,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          };
+          effectiveAdminDoc = bootstrapAdminRecord;
+          void dataService.saveAdminUserRecord(bootstrapAdminRecord).catch(() => {});
+        }
+
         if (mountedRef.current) {
           setFirebaseUser(fbUser);
-          setAdminRecord(adminDoc);
+          setAdminRecord(effectiveAdminDoc);
           setAuthError(null);
           persistSessionUser(resolvedProfile);
         }

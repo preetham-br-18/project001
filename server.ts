@@ -318,11 +318,12 @@ function broadcastEvent(eventType: string, data: any) {
 }
 
 const ADMIN_UID = 'fEzJGHdgeASWWwE86wkUqhJ2Vs92';
+const ADMIN_UIDS = [ADMIN_UID, '5zMyE0jJrHM55OVfCYCShOOS1hx1'];
 const DEFAULT_ADMIN_EMAIL = 'preethamirl@gmail.com';
 const ADMIN_EMAILS = ['preethamirl@gmail.com', 'preethu1845@gmail.com'];
 
 function isServerAuthorizedAdmin(uid?: string | null, email?: string | null): boolean {
-  if (uid && uid === ADMIN_UID) return true;
+  if (uid && ADMIN_UIDS.includes(uid)) return true;
   if (email) {
     const clean = email.toLowerCase().trim();
     if (ADMIN_EMAILS.some(e => e.toLowerCase() === clean)) return true;

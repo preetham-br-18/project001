@@ -18,45 +18,71 @@ const appletConfig: AppletFirebaseConfig =
 
 export const EXPECTED_FIREBASE_PROJECT_ID = 'virintern-a327c';
 
-const VERIFIED_A327C_API_KEY = 'AIzaSyCCXAqn57Z7XIWkQi5Dh4sCCqQE6V7CLCM';
+const VERIFIED_A327C_CONFIG = {
+  apiKey: 'AIzaSyCCXAqn57Z7XIWkQi5Dh4sCCqQE6V7CLCM',
+  authDomain: 'virintern-a327c.firebaseapp.com',
+  projectId: 'virintern-a327c',
+  storageBucket: 'virintern-a327c.firebasestorage.app',
+  messagingSenderId: '603031513869',
+  appId: '1:603031513869:web:b1bb16c6475375a7d4de44',
+  measurementId: 'G-NBHYZHY385',
+} as const;
+
 const MISTYPED_ENV_API_KEY = 'AIzaSyCCXAqn57Z7ZXIWkQi5Dh4sCCqQE6V7CLCM';
 
 const cleanConfigValue = (val?: string): string => (val || '').replace(/\s+/g, '').trim();
 
+const envProjectId = cleanConfigValue(import.meta.env.VITE_FIREBASE_PROJECT_ID);
+const appletProjectId = cleanConfigValue(appletConfig.projectId);
+const hasProjectMismatch = Boolean(envProjectId && envProjectId !== EXPECTED_FIREBASE_PROJECT_ID);
+
+if (hasProjectMismatch && typeof console !== 'undefined') {
+  console.error(
+    `[FIREBASE] Ignoring mismatched VITE_FIREBASE_PROJECT_ID="${envProjectId}". Enforcing exclusive connection to "${EXPECTED_FIREBASE_PROJECT_ID}".`
+  );
+}
+
 const rawEnvApiKey = cleanConfigValue(import.meta.env.VITE_FIREBASE_API_KEY);
 const resolvedApiKey =
-  rawEnvApiKey && rawEnvApiKey !== MISTYPED_ENV_API_KEY
+  !hasProjectMismatch && rawEnvApiKey && rawEnvApiKey !== MISTYPED_ENV_API_KEY
     ? rawEnvApiKey
-    : cleanConfigValue(appletConfig.apiKey) || VERIFIED_A327C_API_KEY;
+    : (appletProjectId === EXPECTED_FIREBASE_PROJECT_ID && cleanConfigValue(appletConfig.apiKey)) ||
+      VERIFIED_A327C_CONFIG.apiKey;
 
-const resolvedProjectId =
-  cleanConfigValue(import.meta.env.VITE_FIREBASE_PROJECT_ID) ||
-  cleanConfigValue(appletConfig.projectId) ||
-  EXPECTED_FIREBASE_PROJECT_ID;
+const envAuthDomain = cleanConfigValue(import.meta.env.VITE_FIREBASE_AUTH_DOMAIN);
+const envStorageBucket = cleanConfigValue(import.meta.env.VITE_FIREBASE_STORAGE_BUCKET);
+const envSenderId = cleanConfigValue(import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID);
+const envAppId = cleanConfigValue(import.meta.env.VITE_FIREBASE_APP_ID);
+const envMeasurementId = cleanConfigValue(import.meta.env.VITE_FIREBASE_MEASUREMENT_ID);
 
 export const firebaseConfig = {
   apiKey: resolvedApiKey,
   authDomain:
-    cleanConfigValue(import.meta.env.VITE_FIREBASE_AUTH_DOMAIN) ||
-    cleanConfigValue(appletConfig.authDomain) ||
-    `${resolvedProjectId}.firebaseapp.com`,
-  projectId: resolvedProjectId,
+    !hasProjectMismatch && envAuthDomain.startsWith(`${EXPECTED_FIREBASE_PROJECT_ID}.`)
+      ? envAuthDomain
+      : (appletProjectId === EXPECTED_FIREBASE_PROJECT_ID && cleanConfigValue(appletConfig.authDomain)) ||
+        VERIFIED_A327C_CONFIG.authDomain,
+  projectId: EXPECTED_FIREBASE_PROJECT_ID,
   storageBucket:
-    cleanConfigValue(import.meta.env.VITE_FIREBASE_STORAGE_BUCKET) ||
-    cleanConfigValue(appletConfig.storageBucket) ||
-    `${resolvedProjectId}.firebasestorage.app`,
+    !hasProjectMismatch && envStorageBucket.startsWith(`${EXPECTED_FIREBASE_PROJECT_ID}.`)
+      ? envStorageBucket
+      : (appletProjectId === EXPECTED_FIREBASE_PROJECT_ID && cleanConfigValue(appletConfig.storageBucket)) ||
+        VERIFIED_A327C_CONFIG.storageBucket,
   messagingSenderId:
-    cleanConfigValue(import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID) ||
-    cleanConfigValue(appletConfig.messagingSenderId) ||
-    '603031513869',
+    !hasProjectMismatch && envSenderId
+      ? envSenderId
+      : (appletProjectId === EXPECTED_FIREBASE_PROJECT_ID && cleanConfigValue(appletConfig.messagingSenderId)) ||
+        VERIFIED_A327C_CONFIG.messagingSenderId,
   appId:
-    cleanConfigValue(import.meta.env.VITE_FIREBASE_APP_ID) ||
-    cleanConfigValue(appletConfig.appId) ||
-    '1:603031513869:web:b1bb16c6475375a7d4de44',
+    !hasProjectMismatch && envAppId
+      ? envAppId
+      : (appletProjectId === EXPECTED_FIREBASE_PROJECT_ID && cleanConfigValue(appletConfig.appId)) ||
+        VERIFIED_A327C_CONFIG.appId,
   measurementId:
-    cleanConfigValue(import.meta.env.VITE_FIREBASE_MEASUREMENT_ID) ||
-    cleanConfigValue(appletConfig.measurementId) ||
-    'G-NBHYZHY385',
+    !hasProjectMismatch && envMeasurementId
+      ? envMeasurementId
+      : (appletProjectId === EXPECTED_FIREBASE_PROJECT_ID && cleanConfigValue(appletConfig.measurementId)) ||
+        VERIFIED_A327C_CONFIG.measurementId,
 };
 
 export const firestoreDatabaseId =
@@ -88,10 +114,12 @@ export const ADMIN_EMAILS = [
 
 export const DEFAULT_ADMIN_EMAIL = 'preethamirl@gmail.com';
 export const ADMIN_UID = 'fEzJGHdgeASWWwE86wkUqhJ2Vs92';
+export const SECONDARY_ADMIN_UID = '5zMyE0jJrHM55OVfCYCShOOS1hx1';
+export const ADMIN_UIDS = [ADMIN_UID, SECONDARY_ADMIN_UID] as const;
 
 export const isAuthorizedAdmin = (uid?: string | null, email?: string | null): boolean => {
-  // Authorized admin UID or any designated admin email
-  if (uid && uid === ADMIN_UID) return true;
+  // Authorized admin UIDs or any designated admin email
+  if (uid && ADMIN_UIDS.includes(uid as (typeof ADMIN_UIDS)[number])) return true;
   if (email) {
     const clean = email.toLowerCase().trim();
     if (ADMIN_EMAILS.some(e => e.toLowerCase() === clean)) {

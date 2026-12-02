@@ -45,12 +45,12 @@ service cloud.firestore {
     }
 
     // Authoritative Admin RBAC:
-    // 1. Primary bootstrap UID
+    // 1. Primary & delegated bootstrap Admin UIDs
     // 2. Verified bootstrap admin emails (must have email_verified == true)
     // 3. Active document in /adminUsers/{request.auth.uid}
     function isAdmin() {
       return isAuthenticated() && (
-        request.auth.uid == 'fEzJGHdgeASWWwE86wkUqhJ2Vs92' ||
+        request.auth.uid in ['fEzJGHdgeASWWwE86wkUqhJ2Vs92', '5zMyE0jJrHM55OVfCYCShOOS1hx1'] ||
         (
           request.auth.token.email_verified == true &&
           request.auth.token.email != null &&
@@ -171,9 +171,10 @@ service cloud.firestore {
     function isValidInternship(data) {
       return data.keys().hasAll(['userId', 'domainId', 'status', 'progress']) &&
         data.keys().hasOnly([
-          'id', 'userId', 'domainId', 'domainName', 'startDate', 'endDate',
-          'status', 'progress', 'currentTask', 'completedTasks',
-          'task1VerificationCompleted', 'capstoneSubmitted', 'capstoneId',
+          'id', 'userId', 'domainId', 'domainName', 'domainSlug', 'startDate', 'endDate',
+          'status', 'progress', 'currentTask', 'currentLevel', 'levelProgress',
+          'completedTasks', 'task1ProjectCompleted', 'task1VerificationCompleted',
+          'capstoneSubmitted', 'capstoneApproved', 'capstoneId',
           'certificateEligible', 'createdAt', 'updatedAt'
         ]) &&
         data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
@@ -184,6 +185,7 @@ service cloud.firestore {
         (!('completedTasks' in data) || (data.completedTasks is list && data.completedTasks.size() <= 10 && (data.completedTasks.size() == 0 || data.completedTasks[0] is number))) &&
         (!('task1VerificationCompleted' in data) || data.task1VerificationCompleted is bool) &&
         (!('capstoneSubmitted' in data) || data.capstoneSubmitted is bool) &&
+        (!('capstoneApproved' in data) || data.capstoneApproved is bool) &&
         (!('certificateEligible' in data) || data.certificateEligible is bool) &&
         (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 64)) &&
         (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
@@ -193,9 +195,10 @@ service cloud.firestore {
       return data.keys().hasAll(['certificateId', 'userId', 'studentName', 'type', 'status']) &&
         data.keys().hasOnly([
           'certificateId', 'userId', 'studentName', 'userEmail', 'domainId',
-          'internshipDomain', 'type', 'status', 'issuedAt', 'issuedDate',
-          'completionDate', 'duration', 'verificationCode', 'score', 'grade',
-          'mentorName', 'signedBy', 'createdAt', 'updatedAt'
+          'internshipDomain', 'internshipTitle', 'type', 'status', 'issuedAt',
+          'issuedDate', 'issueDate', 'startDate', 'completionDate', 'duration',
+          'verificationCode', 'score', 'grade', 'mentorName', 'signedBy',
+          'createdAt', 'updatedAt'
         ]) &&
         data.certificateId is string && data.certificateId == certId && data.certificateId.size() <= 128 &&
         data.userId is string && data.userId.size() <= 128 &&
@@ -325,9 +328,10 @@ service cloud.firestore {
     }
 
     match /capstones/{capstoneId} {
-      allow get: if isAuthenticated() && isValidId(capstoneId) && (isAdmin() || resource.data.userId == request.auth.uid);
-      allow list: if isAuthenticated() && (isAdmin() || resource.data.userId == request.auth.uid);
-      allow create, update: if isAuthenticated() && isValidId(capstoneId) && (isAdmin() || incoming().userId == request.auth.uid);
+      allow get: if isAuthenticated() && isValidId(capstoneId) && (isAdmin() || resource.data.userId == request.auth.uid || resource.data.studentId == request.auth.uid);
+      allow list: if isAuthenticated() && (isAdmin() || resource.data.userId == request.auth.uid || resource.data.studentId == request.auth.uid);
+      allow create: if isAuthenticated() && isValidId(capstoneId) && (isAdmin() || incoming().userId == request.auth.uid || incoming().studentId == request.auth.uid);
+      allow update: if isAuthenticated() && isValidId(capstoneId) && (isAdmin() || ((existing().userId == request.auth.uid || existing().studentId == request.auth.uid) && (incoming().userId == request.auth.uid || incoming().studentId == request.auth.uid)));
       allow delete: if isAdmin() && isValidId(capstoneId);
     }
 
@@ -461,9 +465,23 @@ service cloud.firestore {
     }
 
     match /referrals/{referralId} {
-      allow get: if isAuthenticated() && isValidId(referralId) && (isAdmin() || resource.data.referrerId == request.auth.uid || resource.data.referredUserId == request.auth.uid);
-      allow list: if isAuthenticated() && (isAdmin() || resource.data.referrerId == request.auth.uid);
-      allow create: if isAuthenticated() && isValidId(referralId) && (isAdmin() || incoming().referredUserId == request.auth.uid);
+      allow get: if isAuthenticated() && isValidId(referralId) && (
+        isAdmin() ||
+        resource.data.referrerId == request.auth.uid ||
+        resource.data.referrerUid == request.auth.uid ||
+        resource.data.referredUserId == request.auth.uid ||
+        resource.data.referredUid == request.auth.uid
+      );
+      allow list: if isAuthenticated() && (
+        isAdmin() ||
+        resource.data.referrerId == request.auth.uid ||
+        resource.data.referrerUid == request.auth.uid
+      );
+      allow create: if isAuthenticated() && isValidId(referralId) && (
+        isAdmin() ||
+        incoming().referredUserId == request.auth.uid ||
+        incoming().referredUid == request.auth.uid
+      );
       allow update, delete: if isAdmin() && isValidId(referralId);
     }
 

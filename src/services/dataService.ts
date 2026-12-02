@@ -69,7 +69,7 @@ export const DEFAULT_SETTINGS: SystemSettings = {
   crossStudentBalancing: true
 };
 import { db, auth, checkFirestoreServiceAvailability } from '../firebase/firebase';
-import { ADMIN_UID, firebaseConfig } from '../firebase/config';
+import { ADMIN_UID, firebaseConfig, isAuthorizedAdmin } from '../firebase/config';
 import {
   collection,
   doc,
@@ -2760,9 +2760,8 @@ class DataService {
   private isExcludedFromStudentLeaderboard(user?: Partial<UserProfile> | null, email?: string, uid?: string): boolean {
     if (user?.role === 'admin' || user?.role === 'company') return true;
     const targetUid = uid || user?.uid;
-    if (targetUid === 'fEzJGHdgeASWWwE86wkUqhJ2Vs92') return true;
     const cleanEmail = (email || user?.email || '').toLowerCase().trim();
-    if (cleanEmail === 'preethamirl@gmail.com' || cleanEmail === 'preethu1845@gmail.com') return true;
+    if (isAuthorizedAdmin(targetUid, cleanEmail)) return true;
     return false;
   }
 
@@ -3661,8 +3660,36 @@ class DataService {
           ? safeDoc('leaderboard', target.userId)
           : null;
 
+        const allowedSubmissionFsFields = [
+          'id', 'submissionId', 'assignmentId', 'userId', 'userEmail', 'userName',
+          'domainId', 'domainName', 'taskId', 'taskNumber', 'projectId', 'projectTitle',
+          'level', 'progressionLevel', 'version', 'attemptNumber', 'submissionType',
+          'content', 'githubUrl', 'projectUrl', 'fileUrls', 'evaluationId',
+          'isSuspicious', 'suspiciousReason', 'repositoryURL', 'driveURL', 'pdfUrl',
+          'imageUrl', 'demoURL', 'textResponse', 'codeSnippet', 'fileName',
+          'fileDataUri', 'fileType', 'notes', 'offerLetterFileName',
+          'offerLetterFileUrl', 'offerLetterVerified', 'youtubeSubscribeProof',
+          'youtubeProofText', 'youtubeSubscribedVerified', 'socialProofUrl',
+          'socialShareVerified', 'status', 'rubricScore', 'adminFeedback',
+          'rubricFeedback', 'decisionReason', 'reviewedBy', 'reviewedAt',
+          'verifiedByAdminName', 'verifiedByAdminId', 'isManuallyVerified',
+          'aiFeedback', 'submittedAt', 'updatedAt',
+        ];
+        const fsSubmissionPayload: Record<string, any> = {};
+        const subSource = {
+          ...target,
+          verifiedByAdminId: activeAdminUid,
+          verifiedByAdminName: reviewedBy,
+          updatedAt: nowIso,
+        } as Record<string, any>;
+        for (const key of allowedSubmissionFsFields) {
+          if (subSource[key] !== undefined) {
+            fsSubmissionPayload[key] = subSource[key];
+          }
+        }
+
         const writes: Promise<any>[] = [];
-        if (subRef) writes.push(setDoc(subRef, cleanFirestoreData(target), { merge: true }));
+        if (subRef) writes.push(setDoc(subRef, cleanFirestoreData(fsSubmissionPayload), { merge: true }));
         if (evalRef) writes.push(setDoc(evalRef, cleanFirestoreData(evalRecord), { merge: true }));
         if (internship && intRef) writes.push(setDoc(intRef, cleanFirestoreData(internship), { merge: true }));
         if (internship && intDomRef) writes.push(setDoc(intDomRef, cleanFirestoreData(internship), { merge: true }));

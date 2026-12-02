@@ -2,7 +2,7 @@
 
 **Firebase Project ID:** `virintern-a327c`  
 **Rules Engine:** Cloud Firestore Rules v2 (`rules_version = '2'`)  
-**Admin Identity Source of Truth:** Verified `/adminUsers/{uid}` (`active == true`), Firebase UID `'fEzJGHdgeASWWwE86wkUqhJ2Vs92'`, or verified token email (`request.auth.token.email_verified == true && request.auth.token.email.lower() in ['preethamirl@gmail.com', 'preethu1845@gmail.com']`) — **never** the user-editable `users/{uid}.role` field.
+**Admin Identity Source of Truth:** Verified `/adminUsers/{uid}` (`active == true`), Firebase UIDs `'fEzJGHdgeASWWwE86wkUqhJ2Vs92'` / `'5zMyE0jJrHM55OVfCYCShOOS1hx1'`, or verified token email (`request.auth.token.email_verified == true && request.auth.token.email.lower() in ['preethamirl@gmail.com', 'preethu1845@gmail.com']`) — **never** the user-editable `users/{uid}.role` field.
 
 ---
 
@@ -13,7 +13,7 @@
    - Unauthenticated landing/verification pages use Express `/api/*` endpoints (`/api/domains`, `/api/projects`, `/api/packages`, `/api/package-benefits`, `/api/leaderboard`, `/api/certificates/:certificateId`, `/api/settings`).
    - All direct Firestore reads require authenticated non-anonymous Firebase Auth (`isAuthenticated()`).
 3. **Verified Admin RBAC (`isAdmin()`):**
-   - Authoritative allowlist at `/adminUsers/{request.auth.uid}` where `active == true`, plus bootstrap verified identity checks (`request.auth.uid == 'fEzJGHdgeASWWwE86wkUqhJ2Vs92'`, or `email_verified == true` matching `'preethamirl@gmail.com'` / `'preethu1845@gmail.com'`).
+   - Authoritative allowlist at `/adminUsers/{request.auth.uid}` where `active == true`, plus bootstrap verified identity checks (`request.auth.uid in ['fEzJGHdgeASWWwE86wkUqhJ2Vs92', '5zMyE0jJrHM55OVfCYCShOOS1hx1']`, or `email_verified == true` matching `'preethamirl@gmail.com'` / `'preethu1845@gmail.com'`).
    - Unverified email tokens (`email_verified == false`) are NEVER treated as admins even if `email` matches.
 4. **Student Session Compatibility:** Students can sign in with Google (`email_verified == true`) or Email/Password (`AuthContext.tsx`). Requiring `isAuthenticated()` (`request.auth != null && request.auth.token.firebase.sign_in_provider != 'anonymous'`) secures every write/read without breaking existing student logins.
 5. **Submission & Verification Integrity:**
@@ -51,4 +51,4 @@
 | 11 | Any user (including Admin) | Update or delete an existing `auditLogs/{logId}` entry | **DENY** (`PERMISSION_DENIED`) |
 | 12 | Intern A (`student`) | ID poisoning (>128 chars or `/` / `..` chars) or shadow field injection | **DENY** (`PERMISSION_DENIED`) |
 | 13 | Intern A (`student`) | Valid sign-up `users/{internA}`, `e_agreements/{internA}`, start `internships/{internA}` at 0%, create/update pending `submissions/{subId}`, mark own notification `isRead: true` | **ALLOW** |
-| 14 | Verified Admin (`adminUsers/{uid}` or UID `fEzJGHdgeASWWwE86wkUqhJ2Vs92` or verified admin email) | List all users/submissions, approve submission & assign `rubricScore`, update `internships` progress, create `evaluations` & `leaderboard`, append `auditLogs`, manage `tasks`/`domains`/`adminUsers` | **ALLOW** |
+| 14 | Verified Admin (`adminUsers/{uid}` or UIDs `fEzJGHdgeASWWwE86wkUqhJ2Vs92` / `5zMyE0jJrHM55OVfCYCShOOS1hx1` or verified admin email) | List all users/submissions, approve submission & assign `rubricScore`, update `internships` progress, create `evaluations` & `leaderboard`, append `auditLogs`, manage `tasks`/`domains`/`adminUsers` | **ALLOW** |
