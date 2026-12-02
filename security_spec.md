@@ -1,6 +1,6 @@
 # VirIntern Firestore Security Specification (Phase 0 TDD Contract)
 
-**Firebase Project ID:** `virintern-daa89`  
+**Firebase Project ID:** `virintern-a327c`  
 **Rules Engine:** Cloud Firestore Rules v2 (`rules_version = '2'`)  
 **Admin Identity Source of Truth:** Verified `/adminUsers/{uid}` (`active == true`), Firebase UID `'fEzJGHdgeASWWwE86wkUqhJ2Vs92'`, or verified token email (`request.auth.token.email_verified == true && request.auth.token.email.lower() in ['preethamirl@gmail.com', 'preethu1845@gmail.com']`) — **never** the user-editable `users/{uid}.role` field.
 

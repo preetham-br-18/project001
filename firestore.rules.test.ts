@@ -18,7 +18,7 @@ import {
   setLogLevel,
 } from 'firebase/firestore';
 
-const PROJECT_ID = 'virintern-daa89';
+const PROJECT_ID = 'virintern-a327c';
 const ADMIN_UID = 'fEzJGHdgeASWWwE86wkUqhJ2Vs92';
 const ADMIN_ALT_UID = 'admin-allowlist-uid-2';
 const ADMIN_DELEGATED_UID = '5zMyE0jJrHM55OVfCYCShOOS1hx1';

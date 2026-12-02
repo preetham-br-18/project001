@@ -1,29 +1,78 @@
+interface AppletFirebaseConfig {
+  apiKey?: string;
+  authDomain?: string;
+  projectId?: string;
+  storageBucket?: string;
+  messagingSenderId?: string;
+  appId?: string;
+  measurementId?: string;
+  firestoreDatabaseId?: string;
+}
+
+const appletConfigModules = import.meta.glob<{ default: AppletFirebaseConfig }>(
+  '/firebase-applet-config.json',
+  { eager: true }
+);
+const appletConfig: AppletFirebaseConfig =
+  appletConfigModules['/firebase-applet-config.json']?.default || {};
+
+export const EXPECTED_FIREBASE_PROJECT_ID = 'virintern-a327c';
+
+const resolvedProjectId =
+  import.meta.env.VITE_FIREBASE_PROJECT_ID ||
+  appletConfig.projectId ||
+  EXPECTED_FIREBASE_PROJECT_ID;
+
 export const firebaseConfig = {
-  apiKey: import.meta.env.VITE_FIREBASE_API_KEY || "AIzaSyBpyARaUpuo1xVM0LUESV7gLsg0xdkmP-s",
-  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || "virintern-daa89.firebaseapp.com",
-  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID || "virintern-daa89",
-  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || "virintern-daa89.firebasestorage.app",
-  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || "798231047358",
-  appId: import.meta.env.VITE_FIREBASE_APP_ID || "1:798231047358:web:8295d39f9260f19d9d02ef",
-  measurementId: import.meta.env.VITE_FIREBASE_MEASUREMENT_ID || "G-HLQTJJR1DN"
+  apiKey: import.meta.env.VITE_FIREBASE_API_KEY || appletConfig.apiKey || '',
+  authDomain:
+    import.meta.env.VITE_FIREBASE_AUTH_DOMAIN ||
+    appletConfig.authDomain ||
+    `${resolvedProjectId}.firebaseapp.com`,
+  projectId: resolvedProjectId,
+  storageBucket:
+    import.meta.env.VITE_FIREBASE_STORAGE_BUCKET ||
+    appletConfig.storageBucket ||
+    `${resolvedProjectId}.firebasestorage.app`,
+  messagingSenderId:
+    import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID ||
+    appletConfig.messagingSenderId ||
+    '',
+  appId: import.meta.env.VITE_FIREBASE_APP_ID || appletConfig.appId || '',
+  measurementId:
+    import.meta.env.VITE_FIREBASE_MEASUREMENT_ID ||
+    appletConfig.measurementId ||
+    '',
 };
 
+export const firestoreDatabaseId =
+  import.meta.env.VITE_FIREBASE_DATABASE_ID ||
+  appletConfig.firestoreDatabaseId ||
+  undefined;
+
+export const isFirebaseConfigured = Boolean(
+  firebaseConfig.apiKey &&
+    firebaseConfig.authDomain &&
+    firebaseConfig.projectId &&
+    firebaseConfig.appId
+);
+
 export const YOUTUBE_CONFIG = {
-  apiKey: import.meta.env.VITE_YOUTUBE_API_KEY || "AIzaSyCMPkpZgelu7Fz0iEbRuvh0wBnvM7mKAkg",
-  clientId: import.meta.env.VITE_YOUTUBE_CLIENT_ID || "618723640587-stk6jd1mj942hilcet9ucgjs51s06tta.apps.googleusercontent.com",
-  channelId: import.meta.env.VITE_YOUTUBE_CHANNEL_ID || "UCsh6bRKoIQs0IO-o9EcOsmw",
-  channelHandle: "@virintern",
-  channelName: "VirIntern",
-  channelUrl: "https://youtube.com/@virintern?sub_confirmation=1"
+  apiKey: import.meta.env.VITE_YOUTUBE_API_KEY || '',
+  clientId: import.meta.env.VITE_YOUTUBE_CLIENT_ID || '',
+  channelId: import.meta.env.VITE_YOUTUBE_CHANNEL_ID || 'UCsh6bRKoIQs0IO-o9EcOsmw',
+  channelHandle: '@virintern',
+  channelName: 'VirIntern',
+  channelUrl: 'https://youtube.com/@virintern?sub_confirmation=1',
 };
 
 export const ADMIN_EMAILS = [
-  "preethamirl@gmail.com",
-  "preethu1845@gmail.com"
+  'preethamirl@gmail.com',
+  'preethu1845@gmail.com',
 ];
 
-export const DEFAULT_ADMIN_EMAIL = "preethamirl@gmail.com";
-export const ADMIN_UID = "fEzJGHdgeASWWwE86wkUqhJ2Vs92";
+export const DEFAULT_ADMIN_EMAIL = 'preethamirl@gmail.com';
+export const ADMIN_UID = 'fEzJGHdgeASWWwE86wkUqhJ2Vs92';
 
 export const isAuthorizedAdmin = (uid?: string | null, email?: string | null): boolean => {
   // Authorized admin UID or any designated admin email

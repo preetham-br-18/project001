@@ -3,13 +3,24 @@ import {
   onAuthStateChanged,
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
+  sendPasswordResetEmail,
   signInWithPopup,
+  signInWithRedirect,
+  getRedirectResult,
   signOut,
   updateProfile,
   User as FirebaseUser,
 } from 'firebase/auth';
 import { auth, googleProvider } from '../firebase/firebase';
-import { isAuthorizedAdmin } from '../firebase/config';
+import {
+  firebaseConfig,
+  isAuthorizedAdmin,
+  isFirebaseConfigured,
+} from '../firebase/config';
+import {
+  extractFirebaseErrorCode,
+  getFriendlyAuthErrorMessage,
+} from '../firebase/authErrors';
 import { AdminPermission, AdminUserRecord, UserProfile, UserRole } from '../types';
 import {
   dataService,
@@ -23,6 +34,7 @@ interface AuthContextValue {
   adminRecord: AdminUserRecord | null;
   loading: boolean;
   isAdmin: boolean;
+  isFirebaseReady: boolean;
   hasAdminPermission: (permission: AdminPermission) => boolean;
   loginWithEmail: (email: string, password: string) => Promise<UserProfile>;
   registerWithEmail: (params: {
@@ -32,7 +44,8 @@ interface AuthContextValue {
     role?: UserRole;
     referralCode?: string;
   }) => Promise<UserProfile>;
-  loginWithGoogle: (role?: UserRole) => Promise<UserProfile>;
+  resetPassword: (email: string) => Promise<void>;
+  loginWithGoogle: (role?: UserRole) => Promise<UserProfile | null>;
   logout: () => Promise<void>;
   refreshUser: () => Promise<void>;
   updateLocalUser: (updated: UserProfile) => void;
@@ -41,6 +54,7 @@ interface AuthContextValue {
 const AuthContext = createContext<AuthContextValue | null>(null);
 
 const SESSION_STORAGE_KEY = 'virintern_active_session_user';
+const PENDING_GOOGLE_ROLE_KEY = 'virintern_pending_google_role';
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<UserProfile | null>(() => {
@@ -64,6 +78,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         localStorage.removeItem(SESSION_STORAGE_KEY);
       }
     } catch {}
+  };
+
+  const assertFirebaseAuthReady = () => {
+    if (!isFirebaseConfigured || !auth) {
+      throw new Error(
+        `Firebase Web SDK credentials for project "${firebaseConfig.projectId}" are missing. Add VITE_FIREBASE_API_KEY, VITE_FIREBASE_MESSAGING_SENDER_ID, and VITE_FIREBASE_APP_ID to .env.local (or firebase-applet-config.json) and restart the server.`
+      );
+    }
+    return auth;
   };
 
   const buildProfileFromFirebase = async (
@@ -138,9 +161,37 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   useEffect(() => {
+    if (!isFirebaseConfigured || !auth) {
+      setFirebaseUser(null);
+      setAdminRecord(null);
+      persistSessionUser(null);
+      setLoading(false);
+      return;
+    }
+
     let unsubProfile: (() => void) | null = null;
     let unsubAdminDoc: (() => void) | null = null;
     let latestAdminDoc: AdminUserRecord | null = null;
+
+    // Complete any pending Google redirect sign-in if popup was blocked
+    getRedirectResult(auth)
+      .then(async (redirectCred) => {
+        if (redirectCred?.user) {
+          let pendingRole: UserRole = 'student';
+          try {
+            const rawRole = sessionStorage.getItem(PENDING_GOOGLE_ROLE_KEY);
+            if (rawRole === 'company') pendingRole = 'company';
+            sessionStorage.removeItem(PENDING_GOOGLE_ROLE_KEY);
+          } catch {}
+          const profile = await buildProfileFromFirebase(redirectCred.user, {
+            role: pendingRole,
+          });
+          persistSessionUser(profile);
+        }
+      })
+      .catch((err) => {
+        console.warn('Google redirect completion note:', getFriendlyAuthErrorMessage(err));
+      });
 
     const unsubAuth = onAuthStateChanged(auth, async (fbUser) => {
       setFirebaseUser(fbUser);
@@ -196,6 +247,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
       } else {
         setAdminRecord(null);
+        persistSessionUser(null);
       }
       setLoading(false);
     });
@@ -208,33 +260,22 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, []);
 
   const loginWithEmail = async (email: string, password: string): Promise<UserProfile> => {
+    const firebaseAuth = assertFirebaseAuthReady();
     const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      throw new Error('Please enter a valid email address.');
+    }
+    if (!password) {
+      throw new Error('Please enter your password.');
+    }
+
     try {
-      const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
+      const cred = await signInWithEmailAndPassword(firebaseAuth, cleanEmail, password);
       const profile = await buildProfileFromFirebase(cred.user);
       persistSessionUser(profile);
       return profile;
-    } catch (fbErr: any) {
-      // Fallback to Express auth endpoint if Firebase Auth fails or account exists only in local server store
-      try {
-        const res = await fetch('/api/auth/login', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email: cleanEmail, password }),
-        });
-        const data = await res.json();
-        if (res.ok && data.user) {
-          const role: UserRole = isAuthorizedAdmin(data.user.uid, data.user.email)
-            ? 'admin'
-            : data.user.role === 'company'
-            ? 'company'
-            : 'student';
-          const prof = { ...data.user, role } as UserProfile;
-          persistSessionUser(prof);
-          return prof;
-        }
-      } catch {}
-      throw new Error(fbErr?.message || 'Sign in failed. Please check your credentials.');
+    } catch (fbErr: unknown) {
+      throw new Error(getFriendlyAuthErrorMessage(fbErr));
     }
   };
 
@@ -245,12 +286,24 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     role?: UserRole;
     referralCode?: string;
   }): Promise<UserProfile> => {
+    const firebaseAuth = assertFirebaseAuthReady();
     const cleanEmail = params.email.trim().toLowerCase();
     const cleanName = params.name.trim() || cleanEmail.split('@')[0];
     const requestedRole: UserRole = params.role === 'company' ? 'company' : 'student';
 
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      throw new Error('Please enter a valid email address.');
+    }
+    if (!params.password || params.password.length < 6) {
+      throw new Error('Password must be at least 6 characters long.');
+    }
+
     try {
-      const cred = await createUserWithEmailAndPassword(auth, cleanEmail, params.password);
+      const cred = await createUserWithEmailAndPassword(
+        firebaseAuth,
+        cleanEmail,
+        params.password
+      );
       await updateProfile(cred.user, { displayName: cleanName }).catch(() => {});
       const profile = await buildProfileFromFirebase(cred.user, {
         name: cleanName,
@@ -259,49 +312,59 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       });
 
       if (params.referralCode?.trim()) {
-        await dataService.trackReferralSignup(params.referralCode.trim(), profile).catch(() => {});
+        await dataService
+          .trackReferralSignup(params.referralCode.trim(), profile)
+          .catch(() => {});
       }
       persistSessionUser(profile);
       return profile;
-    } catch (fbErr: any) {
-      // If Firebase rejects (e.g. email-already-in-use or restricted preview), try Express register if appropriate
-      if (fbErr?.code === 'auth/email-already-in-use') {
-        throw new Error('This email is already registered. Please sign in instead.');
-      }
-      try {
-        const res = await fetch('/api/auth/register', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            name: cleanName,
-            email: cleanEmail,
-            password: params.password,
-            role: requestedRole,
-            referredBy: params.referralCode?.trim() || undefined,
-          }),
-        });
-        const data = await res.json();
-        if (res.ok && data.user) {
-          persistSessionUser(data.user);
-          return data.user as UserProfile;
-        }
-      } catch {}
-      throw new Error(fbErr?.message || 'Registration failed.');
+    } catch (fbErr: unknown) {
+      throw new Error(getFriendlyAuthErrorMessage(fbErr));
     }
   };
 
-  const loginWithGoogle = async (role: UserRole = 'student'): Promise<UserProfile> => {
+  const resetPassword = async (email: string): Promise<void> => {
+    const firebaseAuth = assertFirebaseAuthReady();
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      throw new Error('Please enter the email address associated with your account.');
+    }
+
+    try {
+      await sendPasswordResetEmail(firebaseAuth, cleanEmail);
+    } catch (fbErr: unknown) {
+      throw new Error(getFriendlyAuthErrorMessage(fbErr));
+    }
+  };
+
+  const loginWithGoogle = async (role: UserRole = 'student'): Promise<UserProfile | null> => {
+    const firebaseAuth = assertFirebaseAuthReady();
     const requestedRole: UserRole = role === 'company' ? 'company' : 'student';
-    const cred = await signInWithPopup(auth, googleProvider);
-    const profile = await buildProfileFromFirebase(cred.user, { role: requestedRole });
-    persistSessionUser(profile);
-    return profile;
+
+    try {
+      const cred = await signInWithPopup(firebaseAuth, googleProvider);
+      const profile = await buildProfileFromFirebase(cred.user, { role: requestedRole });
+      persistSessionUser(profile);
+      return profile;
+    } catch (fbErr: unknown) {
+      const code = extractFirebaseErrorCode(fbErr);
+      if (code === 'auth/popup-blocked') {
+        try {
+          sessionStorage.setItem(PENDING_GOOGLE_ROLE_KEY, requestedRole);
+        } catch {}
+        await signInWithRedirect(firebaseAuth, googleProvider);
+        return null;
+      }
+      throw new Error(getFriendlyAuthErrorMessage(fbErr));
+    }
   };
 
   const logout = async () => {
-    try {
-      await signOut(auth);
-    } catch {}
+    if (auth) {
+      try {
+        await signOut(auth);
+      } catch {}
+    }
     dataService.clearSession();
     setAdminRecord(null);
     persistSessionUser(null);
@@ -335,9 +398,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const isAdmin = Boolean(
     user &&
-      (isAuthorizedAdmin(user.uid, user.email) ||
-        isActiveAdminRecord(adminRecord) ||
-        (!firebaseUser && user.role === 'admin' && isAuthorizedAdmin(user.uid, user.email)))
+      firebaseUser &&
+      (isAuthorizedAdmin(user.uid, user.email) || isActiveAdminRecord(adminRecord))
   );
 
   const hasAdminPermission = (permission: AdminPermission): boolean => {
@@ -356,9 +418,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         adminRecord,
         loading,
         isAdmin,
+        isFirebaseReady: isFirebaseConfigured,
         hasAdminPermission,
         loginWithEmail,
         registerWithEmail,
+        resetPassword,
         loginWithGoogle,
         logout,
         refreshUser,

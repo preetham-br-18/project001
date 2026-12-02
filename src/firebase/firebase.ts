@@ -1,36 +1,51 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider } from 'firebase/auth';
+import { getAuth, GoogleAuthProvider, Auth } from 'firebase/auth';
 import {
   initializeFirestore,
   memoryLocalCache,
   setLogLevel,
   doc,
-  getDocFromServer
+  getDocFromServer,
+  Firestore
 } from 'firebase/firestore';
-import { firebaseConfig } from './config';
+import {
+  firebaseConfig,
+  firestoreDatabaseId,
+  isFirebaseConfigured
+} from './config';
 
 // Silence Firestore internal offline connection warnings in preview/restricted sandbox environments
 try {
   setLogLevel('silent');
-} catch (e) {
+} catch {
   // Ignore
 }
 
 const app = !getApps().length ? initializeApp(firebaseConfig) : getApp();
 
-export const auth = getAuth(app);
+// Initialize a single Firebase Auth instance when Web SDK credentials are present
+export const auth: Auth | null = isFirebaseConfigured ? getAuth(app) : null;
 
-// Initialize Firestore with memoryLocalCache to avoid sandboxed iframe IndexedDB errors
-export const db = initializeFirestore(app, {
-  experimentalForceLongPolling: true,
-  localCache: memoryLocalCache()
-});
+// Initialize a single Firestore instance with memoryLocalCache to avoid sandboxed iframe IndexedDB errors
+export const db: Firestore = initializeFirestore(
+  app,
+  {
+    experimentalForceLongPolling: true,
+    localCache: memoryLocalCache()
+  },
+  firestoreDatabaseId
+);
 
 export const googleProvider = new GoogleAuthProvider();
+googleProvider.setCustomParameters({
+  prompt: 'select_account'
+});
 
 async function testConnection() {
-  if (!firebaseConfig?.apiKey || !firebaseConfig?.projectId) {
-    console.error('Please check your Firebase configuration.');
+  if (!isFirebaseConfigured) {
+    console.warn(
+      `Firebase Web SDK config for project "${firebaseConfig.projectId}" is missing VITE_FIREBASE_API_KEY / VITE_FIREBASE_APP_ID. Add your Firebase Console Web App config to .env.local or firebase-applet-config.json.`
+    );
     return;
   }
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
