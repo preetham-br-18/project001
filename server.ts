@@ -14,16 +14,23 @@ const isProduction = process.env.NODE_ENV === 'production';
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
-// Initialize Gemini client server-side
+// Initialize Gemini client server-side lazily when needed
 const geminiApiKey = process.env.GEMINI_API_KEY;
-const ai = new GoogleGenAI({
-  apiKey: geminiApiKey || '',
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    },
-  },
-});
+let aiClient: GoogleGenAI | null = null;
+function getGeminiClient(): GoogleGenAI | null {
+  if (!geminiApiKey) return null;
+  if (!aiClient) {
+    aiClient = new GoogleGenAI({
+      apiKey: geminiApiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+  }
+  return aiClient;
+}
 
 // Data persistence directory for trusted backend state
 const DATA_DIR = path.resolve(process.cwd(), '.data');
@@ -536,7 +543,8 @@ async function performEvaluation(task: any, submission: any) {
   const socialProofUrl = String(submission.socialProofUrl || '');
 
   // 1. Try Gemini AI Evaluation
-  if (geminiApiKey) {
+  const ai = getGeminiClient();
+  if (ai) {
     try {
       const systemInstruction = `You are an expert technical engineering mentor and evaluator for the VirIntern Virtual Internship platform.
 Your mandate is to strictly, objectively, and fairly evaluate an intern's submission against the task's specified requirements and evaluation rubric.
@@ -2673,17 +2681,34 @@ app.post('/api/certificates', (req, res) => {
   }
 });
 
+// Healthcheck endpoint for fast startup probes
+app.get('/api/health', (_req, res) => {
+  return res.json({ status: 'ok', port, timestamp: new Date().toISOString() });
+});
+
 // Recalculate leaderboard cleanly on startup from verified real evaluations
 recalculateLeaderboard();
 
 // Mount Vite or serve static assets in production
-async function startServer() {
+function startServer() {
   if (!isProduction) {
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
+    const vitePromise = createViteServer({
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        ws: false,
+      },
       appType: 'spa',
     });
-    app.use(vite.middlewares);
+
+    app.use(async (req, res, next) => {
+      try {
+        const vite = await vitePromise;
+        vite.middlewares(req, res, next);
+      } catch (err) {
+        next(err);
+      }
+    });
   } else {
     const distPath = path.resolve(process.cwd(), 'dist');
     if (fs.existsSync(distPath)) {
@@ -2694,11 +2719,14 @@ async function startServer() {
     }
   }
 
-  app.listen(port, '0.0.0.0', () => {
+  const server = app.listen(port, '0.0.0.0', () => {
     console.log(`Server running at http://0.0.0.0:${port}`);
+  });
+
+  server.on('error', (err) => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-});
+startServer();

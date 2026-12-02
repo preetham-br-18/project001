@@ -1,0 +1,1031 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Clock,
+  BookOpen,
+  FileText,
+  Sparkles,
+  Layers,
+  Lock,
+  CheckCircle2,
+  ExternalLink,
+  Youtube,
+  Linkedin,
+  Github,
+  Globe,
+  Send,
+  AlertCircle,
+  User as UserIcon,
+  ShieldCheck,
+  RefreshCw,
+  Award,
+} from 'lucide-react';
+import {
+  DomainItem,
+  DomainLeaderboardEntry,
+  InternshipRecord,
+  ProjectTask,
+  TaskSubmission,
+} from '../types';
+import { useAuth } from '../contexts/AuthContext';
+import { dataService, isSameDomain } from '../services/dataService';
+import { generateStudentTasks } from '../services/domainProjectsService';
+import { youtubeService, SubscriptionVerificationResult } from '../services/youtubeService';
+import { YOUTUBE_CONFIG } from '../firebase/config';
+import { DynamicIcon } from './IconHelper';
+import { OfferLetterModal, TasksGuideModal } from './OfferLetterAndGuideModals';
+
+interface StudentDashboardProps {
+  onNavigateDomains?: () => void;
+  onNavigateCareer?: () => void;
+}
+
+export const StudentDashboard: React.FC<StudentDashboardProps> = ({
+  onNavigateDomains,
+  onNavigateCareer,
+}) => {
+  const { user, refreshUser, updateLocalUser } = useAuth();
+  const [domains, setDomains] = useState<DomainItem[]>([]);
+  const [internship, setInternship] = useState<InternshipRecord | null>(null);
+  const [submissions, setSubmissions] = useState<TaskSubmission[]>([]);
+  const [cohortLeaderboard, setCohortLeaderboard] = useState<DomainLeaderboardEntry[]>([]);
+  const [selectedTaskNum, setSelectedTaskNum] = useState<number>(1);
+  const [showOfferModal, setShowOfferModal] = useState(false);
+  const [showGuideModal, setShowGuideModal] = useState(false);
+
+  // E-Agreement state
+  const [agreeChecked, setAgreeChecked] = useState(false);
+  const [savingAgreement, setSavingAgreement] = useState(false);
+  const [startingDomainId, setStartingDomainId] = useState<string | null>(null);
+
+  // Submission form state
+  const [githubUrl, setGithubUrl] = useState('');
+  const [projectUrl, setProjectUrl] = useState('');
+  const [driveUrl, setDriveUrl] = useState('');
+  const [notes, setNotes] = useState('');
+  const [linkedinUrl, setLinkedinUrl] = useState('');
+  const [ytHandle, setYtHandle] = useState('');
+  const [ytVerified, setYtVerified] = useState<SubscriptionVerificationResult | null>(null);
+  const [verifyingYt, setVerifyingYt] = useState(false);
+  const [submittingTask, setSubmittingTask] = useState(false);
+  const [submitError, setSubmitError] = useState('');
+  const [submitSuccess, setSubmitSuccess] = useState('');
+  const [aiPreview, setAiPreview] = useState<any>(null);
+  const [runningAiCheck, setRunningAiCheck] = useState(false);
+
+  useEffect(() => {
+    const unsubDoms = dataService.subscribeDomains(setDomains);
+    if (!user?.uid) return () => unsubDoms();
+
+    const unsubInt = dataService.subscribeInternship(user.uid, (rec) => {
+      setInternship(rec);
+      if (rec?.currentTask) {
+        setSelectedTaskNum(rec.currentTask);
+      }
+    });
+    const unsubSubs = dataService.subscribeSubmissions(user.uid, setSubmissions);
+
+    return () => {
+      unsubDoms();
+      unsubInt();
+      unsubSubs();
+    };
+  }, [user?.uid]);
+
+  useEffect(() => {
+    if (!internship?.domainId || !user?.uid) return;
+    const unsubLb = dataService.subscribeDomainLeaderboard(
+      internship.domainId,
+      user.uid,
+      setCohortLeaderboard
+    );
+    return () => unsubLb();
+  }, [internship?.domainId, user?.uid]);
+
+  const tasks: ProjectTask[] = useMemo(() => {
+    if (!internship) return [];
+    return generateStudentTasks(internship.domainId, internship.domainName, user?.uid);
+  }, [internship?.domainId, internship?.domainName, user?.uid]);
+
+  const activeTask = useMemo(() => {
+    return tasks.find((t) => t.taskNumber === selectedTaskNum) || tasks[0];
+  }, [tasks, selectedTaskNum]);
+
+  const getTaskSubmission = (taskNum: number): TaskSubmission | undefined => {
+    if (!internship) return undefined;
+    return submissions.find(
+      (s) =>
+        Number(s.taskNumber) === taskNum &&
+        isSameDomain(s.domainId, internship.domainId, s.domainName, internship.domainName)
+    );
+  };
+
+  const completedTasks = internship?.completedTasks || [];
+  const isTaskUnlocked = (taskNum: number) => {
+    if (taskNum === 1) return true;
+    return completedTasks.includes(taskNum - 1) || completedTasks.includes(taskNum);
+  };
+
+  const daysLeft = useMemo(() => {
+    if (!internship?.endDate) return 30;
+    const diff = new Date(internship.endDate).getTime() - Date.now();
+    return Math.max(0, Math.ceil(diff / (1000 * 60 * 60 * 24)));
+  }, [internship?.endDate]);
+
+  // Populate form when switching tasks
+  useEffect(() => {
+    const existing = getTaskSubmission(selectedTaskNum);
+    setGithubUrl(existing?.githubUrl || existing?.repositoryURL || '');
+    setProjectUrl(existing?.projectUrl || existing?.demoURL || '');
+    setDriveUrl(existing?.driveURL || '');
+    setNotes(existing?.content || existing?.notes || '');
+    setLinkedinUrl(existing?.socialProofUrl || existing?.linkedinProofUrl || '');
+    setYtHandle(existing?.youtubeProofText || '');
+    setSubmitError('');
+    setSubmitSuccess('');
+    setAiPreview(null);
+  }, [selectedTaskNum, submissions.length]);
+
+  const handleAcceptAgreement = async () => {
+    if (!user || !agreeChecked) return;
+    setSavingAgreement(true);
+    try {
+      await dataService.saveEAgreement({
+        userId: user.uid,
+        userName: user.name,
+        userEmail: user.email,
+      });
+      const updated = {
+        ...user,
+        agreementAccepted: true,
+        agreementAcceptedAt: new Date().toISOString(),
+        agreementVersion: 'v1.0-2026',
+        updatedAt: new Date().toISOString(),
+      };
+      await dataService.saveUser(updated);
+      updateLocalUser(updated);
+    } finally {
+      setSavingAgreement(false);
+    }
+  };
+
+  const handleStartDomain = async (domain: DomainItem) => {
+    if (!user) return;
+    setStartingDomainId(domain.id);
+    try {
+      const rec = await dataService.startInternship(user, domain);
+      setInternship(rec);
+      await refreshUser();
+    } finally {
+      setStartingDomainId(null);
+    }
+  };
+
+  const handleVerifyYouTube = async () => {
+    setVerifyingYt(true);
+    try {
+      const res = await youtubeService.autoVerifySubscription(
+        ytHandle.trim() || user?.name || user?.email
+      );
+      setYtVerified(res);
+      if (!ytHandle.trim() && res.subscriberName) {
+        setYtHandle(res.subscriberName);
+      }
+    } finally {
+      setVerifyingYt(false);
+    }
+  };
+
+  const handleAiSelfCheck = async () => {
+    if (!activeTask || !user || !internship) return;
+    setRunningAiCheck(true);
+    setAiPreview(null);
+    try {
+      const res = await fetch('/api/gemini/evaluate-task', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          task: activeTask,
+          submission: {
+            userId: user.uid,
+            userName: user.name,
+            userEmail: user.email,
+            domainId: internship.domainId,
+            domainName: internship.domainName,
+            taskNumber: activeTask.taskNumber,
+            content: notes,
+            githubUrl,
+            projectUrl,
+            driveURL: driveUrl,
+            youtubeProofText: ytHandle,
+            socialProofUrl: linkedinUrl,
+          },
+        }),
+      });
+      const data = await res.json();
+      if (res.ok && data.evaluation) {
+        setAiPreview(data.evaluation);
+      }
+    } catch {
+      // ignore optional preview error
+    } finally {
+      setRunningAiCheck(false);
+    }
+  };
+
+  const handleSubmitTask = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || !internship || !activeTask) return;
+    setSubmitError('');
+    setSubmitSuccess('');
+
+    if (activeTask.taskNumber === 1) {
+      if (!ytHandle.trim() && !ytVerified?.verified) {
+        setSubmitError(
+          'Please verify your YouTube community subscription (@virintern) or enter your YouTube handle.'
+        );
+        return;
+      }
+      if (!linkedinUrl.trim()) {
+        setSubmitError('Please provide your LinkedIn commencement announcement post URL.');
+        return;
+      }
+    } else {
+      if (!githubUrl.trim() && !projectUrl.trim() && !notes.trim() && !driveUrl.trim()) {
+        setSubmitError(
+          'Please provide at least a GitHub repository URL, live demo URL, or implementation notes.'
+        );
+        return;
+      }
+    }
+
+    setSubmittingTask(true);
+    try {
+      const existing = getTaskSubmission(activeTask.taskNumber);
+      await dataService.submitTask(
+        {
+          assignmentId: `${internship.id}_t${activeTask.taskNumber}`,
+          userId: user.uid,
+          userEmail: user.email,
+          userName: user.name,
+          domainId: internship.domainId,
+          domainName: internship.domainName,
+          taskId: activeTask.id,
+          taskNumber: activeTask.taskNumber,
+          projectId: activeTask.id,
+          projectTitle: activeTask.title,
+          level: activeTask.difficulty === 'Beginner' ? 'Easy' : (activeTask.difficulty as any),
+          attemptNumber: (existing?.attemptNumber || 0) + 1,
+          submissionType: activeTask.submissionType,
+          content: notes.trim(),
+          textResponse: notes.trim(),
+          githubUrl: githubUrl.trim() || undefined,
+          repositoryURL: githubUrl.trim() || undefined,
+          projectUrl: projectUrl.trim() || undefined,
+          demoURL: projectUrl.trim() || undefined,
+          driveURL: driveUrl.trim() || undefined,
+          notes: notes.trim() || undefined,
+          offerLetterFileName:
+            activeTask.taskNumber === 1 ? 'VirIntern_Official_Offer_Letter.pdf' : undefined,
+          socialProofUrl: linkedinUrl.trim() || undefined,
+          linkedinProofUrl: linkedinUrl.trim() || undefined,
+          linkedinVerified: Boolean(linkedinUrl.trim()),
+          youtubeChannelChecked: Boolean(ytVerified?.verified || ytHandle.trim()),
+          youtubeProofText: ytHandle.trim() || undefined,
+          youtubeSubscribeProof: ytHandle.trim() || undefined,
+        },
+        activeTask
+      );
+      setSubmitSuccess(
+        `Task ${activeTask.taskNumber} submitted and queued for manual verification by the VirIntern Admin team.`
+      );
+    } catch (err: any) {
+      setSubmitError(err?.message || 'Submission could not be saved.');
+    } finally {
+      setSubmittingTask(false);
+    }
+  };
+
+  if (!user) return null;
+
+  // 1. E-Agreement Gate
+  if (!user.agreementAccepted) {
+    return (
+      <div className="max-w-3xl mx-auto px-4 sm:px-6 py-10 animate-fadeIn">
+        <div className="bg-white rounded-2xl border border-[#E0DFDC] p-6 sm:p-8 space-y-6 shadow-xs">
+          <div className="flex items-center gap-3">
+            <div className="w-11 h-11 rounded-xl bg-blue-50 text-[#0A66C2] flex items-center justify-center">
+              <ShieldCheck className="w-6 h-6" />
+            </div>
+            <div>
+              <h1 className="text-xl font-extrabold text-[#191919]">
+                Virtual Internship E-Agreement & Honor Code
+              </h1>
+              <p className="text-xs text-[#666666]">
+                Review and accept the VirIntern program terms before selecting your internship domain
+              </p>
+            </div>
+          </div>
+
+          <div className="bg-slate-50 border border-[#E0DFDC] rounded-xl p-5 space-y-3 text-xs sm:text-sm text-slate-700 leading-relaxed max-h-64 overflow-y-auto">
+            <p className="font-bold text-[#191919]">1. Sequential 5-Milestone Program Structure</p>
+            <p>
+              Each VirIntern virtual internship spans 30 days and consists of 5 sequential milestones
+              (20% progress per approved task). Task 1 covers official onboarding verification; Tasks
+              2–5 cover progressive engineering deliverables culminating in a Capstone project.
+            </p>
+            <p className="font-bold text-[#191919]">2. Originality & Evidence Standards</p>
+            <p>
+              All submitted repositories, deployments, and documentation must represent your own
+              original engineering effort. Submissions are reviewed against task rubrics (minimum
+              passing score: 70/100).
+            </p>
+            <p className="font-bold text-[#191919]">3. Verifiable Credentials</p>
+            <p>
+              Official Completion & Appreciation Certificates are issued strictly upon 100% verified
+              completion across all 5 milestones.
+            </p>
+          </div>
+
+          <label className="flex items-start gap-3 cursor-pointer text-sm text-[#191919]">
+            <input
+              type="checkbox"
+              checked={agreeChecked}
+              onChange={(e) => setAgreeChecked(e.target.checked)}
+              className="mt-1 w-4 h-4 accent-[#0A66C2]"
+            />
+            <span>
+              I have read and agree to the VirIntern Virtual Internship E-Agreement and Sequential
+              Milestone Code of Conduct.
+            </span>
+          </label>
+
+          <button
+            type="button"
+            disabled={!agreeChecked || savingAgreement}
+            onClick={handleAcceptAgreement}
+            className="px-6 py-2.5 rounded-full bg-[#0A66C2] hover:bg-[#004182] disabled:opacity-50 text-white font-semibold text-sm cursor-pointer"
+          >
+            {savingAgreement ? 'Saving Agreement...' : 'Accept & Continue to Domain Selection'}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // 2. Domain Picker if no internship started yet
+  if (!internship) {
+    return (
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8 space-y-6 animate-fadeIn">
+        <div className="bg-white rounded-2xl border border-[#E0DFDC] p-6 sm:p-8 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div>
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-blue-50 text-[#0A66C2] text-xs font-bold">
+              <Sparkles className="w-3.5 h-3.5" /> Step 2: Choose Your Track
+            </span>
+            <h1 className="text-2xl font-extrabold text-[#191919] mt-2">
+              Select Your 1-Month Virtual Internship Domain
+            </h1>
+            <p className="text-sm text-[#666666] mt-1">
+              Each student receives a dedicated real-world project track with 5 structured milestones
+              and official offer letter.
+            </p>
+          </div>
+          {onNavigateDomains && (
+            <button
+              type="button"
+              onClick={onNavigateDomains}
+              className="text-xs font-semibold text-[#0A66C2] hover:underline shrink-0 cursor-pointer"
+            >
+              Browse Full Catalog →
+            </button>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+          {domains
+            .filter((d) => d.isActive)
+            .map((dom) => (
+              <div
+                key={dom.id}
+                className="bg-white rounded-2xl border border-[#E0DFDC] p-5 flex flex-col justify-between gap-4 hover:border-[#0A66C2] transition-colors"
+              >
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between">
+                    <div
+                      className={`w-10 h-10 rounded-xl bg-gradient-to-br ${dom.color} text-white flex items-center justify-center`}
+                    >
+                      <DynamicIcon name={dom.icon} className="w-5 h-5" />
+                    </div>
+                    <span className="text-[11px] font-semibold text-slate-500">
+                      {dom.durationDays} Days • 5 Tasks
+                    </span>
+                  </div>
+                  <div>
+                    <h3 className="font-bold text-base text-[#191919]">{dom.name}</h3>
+                    <p className="text-xs text-[#666666] mt-1 line-clamp-3">{dom.description}</p>
+                  </div>
+                  {dom.tags && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {dom.tags.slice(0, 4).map((tag) => (
+                        <span
+                          key={tag}
+                          className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 text-[10px] font-medium"
+                        >
+                          {tag}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  disabled={startingDomainId === dom.id}
+                  onClick={() => handleStartDomain(dom)}
+                  className="w-full py-2.5 rounded-full bg-[#0A66C2] hover:bg-[#004182] disabled:opacity-60 text-white text-xs font-semibold transition-colors cursor-pointer"
+                >
+                  {startingDomainId === dom.id ? 'Enrolling...' : 'Start Virtual Internship'}
+                </button>
+              </div>
+            ))}
+        </div>
+      </div>
+    );
+  }
+
+  // 3. Active Intern Dashboard (Matching Screenshot_20261025-053854_b32e9ad8.png)
+  const levelCards = [
+    {
+      taskNum: 1,
+      weekLabel: 'WEEK 1: LEVEL 1',
+      title: 'Onboarding & Verification',
+      subtitle: 'Offer Letter + YouTube & LinkedIn...',
+      unlockLabel: 'Ready to Work',
+    },
+    {
+      taskNum: 2,
+      weekLabel: 'WEEK 2: LEVEL 2',
+      title: 'Core Architecture',
+      subtitle: 'Development - Dynamic...',
+      unlockLabel: 'Task 1',
+    },
+    {
+      taskNum: 3,
+      weekLabel: 'WEEK 3: LEVEL 3',
+      title: 'Dynamic Integrations',
+      subtitle: 'Advanced - Performance,...',
+      unlockLabel: 'Task 2',
+    },
+    {
+      taskNum: 4,
+      weekLabel: 'WEEK 4: LEVEL 4',
+      title: 'Security & Testing',
+      subtitle: 'Production - CI/CD, Testing &...',
+      unlockLabel: 'Task 3',
+    },
+    {
+      taskNum: 5,
+      weekLabel: 'CAPSTONE: LEVEL 5',
+      title: 'Enterprise Capstone',
+      subtitle: 'Production Deployment & Demo...',
+      unlockLabel: 'Task 4',
+    },
+  ];
+
+  const activeSub = activeTask ? getTaskSubmission(activeTask.taskNumber) : undefined;
+  const activeUnlocked = activeTask ? isTaskUnlocked(activeTask.taskNumber) : false;
+
+  return (
+    <div className="max-w-5xl mx-auto px-4 sm:px-6 py-6 space-y-6 animate-fadeIn">
+      {/* Top Profile & Progress Card matching screenshot */}
+      <div className="bg-white rounded-2xl border border-[#E0DFDC] p-5 sm:p-6 space-y-5 shadow-2xs">
+        <div className="flex flex-col sm:flex-row sm:items-center gap-4">
+          <div className="w-16 h-16 rounded-2xl border-2 border-dashed border-slate-300 bg-slate-50 flex items-center justify-center shrink-0 overflow-hidden text-slate-400">
+            {user.photoURL ? (
+              <img src={user.photoURL} alt={user.name} className="w-full h-full object-cover" />
+            ) : (
+              <UserIcon className="w-8 h-8" />
+            )}
+          </div>
+
+          <div className="flex-1 min-w-0 space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="text-xl sm:text-2xl font-extrabold text-[#191919] truncate">
+                {user.name}
+              </h1>
+              <span className="px-2 py-0.5 rounded-md border border-[#B8D4F1] bg-[#F0F7FF] text-[#0A66C2] text-[10px] font-bold tracking-wider uppercase">
+                INTERN
+              </span>
+              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border border-emerald-200 bg-emerald-50 text-[#057642] text-xs font-semibold">
+                <Clock className="w-3.5 h-3.5" />
+                {daysLeft} Days Left
+              </span>
+            </div>
+
+            <p className="text-sm sm:text-base font-bold text-[#0A66C2]">
+              {internship.domainName} Virtual Internship
+            </p>
+            <p className="text-xs text-[#666666]">1-Month Structured Virtual Program</p>
+
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setShowGuideModal(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-[#057642] text-xs font-semibold transition-colors cursor-pointer"
+              >
+                <BookOpen className="w-3.5 h-3.5" />
+                Tasks Guide (PDF)
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowOfferModal(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#B8D4F1] bg-[#F0F7FF] hover:bg-blue-100 text-[#0A66C2] text-xs font-semibold transition-colors cursor-pointer"
+              >
+                <FileText className="w-3.5 h-3.5" />
+                Official Offer Letter
+              </button>
+              {internship.progress >= 100 && onNavigateCareer && (
+                <button
+                  type="button"
+                  onClick={onNavigateCareer}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#057642] text-white text-xs font-semibold cursor-pointer"
+                >
+                  <Award className="w-3.5 h-3.5" />
+                  Claim Certificate
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Internship Progress Sub-Card */}
+        <div className="rounded-xl border border-[#E0DFDC] bg-[#F8FAFC] p-4 sm:p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-xl bg-blue-50 border border-blue-200 flex items-center justify-center text-[#0A66C2]">
+                <Sparkles className="w-4 h-4" />
+              </div>
+              <div>
+                <h2 className="font-bold text-sm text-[#191919]">Internship Progress</h2>
+                <p className="text-xs text-[#666666]">
+                  {internship.progress >= 100
+                    ? 'All 5 milestones verified & completed!'
+                    : `Milestone ${internship.currentTask} of 5 in progress`}
+                </p>
+              </div>
+            </div>
+            <span className="px-3.5 py-1 rounded-full bg-indigo-600 text-white text-xs font-bold">
+              {internship.progress}% Completed
+            </span>
+          </div>
+
+          {/* 5-node stepper matching screenshot */}
+          <div className="relative pt-2">
+            <div className="grid grid-cols-5 gap-1 text-center">
+              {[1, 2, 3, 4, 5].map((num) => {
+                const done = completedTasks.includes(num);
+                const current = !done && internship.currentTask === num;
+                return (
+                  <button
+                    key={num}
+                    type="button"
+                    onClick={() => setSelectedTaskNum(num)}
+                    className="flex flex-col items-center gap-1.5 cursor-pointer group"
+                  >
+                    <div
+                      className={`w-8 h-8 rounded-full flex items-center justify-center text-xs font-bold border-2 transition-all ${
+                        done
+                          ? 'bg-[#057642] border-[#057642] text-white'
+                          : current
+                          ? 'bg-[#0A66C2] border-[#0A66C2] text-white ring-4 ring-blue-100'
+                          : 'bg-white border-slate-300 text-slate-500 group-hover:border-[#0A66C2]'
+                      }`}
+                    >
+                      {done ? '✓' : num}
+                    </div>
+                    <span className="text-[11px] font-medium text-slate-600">
+                      T{num} ({num * 20}%{num === 5 ? ' 🎓' : ''})
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Progression & Level Milestones Grid matching screenshot */}
+      <div className="bg-white rounded-2xl border border-[#E0DFDC] p-5 sm:p-6 space-y-4 shadow-2xs">
+        <div className="space-y-1">
+          <div className="flex items-center gap-2 text-sm font-extrabold uppercase tracking-wide text-[#191919]">
+            <Layers className="w-4 h-4 text-[#0A66C2]" />
+            <span>INTERNSHIP PROGRESSION & LEVEL MILESTONES</span>
+          </div>
+          <p className="text-xs text-[#666666]">
+            Four sequential competency levels + Final Capstone project in {internship.domainName}
+          </p>
+        </div>
+
+        <div>
+          <span className="inline-flex items-center px-3 py-1 rounded-full border border-[#B8D4F1] bg-[#F0F7FF] text-[#0A66C2] text-xs font-semibold">
+            Active: Task {internship.currentTask} (
+            {internship.progress >= 100 ? 'Completed' : 'In Progress'})
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
+          {levelCards.map((card) => {
+            const done = completedTasks.includes(card.taskNum);
+            const unlocked = isTaskUnlocked(card.taskNum);
+            const selected = selectedTaskNum === card.taskNum;
+            const sub = getTaskSubmission(card.taskNum);
+
+            return (
+              <button
+                key={card.taskNum}
+                type="button"
+                onClick={() => setSelectedTaskNum(card.taskNum)}
+                className={`text-left rounded-2xl border p-4 space-y-3 transition-all cursor-pointer ${
+                  selected
+                    ? 'border-[#0A66C2] bg-blue-50/30 ring-2 ring-blue-100'
+                    : unlocked
+                    ? 'border-[#E0DFDC] bg-white hover:border-[#0A66C2]'
+                    : 'border-[#E0DFDC] bg-slate-50/60 opacity-80'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-[#0A66C2]">
+                    {card.weekLabel}
+                  </span>
+                  {done ? (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-100 text-[#057642] text-[11px] font-bold">
+                      <CheckCircle2 className="w-3 h-3" /> Verified
+                    </span>
+                  ) : unlocked ? (
+                    <span className="px-2.5 py-0.5 rounded-full bg-blue-100 text-[#0A66C2] text-[11px] font-bold">
+                      {sub?.status === 'submitted' ? 'In Review' : 'Ready'}
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-slate-200/70 text-slate-600 text-[11px] font-semibold">
+                      <Lock className="w-3 h-3" /> Locked
+                    </span>
+                  )}
+                </div>
+
+                <div>
+                  <h3 className="font-bold text-sm text-[#191919]">{card.title}</h3>
+                  <p className="text-xs text-[#666666] truncate mt-0.5">{card.subtitle}</p>
+                </div>
+
+                <div className="pt-1 border-t border-slate-100 flex items-center justify-between text-xs">
+                  <span className="text-slate-500">{unlocked ? 'Status:' : 'Unlocks after:'}</span>
+                  <span className="font-bold text-[#191919]">
+                    {done ? 'Approved' : unlocked ? card.unlockLabel : card.unlockLabel}
+                  </span>
+                </div>
+
+                <div className="w-full h-1.5 rounded-full bg-slate-200 overflow-hidden">
+                  <div
+                    className={`h-full rounded-full ${
+                      done ? 'bg-[#057642] w-full' : unlocked ? 'bg-[#0A66C2] w-1/3' : 'w-0'
+                    }`}
+                  />
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Active Task Workspace */}
+      {activeTask && (
+        <div className="bg-white rounded-2xl border border-[#E0DFDC] p-5 sm:p-6 space-y-5 shadow-2xs">
+          <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[#E0DFDC] pb-4">
+            <div>
+              <div className="flex items-center gap-2">
+                <span className="px-2.5 py-0.5 rounded-md bg-blue-50 text-[#0A66C2] text-xs font-bold">
+                  Milestone {activeTask.taskNumber} of 5
+                </span>
+                <span className="px-2.5 py-0.5 rounded-md bg-slate-100 text-slate-700 text-xs font-semibold">
+                  {activeTask.difficulty}
+                </span>
+                {activeSub && (
+                  <span
+                    className={`px-2.5 py-0.5 rounded-full text-xs font-bold capitalize ${
+                      activeSub.status === 'approved'
+                        ? 'bg-emerald-100 text-[#057642]'
+                        : activeSub.status === 'revision_required' ||
+                          activeSub.status === 'rejected'
+                        ? 'bg-amber-100 text-amber-800'
+                        : 'bg-blue-100 text-[#0A66C2]'
+                    }`}
+                  >
+                    Status: {activeSub.status.replace('_', ' ')}
+                    {activeSub.rubricScore !== undefined
+                      ? ` (${activeSub.rubricScore}/100)`
+                      : ''}
+                  </span>
+                )}
+              </div>
+              <h2 className="text-lg sm:text-xl font-extrabold text-[#191919] mt-2">
+                {activeTask.title}
+              </h2>
+              <p className="text-sm text-[#666666] mt-1">{activeTask.objective}</p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
+            {/* Instructions & Rubric */}
+            <div className="lg:col-span-2 space-y-4">
+              <div className="rounded-xl bg-slate-50 border border-[#E0DFDC] p-4 space-y-3">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-600">
+                  Task Instructions
+                </h3>
+                <ul className="space-y-2">
+                  {activeTask.instructions.map((step, i) => (
+                    <li key={i} className="text-xs text-slate-700 flex items-start gap-2">
+                      <span className="w-4 h-4 rounded-full bg-blue-100 text-[#0A66C2] font-bold text-[10px] flex items-center justify-center shrink-0 mt-0.5">
+                        {i + 1}
+                      </span>
+                      <span>{step}</span>
+                    </li>
+                  ))}
+                </ul>
+                <div className="pt-2 border-t border-[#E0DFDC] text-xs text-slate-600">
+                  <span className="font-bold text-[#191919]">Expected Output: </span>
+                  {activeTask.expectedOutput}
+                </div>
+              </div>
+
+              {activeSub?.adminFeedback && (
+                <div className="rounded-xl border border-indigo-200 bg-indigo-50/70 p-4 space-y-1">
+                  <p className="text-xs font-bold text-indigo-900">
+                    Mentor Verification Feedback
+                  </p>
+                  <p className="text-xs text-indigo-800">{activeSub.adminFeedback}</p>
+                  {activeSub.reviewedBy && (
+                    <p className="text-[11px] text-indigo-600">
+                      Reviewed by {activeSub.reviewedBy}
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Submission Form */}
+            <div className="lg:col-span-3">
+              {!activeUnlocked ? (
+                <div className="rounded-xl border border-[#E0DFDC] bg-slate-50 p-8 text-center space-y-2">
+                  <Lock className="w-8 h-8 text-slate-400 mx-auto" />
+                  <p className="font-bold text-sm text-[#191919]">
+                    Task {activeTask.taskNumber} is Currently Locked
+                  </p>
+                  <p className="text-xs text-[#666666]">
+                    Complete and receive approval on Task {activeTask.taskNumber - 1} to unlock
+                    this milestone.
+                  </p>
+                </div>
+              ) : (
+                <form onSubmit={handleSubmitTask} className="space-y-4">
+                  {submitError && (
+                    <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 flex items-start gap-2">
+                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                      <span>{submitError}</span>
+                    </div>
+                  )}
+                  {submitSuccess && (
+                    <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 flex items-start gap-2">
+                      <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                      <span>{submitSuccess}</span>
+                    </div>
+                  )}
+
+                  {activeTask.taskNumber === 1 ? (
+                    <>
+                      {/* Task 1 Special Onboarding Verification */}
+                      <div className="rounded-xl border border-blue-200 bg-blue-50/40 p-4 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-bold text-[#191919]">
+                            1. Official Internship Offer Letter
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setShowOfferModal(true)}
+                            className="text-xs font-semibold text-[#0A66C2] hover:underline cursor-pointer"
+                          >
+                            Preview Offer Letter
+                          </button>
+                        </div>
+                        <p className="text-xs text-[#666666]">
+                          Your personalized offer letter is pre-attached to your profile.
+                        </p>
+                      </div>
+
+                      <div className="rounded-xl border border-[#E0DFDC] p-4 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-xs font-bold text-[#191919] flex items-center gap-1.5">
+                            <Youtube className="w-4 h-4 text-red-600" />
+                            2. Official YouTube Community ({YOUTUBE_CONFIG.channelHandle})
+                          </span>
+                          <a
+                            href={YOUTUBE_CONFIG.channelUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 text-xs font-semibold text-red-600 hover:underline"
+                          >
+                            Open Channel <ExternalLink className="w-3 h-3" />
+                          </a>
+                        </div>
+                        <div className="flex flex-col sm:flex-row gap-2">
+                          <input
+                            type="text"
+                            value={ytHandle}
+                            onChange={(e) => setYtHandle(e.target.value)}
+                            placeholder="Your YouTube handle or channel name (e.g. @yourname)"
+                            className="flex-1 px-3 py-2 rounded-xl border border-[#E0DFDC] text-xs focus:outline-none focus:border-[#0A66C2]"
+                          />
+                          <button
+                            type="button"
+                            disabled={verifyingYt}
+                            onClick={handleVerifyYouTube}
+                            className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                          >
+                            <RefreshCw className={`w-3.5 h-3.5 ${verifyingYt ? 'animate-spin' : ''}`} />
+                            {verifyingYt ? 'Checking...' : 'Auto-Verify Subscription'}
+                          </button>
+                        </div>
+                        {ytVerified && (
+                          <p className="text-xs font-medium text-[#057642]">
+                            {ytVerified.message}
+                          </p>
+                        )}
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-bold text-[#191919] mb-1 flex items-center gap-1.5">
+                          <Linkedin className="w-4 h-4 text-[#0A66C2]" />
+                          3. LinkedIn Commencement Announcement Post URL *
+                        </label>
+                        <input
+                          type="url"
+                          value={linkedinUrl}
+                          onChange={(e) => setLinkedinUrl(e.target.value)}
+                          placeholder="https://www.linkedin.com/posts/..."
+                          className="w-full px-3 py-2.5 rounded-xl border border-[#E0DFDC] text-xs focus:outline-none focus:border-[#0A66C2]"
+                        />
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-xs font-bold text-[#191919] mb-1 flex items-center gap-1.5">
+                            <Github className="w-3.5 h-3.5" /> GitHub Repository URL
+                          </label>
+                          <input
+                            type="url"
+                            value={githubUrl}
+                            onChange={(e) => setGithubUrl(e.target.value)}
+                            placeholder="https://github.com/username/project"
+                            className="w-full px-3 py-2 rounded-xl border border-[#E0DFDC] text-xs focus:outline-none focus:border-[#0A66C2]"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-bold text-[#191919] mb-1 flex items-center gap-1.5">
+                            <Globe className="w-3.5 h-3.5" /> Live Demo / Deployment URL
+                          </label>
+                          <input
+                            type="url"
+                            value={projectUrl}
+                            onChange={(e) => setProjectUrl(e.target.value)}
+                            placeholder="https://your-demo.vercel.app"
+                            className="w-full px-3 py-2 rounded-xl border border-[#E0DFDC] text-xs focus:outline-none focus:border-[#0A66C2]"
+                          />
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-bold text-[#191919] mb-1">
+                          Documentation / Video Walkthrough / Drive URL (Optional)
+                        </label>
+                        <input
+                          type="url"
+                          value={driveUrl}
+                          onChange={(e) => setDriveUrl(e.target.value)}
+                          placeholder="https://drive.google.com/... or Loom link"
+                          className="w-full px-3 py-2 rounded-xl border border-[#E0DFDC] text-xs focus:outline-none focus:border-[#0A66C2]"
+                        />
+                      </div>
+                    </>
+                  )}
+
+                  <div>
+                    <label className="block text-xs font-bold text-[#191919] mb-1">
+                      Implementation Notes & Summary
+                    </label>
+                    <textarea
+                      rows={3}
+                      value={notes}
+                      onChange={(e) => setNotes(e.target.value)}
+                      placeholder="Summarize what you built, architecture decisions, and how to test..."
+                      className="w-full px-3 py-2 rounded-xl border border-[#E0DFDC] text-xs focus:outline-none focus:border-[#0A66C2]"
+                    />
+                  </div>
+
+                  {aiPreview && (
+                    <div className="rounded-xl border border-indigo-200 bg-indigo-50/50 p-4 space-y-2 text-xs">
+                      <div className="flex items-center justify-between">
+                        <span className="font-bold text-indigo-900">
+                          AI Pre-Check Score: {aiPreview.totalScore ?? aiPreview.score}/100
+                        </span>
+                        <span className="font-semibold text-indigo-700">{aiPreview.grade}</span>
+                      </div>
+                      {Array.isArray(aiPreview.improvementSuggestions) &&
+                        aiPreview.improvementSuggestions.length > 0 && (
+                          <ul className="list-disc pl-4 text-indigo-800 space-y-0.5">
+                            {aiPreview.improvementSuggestions.slice(0, 3).map((s: string, i: number) => (
+                              <li key={i}>{s}</li>
+                            ))}
+                          </ul>
+                        )}
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <button
+                      type="submit"
+                      disabled={submittingTask || activeSub?.status === 'approved'}
+                      className="inline-flex items-center gap-2 px-5 py-2.5 rounded-full bg-[#0A66C2] hover:bg-[#004182] disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                      {activeSub?.status === 'approved'
+                        ? 'Already Approved'
+                        : submittingTask
+                        ? 'Submitting...'
+                        : activeSub
+                        ? `Resubmit Task ${activeTask.taskNumber}`
+                        : `Submit Task ${activeTask.taskNumber} for Verification`}
+                    </button>
+
+                    {activeTask.taskNumber > 1 && (
+                      <button
+                        type="button"
+                        disabled={runningAiCheck}
+                        onClick={handleAiSelfCheck}
+                        className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-full border border-[#E0DFDC] hover:bg-slate-50 text-xs font-semibold text-[#191919] cursor-pointer"
+                      >
+                        <Sparkles className="w-3.5 h-3.5 text-indigo-600" />
+                        {runningAiCheck ? 'Evaluating...' : 'Run AI Pre-Check'}
+                      </button>
+                    )}
+                  </div>
+                </form>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Domain Cohort Standing */}
+      {cohortLeaderboard.length > 0 && (
+        <div className="bg-white rounded-2xl border border-[#E0DFDC] p-5 sm:p-6 space-y-3">
+          <h3 className="font-bold text-sm text-[#191919]">
+            {internship.domainName} Cohort Standings
+          </h3>
+          <div className="divide-y divide-slate-100">
+            {cohortLeaderboard.slice(0, 5).map((entry) => (
+              <div
+                key={entry.userId}
+                className={`py-2.5 px-2 flex items-center justify-between text-xs rounded-lg ${
+                  entry.isCurrentUser ? 'bg-blue-50/50 font-semibold' : ''
+                }`}
+              >
+                <div className="flex items-center gap-3">
+                  <span className="font-bold text-slate-500">#{entry.rank}</span>
+                  <span className="text-[#191919]">{entry.userName}</span>
+                  <span className="text-slate-400">{entry.levelBadge}</span>
+                </div>
+                <div className="flex items-center gap-3">
+                  <span className="text-slate-600">{entry.completedTasksCount}/5 tasks</span>
+                  <span className="font-bold text-[#0A66C2]">{entry.totalScore} pts</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <OfferLetterModal
+        isOpen={showOfferModal}
+        onClose={() => setShowOfferModal(false)}
+        user={user}
+        internship={internship}
+      />
+      <TasksGuideModal
+        isOpen={showGuideModal}
+        onClose={() => setShowGuideModal(false)}
+        domainName={internship.domainName}
+        tasks={tasks}
+      />
+    </div>
+  );
+};

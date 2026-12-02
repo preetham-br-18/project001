@@ -1,0 +1,65 @@
+import React from 'react';
+import {
+  Cpu,
+  Globe,
+  BarChart2,
+  ShieldCheck,
+  Smartphone,
+  Palette,
+  TrendingUp,
+  Cloud,
+  Wifi,
+  Megaphone,
+  Layers,
+  Terminal,
+  Coffee,
+  Database,
+  Lock,
+  Brush,
+  Video,
+  DollarSign,
+  Users,
+  Briefcase,
+  Radio,
+  Award,
+  Star,
+  FileText,
+  BookOpen,
+  Code2,
+} from 'lucide-react';
+
+const ICON_MAP: Record<string, React.ComponentType<{ className?: string }>> = {
+  Cpu,
+  Globe,
+  BarChart2,
+  ShieldCheck,
+  Smartphone,
+  Palette,
+  TrendingUp,
+  Cloud,
+  Wifi,
+  Megaphone,
+  Layers,
+  Terminal,
+  Coffee,
+  Database,
+  Lock,
+  Brush,
+  Video,
+  DollarSign,
+  Users,
+  Briefcase,
+  Radio,
+  Award,
+  Star,
+  FileText,
+  BookOpen,
+};
+
+export const DynamicIcon: React.FC<{ name?: string; className?: string }> = ({
+  name,
+  className = 'w-5 h-5',
+}) => {
+  const Icon = (name && ICON_MAP[name]) || Code2;
+  return <Icon className={className} />;
+};
