@@ -29,11 +29,18 @@ export const db = initializeFirestore(app, {
 export const googleProvider = new GoogleAuthProvider();
 
 async function testConnection() {
+  if (!firebaseConfig?.apiKey || !firebaseConfig?.projectId) {
+    console.error('Please check your Firebase configuration.');
+    return;
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return;
+  }
   try {
     await getDocFromServer(doc(db, 'settings', 'global'));
   } catch (error) {
     if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
+      console.warn('Firestore offline/preview fallback active; using local/backend sync until online.');
     }
   }
 }

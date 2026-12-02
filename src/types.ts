@@ -621,3 +621,35 @@ export interface CandidateProfileView {
   lastActive: string;
 }
 
+export type AdminAccountStatus = 'active' | 'inactive' | 'suspended' | 'revoked';
+
+export type AdminPermission =
+  | 'manage_students'
+  | 'manage_roster'
+  | 'manage_programs'
+  | 'manage_projects'
+  | 'manage_tasks'
+  | 'manage_submissions'
+  | 'manage_evaluations'
+  | 'manage_verification_queue'
+  | 'manage_certificates'
+  | 'manage_leaderboard'
+  | 'manage_settings'
+  | 'manage_companies'
+  | 'view_admin_dashboard'
+  | 'view_audit_logs';
+
+export interface AdminUserRecord {
+  uid: string;
+  email?: string;
+  name?: string;
+  role?: 'admin' | 'super_admin';
+  status?: AdminAccountStatus;
+  active: boolean;
+  permissions?: AdminPermission[];
+  grantedBy?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+

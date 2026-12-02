@@ -1,0 +1,503 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: deny all unmatched paths by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // PRIMITIVE HELPERS
+    // =========================================================================
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isAuthenticated() {
+      return request.auth != null && request.auth.token.firebase.sign_in_provider != 'anonymous';
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function adminDocData(uid) {
+      return get(/databases/$(database)/documents/adminUsers/$(uid)).data;
+    }
+
+    function isActiveAdminDoc(uid) {
+      return exists(/databases/$(database)/documents/adminUsers/$(uid)) &&
+        (
+          ('active' in adminDocData(uid) && adminDocData(uid).active == true) ||
+          ('status' in adminDocData(uid) && adminDocData(uid).status == 'active')
+        ) &&
+        (!('active' in adminDocData(uid)) || adminDocData(uid).active != false) &&
+        (!('status' in adminDocData(uid)) || !(adminDocData(uid).status in ['inactive', 'suspended', 'revoked']));
+    }
+
+    // Authoritative Admin RBAC:
+    // 1. Primary bootstrap UID
+    // 2. Verified bootstrap admin emails (must have email_verified == true)
+    // 3. Active document in /adminUsers/{request.auth.uid}
+    function isAdmin() {
+      return isAuthenticated() && (
+        request.auth.uid == 'fEzJGHdgeASWWwE86wkUqhJ2Vs92' ||
+        (
+          request.auth.token.email_verified == true &&
+          request.auth.token.email != null &&
+          request.auth.token.email.lower() in ['preethamirl@gmail.com', 'preethu1845@gmail.com']
+        ) ||
+        isActiveAdminDoc(request.auth.uid)
+      );
+    }
+
+    // =========================================================================
+    // VALIDATION BLUEPRINTS
+    // =========================================================================
+    function isValidAdminUser(data, uid) {
+      return data.keys().hasAll(['uid', 'active']) &&
+        data.keys().hasOnly([
+          'uid', 'email', 'name', 'role', 'status', 'active',
+          'permissions', 'grantedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.uid is string && data.uid == uid && data.uid.size() <= 128 &&
+        data.active is bool &&
+        (!('email' in data) || (data.email is string && data.email.size() <= 254)) &&
+        (!('name' in data) || (data.name is string && data.name.size() <= 150)) &&
+        (!('role' in data) || (data.role is string && data.role in ['admin', 'super_admin'])) &&
+        (!('status' in data) || (data.status is string && data.status in ['active', 'inactive', 'suspended', 'revoked'])) &&
+        (!('permissions' in data) || (
+          data.permissions is list &&
+          data.permissions.size() <= 30 &&
+          (data.permissions.size() == 0 || data.permissions[0] is string)
+        )) &&
+        (!('grantedBy' in data) || (data.grantedBy is string && data.grantedBy.size() <= 128)) &&
+        (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 64)) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
+    }
+
+    function isValidUser(data, userId) {
+      return data.keys().hasAll(['uid', 'name', 'email', 'role']) &&
+        data.keys().hasOnly([
+          'uid', 'name', 'email', 'photoURL', 'role', 'selectedDomain',
+          'referralCode', 'referredBy', 'internshipStatus', 'internshipStartDate',
+          'internshipEndDate', 'progress', 'agreementAccepted', 'agreementAcceptedAt',
+          'agreementVersion', 'hasPaidPackage', 'paidPackageAt', 'isSuspended',
+          'skills', 'bio', 'resumeUrl', 'githubProfileUrl', 'linkedinProfileUrl',
+          'consentShareProfile', 'consentShareResume', 'companyId', 'createdAt', 'updatedAt'
+        ]) &&
+        data.uid is string && data.uid == userId && data.uid.size() <= 128 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 150 &&
+        data.email is string && data.email.size() <= 254 &&
+        data.role is string && data.role in ['student', 'company', 'admin'] &&
+        (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 2048)) &&
+        (!('selectedDomain' in data) || (data.selectedDomain is string && data.selectedDomain.size() <= 160)) &&
+        (!('referralCode' in data) || (data.referralCode is string && data.referralCode.size() <= 32)) &&
+        (!('referredBy' in data) || (data.referredBy is string && data.referredBy.size() <= 64)) &&
+        (!('internshipStatus' in data) || (data.internshipStatus is string && data.internshipStatus in ['none', 'agreement_pending', 'active', 'completed'])) &&
+        (!('internshipStartDate' in data) || (data.internshipStartDate is string && data.internshipStartDate.size() <= 64)) &&
+        (!('internshipEndDate' in data) || (data.internshipEndDate is string && data.internshipEndDate.size() <= 64)) &&
+        (!('progress' in data) || (data.progress is number && data.progress >= 0 && data.progress <= 100)) &&
+        (!('agreementAccepted' in data) || data.agreementAccepted is bool) &&
+        (!('agreementAcceptedAt' in data) || (data.agreementAcceptedAt is string && data.agreementAcceptedAt.size() <= 64)) &&
+        (!('agreementVersion' in data) || (data.agreementVersion is string && data.agreementVersion.size() <= 64)) &&
+        (!('hasPaidPackage' in data) || data.hasPaidPackage is bool) &&
+        (!('paidPackageAt' in data) || (data.paidPackageAt is string && data.paidPackageAt.size() <= 64)) &&
+        (!('isSuspended' in data) || data.isSuspended is bool) &&
+        (!('skills' in data) || (data.skills is list && data.skills.size() <= 30 && (data.skills.size() == 0 || data.skills[0] is string))) &&
+        (!('bio' in data) || (data.bio is string && data.bio.size() <= 2000)) &&
+        (!('resumeUrl' in data) || (data.resumeUrl is string && data.resumeUrl.size() <= 2048)) &&
+        (!('githubProfileUrl' in data) || (data.githubProfileUrl is string && data.githubProfileUrl.size() <= 512)) &&
+        (!('linkedinProfileUrl' in data) || (data.linkedinProfileUrl is string && data.linkedinProfileUrl.size() <= 512)) &&
+        (!('consentShareProfile' in data) || data.consentShareProfile is bool) &&
+        (!('consentShareResume' in data) || data.consentShareResume is bool) &&
+        (!('companyId' in data) || (data.companyId is string && data.companyId.size() <= 128)) &&
+        (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 64)) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
+    }
+
+    function isValidSubmission(data, submissionId) {
+      return data.keys().hasAll(['id', 'userId', 'taskNumber', 'status']) &&
+        data.keys().hasOnly([
+          'id', 'submissionId', 'assignmentId', 'userId', 'userEmail', 'userName',
+          'domainId', 'domainName', 'taskId', 'taskNumber', 'projectId', 'projectTitle',
+          'level', 'progressionLevel', 'version', 'attemptNumber', 'submissionType',
+          'content', 'githubUrl', 'projectUrl', 'fileUrls', 'evaluationId',
+          'isSuspicious', 'suspiciousReason', 'repositoryURL', 'driveURL', 'pdfUrl',
+          'imageUrl', 'demoURL', 'textResponse', 'codeSnippet', 'fileName',
+          'fileDataUri', 'fileType', 'notes', 'offerLetterFileName',
+          'offerLetterFileUrl', 'offerLetterVerified', 'youtubeSubscribeProof',
+          'youtubeProofText', 'youtubeSubscribedVerified', 'socialProofUrl',
+          'socialShareVerified', 'status', 'rubricScore', 'adminFeedback',
+          'rubricFeedback', 'decisionReason', 'reviewedBy', 'reviewedAt',
+          'verifiedByAdminName', 'verifiedByAdminId', 'isManuallyVerified',
+          'aiFeedback', 'submittedAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == submissionId && data.id.size() <= 128 &&
+        data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+        data.taskNumber is number && data.taskNumber >= 1 && data.taskNumber <= 10 &&
+        data.status is string && data.status in [
+          'draft', 'submitted', 'pending_review', 'under_review',
+          'evaluated', 'passed', 'approved', 'revision_required', 'rejected'
+        ] &&
+        (!('userEmail' in data) || (data.userEmail is string && data.userEmail.size() <= 254)) &&
+        (!('userName' in data) || (data.userName is string && data.userName.size() <= 150)) &&
+        (!('domainId' in data) || (data.domainId is string && data.domainId.size() <= 128)) &&
+        (!('domainName' in data) || (data.domainName is string && data.domainName.size() <= 160)) &&
+        (!('githubUrl' in data) || (data.githubUrl is string && data.githubUrl.size() <= 1024)) &&
+        (!('projectUrl' in data) || (data.projectUrl is string && data.projectUrl.size() <= 1024)) &&
+        (!('repositoryURL' in data) || (data.repositoryURL is string && data.repositoryURL.size() <= 1024)) &&
+        (!('demoURL' in data) || (data.demoURL is string && data.demoURL.size() <= 1024)) &&
+        (!('content' in data) || (data.content is string && data.content.size() <= 50000)) &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 5000)) &&
+        (!('fileUrls' in data) || (data.fileUrls is list && data.fileUrls.size() <= 20 && (data.fileUrls.size() == 0 || data.fileUrls[0] is string))) &&
+        (!('rubricScore' in data) || (data.rubricScore is number && data.rubricScore >= 0 && data.rubricScore <= 100)) &&
+        (!('adminFeedback' in data) || (data.adminFeedback is string && data.adminFeedback.size() <= 5000)) &&
+        (!('isManuallyVerified' in data) || data.isManuallyVerified is bool) &&
+        (!('isSuspicious' in data) || data.isSuspicious is bool) &&
+        (!('submittedAt' in data) || (data.submittedAt is string && data.submittedAt.size() <= 64)) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
+    }
+
+    function isValidInternship(data) {
+      return data.keys().hasAll(['userId', 'domainId', 'status', 'progress']) &&
+        data.keys().hasOnly([
+          'id', 'userId', 'domainId', 'domainName', 'startDate', 'endDate',
+          'status', 'progress', 'currentTask', 'completedTasks',
+          'task1VerificationCompleted', 'capstoneSubmitted', 'capstoneId',
+          'certificateEligible', 'createdAt', 'updatedAt'
+        ]) &&
+        data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+        data.domainId is string && data.domainId.size() >= 1 && data.domainId.size() <= 128 &&
+        data.status is string && data.status in ['agreement_pending', 'active', 'completed'] &&
+        data.progress is number && data.progress >= 0 && data.progress <= 100 &&
+        (!('currentTask' in data) || (data.currentTask is number && data.currentTask >= 1 && data.currentTask <= 10)) &&
+        (!('completedTasks' in data) || (data.completedTasks is list && data.completedTasks.size() <= 10 && (data.completedTasks.size() == 0 || data.completedTasks[0] is number))) &&
+        (!('task1VerificationCompleted' in data) || data.task1VerificationCompleted is bool) &&
+        (!('capstoneSubmitted' in data) || data.capstoneSubmitted is bool) &&
+        (!('certificateEligible' in data) || data.certificateEligible is bool) &&
+        (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 64)) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
+    }
+
+    function isValidCertificate(data, certId) {
+      return data.keys().hasAll(['certificateId', 'userId', 'studentName', 'type', 'status']) &&
+        data.keys().hasOnly([
+          'certificateId', 'userId', 'studentName', 'userEmail', 'domainId',
+          'internshipDomain', 'type', 'status', 'issuedAt', 'issuedDate',
+          'completionDate', 'duration', 'verificationCode', 'score', 'grade',
+          'mentorName', 'signedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.certificateId is string && data.certificateId == certId && data.certificateId.size() <= 128 &&
+        data.userId is string && data.userId.size() <= 128 &&
+        data.studentName is string && data.studentName.size() <= 150 &&
+        data.type is string && data.type in ['Completion', 'Appreciation', 'Excellence'] &&
+        data.status is string && data.status in ['valid', 'revoked'];
+    }
+
+    function isValidNotification(data, notifId) {
+      return data.keys().hasAll(['id', 'userId', 'title', 'message', 'isRead']) &&
+        data.keys().hasOnly(['id', 'userId', 'title', 'message', 'type', 'isRead', 'link', 'createdAt']) &&
+        data.id is string && data.id == notifId && data.id.size() <= 128 &&
+        data.userId is string && data.userId.size() <= 128 &&
+        data.title is string && data.title.size() <= 200 &&
+        data.message is string && data.message.size() <= 2000 &&
+        data.isRead is bool &&
+        (!('type' in data) || (data.type is string && data.type.size() <= 64)) &&
+        (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 64));
+    }
+
+    function isValidAuditLog(data, logId) {
+      return data.keys().hasAll(['id', 'adminId', 'action', 'targetId', 'timestamp']) &&
+        data.keys().hasOnly([
+          'id', 'adminId', 'adminName', 'adminEmail', 'action',
+          'targetType', 'targetId', 'previousScore', 'newScore',
+          'reason', 'metadata', 'timestamp'
+        ]) &&
+        data.id is string && data.id == logId && data.id.size() <= 128 &&
+        data.adminId is string && data.adminId.size() <= 128 &&
+        data.action is string && data.action.size() <= 100 &&
+        data.targetId is string && data.targetId.size() <= 128 &&
+        data.timestamp is string && data.timestamp.size() <= 64;
+    }
+
+    // =========================================================================
+    // ADMIN ALLOWLIST COLLECTION
+    // =========================================================================
+    match /adminUsers/{uid} {
+      allow get: if isAuthenticated() && isValidId(uid) && (request.auth.uid == uid || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(uid) && isValidAdminUser(incoming(), uid);
+      allow update: if isAdmin() && isValidId(uid) && isValidAdminUser(incoming(), uid) && incoming().uid == existing().uid;
+      allow delete: if isAdmin() && isValidId(uid);
+    }
+
+    // =========================================================================
+    // USERS & E-AGREEMENTS
+    // =========================================================================
+    match /users/{userId} {
+      allow get: if isAuthenticated() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAuthenticated() && (isAdmin() || resource.data.uid == request.auth.uid);
+      allow create: if isAuthenticated() && isValidId(userId) && isValidUser(incoming(), userId) && (
+        isAdmin() ||
+        (
+          isOwner(userId) &&
+          incoming().role in ['student', 'company'] &&
+          (!('isSuspended' in incoming()) || incoming().isSuspended == false) &&
+          (!('progress' in incoming()) || incoming().progress == 0)
+        )
+      );
+      allow update: if isAuthenticated() && isValidId(userId) && isValidUser(incoming(), userId) && (
+        isAdmin() ||
+        (
+          isOwner(userId) &&
+          incoming().uid == existing().uid &&
+          incoming().role == existing().role &&
+          (!('isSuspended' in incoming()) || ('isSuspended' in existing() ? incoming().isSuspended == existing().isSuspended : incoming().isSuspended == false)) &&
+          (!('progress' in incoming()) || ('progress' in existing() && incoming().progress == existing().progress)) &&
+          (!('hasPaidPackage' in incoming()) || ('hasPaidPackage' in existing() ? incoming().hasPaidPackage == existing().hasPaidPackage : incoming().hasPaidPackage == false)) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'photoURL', 'selectedDomain', 'internshipStatus',
+            'internshipStartDate', 'internshipEndDate', 'agreementAccepted',
+            'agreementAcceptedAt', 'agreementVersion', 'skills', 'bio',
+            'resumeUrl', 'githubProfileUrl', 'linkedinProfileUrl',
+            'consentShareProfile', 'consentShareResume', 'companyId', 'updatedAt',
+            'isSuspended', 'hasPaidPackage'
+          ])
+        )
+      );
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    match /e_agreements/{userId} {
+      allow get: if isAuthenticated() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create, update: if isAuthenticated() && isValidId(userId) && (
+        isAdmin() ||
+        (isOwner(userId) && incoming().userId == request.auth.uid)
+      );
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    // =========================================================================
+    // INTERNSHIPS, ASSIGNMENTS, CAPSTONES, SUBMISSIONS & EVALUATIONS
+    // =========================================================================
+    match /internships/{internshipId} {
+      allow get: if isAuthenticated() && isValidId(internshipId) && (isAdmin() || resource.data.userId == request.auth.uid);
+      allow list: if isAuthenticated() && (isAdmin() || resource.data.userId == request.auth.uid);
+      allow create: if isAuthenticated() && isValidId(internshipId) && isValidInternship(incoming()) && (
+        isAdmin() ||
+        (
+          incoming().userId == request.auth.uid &&
+          incoming().progress == 0 &&
+          (!('currentTask' in incoming()) || incoming().currentTask == 1) &&
+          (!('completedTasks' in incoming()) || incoming().completedTasks.size() == 0) &&
+          incoming().status in ['active', 'agreement_pending']
+        )
+      );
+      allow update: if isAuthenticated() && isValidId(internshipId) && isValidInternship(incoming()) && (
+        isAdmin() ||
+        (
+          existing().userId == request.auth.uid &&
+          incoming().userId == existing().userId &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'updatedAt', 'capstoneSubmitted', 'capstoneId', 'endDate'
+          ])
+        )
+      );
+      allow delete: if isAdmin() && isValidId(internshipId);
+    }
+
+    match /assignments/{assignmentId} {
+      allow get: if isAuthenticated() && isValidId(assignmentId) && (isAdmin() || resource.data.studentId == request.auth.uid);
+      allow list: if isAuthenticated() && (isAdmin() || resource.data.studentId == request.auth.uid);
+      allow create: if isAuthenticated() && isValidId(assignmentId) && (isAdmin() || incoming().studentId == request.auth.uid);
+      allow update, delete: if isAdmin() && isValidId(assignmentId);
+    }
+
+    match /capstones/{capstoneId} {
+      allow get: if isAuthenticated() && isValidId(capstoneId) && (isAdmin() || resource.data.userId == request.auth.uid);
+      allow list: if isAuthenticated() && (isAdmin() || resource.data.userId == request.auth.uid);
+      allow create, update: if isAuthenticated() && isValidId(capstoneId) && (isAdmin() || incoming().userId == request.auth.uid);
+      allow delete: if isAdmin() && isValidId(capstoneId);
+    }
+
+    match /submissions/{submissionId} {
+      allow get: if isAuthenticated() && isValidId(submissionId) && (isAdmin() || resource.data.userId == request.auth.uid);
+      allow list: if isAuthenticated() && (isAdmin() || resource.data.userId == request.auth.uid);
+      allow create: if isAuthenticated() && isValidId(submissionId) && isValidSubmission(incoming(), submissionId) && (
+        isAdmin() ||
+        (
+          incoming().userId == request.auth.uid &&
+          incoming().status in ['submitted', 'pending_review', 'draft'] &&
+          (!('isManuallyVerified' in incoming()) || incoming().isManuallyVerified == false) &&
+          !('rubricScore' in incoming()) &&
+          !('adminFeedback' in incoming()) &&
+          !('rubricFeedback' in incoming()) &&
+          !('decisionReason' in incoming()) &&
+          !('reviewedBy' in incoming()) &&
+          !('reviewedAt' in incoming()) &&
+          !('verifiedByAdminName' in incoming()) &&
+          !('verifiedByAdminId' in incoming()) &&
+          !('evaluationId' in incoming()) &&
+          !('isSuspicious' in incoming()) &&
+          !('suspiciousReason' in incoming())
+        )
+      );
+      allow update: if isAuthenticated() && isValidId(submissionId) && isValidSubmission(incoming(), submissionId) && (
+        isAdmin() ||
+        (
+          existing().userId == request.auth.uid &&
+          incoming().userId == existing().userId &&
+          !(existing().status in ['approved', 'passed']) &&
+          incoming().status in ['submitted', 'pending_review', 'draft'] &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'content', 'githubUrl', 'projectUrl', 'repositoryURL', 'demoURL',
+            'driveURL', 'pdfUrl', 'imageUrl', 'textResponse', 'codeSnippet',
+            'fileName', 'fileDataUri', 'fileType', 'fileUrls', 'notes',
+            'status', 'submittedAt', 'updatedAt', 'attemptNumber', 'version',
+            'youtubeProofText', 'socialProofUrl', 'offerLetterFileName'
+          ])
+        )
+      );
+      allow delete: if isAdmin() && isValidId(submissionId);
+    }
+
+    match /evaluations/{evaluationId} {
+      allow get: if isAuthenticated() && isValidId(evaluationId) && (isAdmin() || resource.data.userId == request.auth.uid);
+      allow list: if isAuthenticated() && (isAdmin() || resource.data.userId == request.auth.uid);
+      allow create, update, delete: if isAdmin() && isValidId(evaluationId);
+    }
+
+    // =========================================================================
+    // PLATFORM CATALOG, LEADERBOARD & SETTINGS (ADMIN MANAGED)
+    // =========================================================================
+    match /domains/{domainId} {
+      allow get, list: if isAuthenticated();
+      allow create, update, delete: if isAdmin() && isValidId(domainId);
+    }
+
+    match /projects/{projectId} {
+      allow get, list: if isAuthenticated();
+      allow create, update, delete: if isAdmin() && isValidId(projectId);
+    }
+
+    match /tasks/{taskId} {
+      allow get, list: if isAuthenticated();
+      allow create, update, delete: if isAdmin() && isValidId(taskId);
+    }
+
+    match /packages/{packageId} {
+      allow get, list: if isAuthenticated();
+      allow create, update, delete: if isAdmin() && isValidId(packageId);
+    }
+
+    match /packageBenefits/{benefitId} {
+      allow get, list: if isAuthenticated();
+      allow create, update, delete: if isAdmin() && isValidId(benefitId);
+    }
+
+    match /settings/{settingId} {
+      allow get, list: if isAuthenticated();
+      allow create, update, delete: if isAdmin() && isValidId(settingId);
+    }
+
+    match /resources/{resourceId} {
+      allow get, list: if isAuthenticated();
+      allow create, update, delete: if isAdmin() && isValidId(resourceId);
+    }
+
+    match /interviewQuestions/{questionId} {
+      allow get, list: if isAuthenticated();
+      allow create, update, delete: if isAdmin() && isValidId(questionId);
+    }
+
+    match /leaderboard/{entryId} {
+      allow get, list: if isAuthenticated();
+      allow create, update, delete: if isAdmin() && isValidId(entryId);
+    }
+
+    // =========================================================================
+    // CERTIFICATES, NOTIFICATIONS, REFERRALS & CORPORATE TALENT
+    // =========================================================================
+    match /certificates/{certificateId} {
+      allow get: if isAuthenticated() && isValidId(certificateId);
+      allow list: if isAuthenticated() && (isAdmin() || resource.data.userId == request.auth.uid);
+      allow create: if isAuthenticated() && isValidId(certificateId) && isValidCertificate(incoming(), certificateId) && (
+        isAdmin() ||
+        (
+          incoming().userId == request.auth.uid &&
+          exists(/databases/$(database)/documents/internships/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/internships/$(request.auth.uid)).data.progress == 100
+        )
+      );
+      allow update, delete: if isAdmin() && isValidId(certificateId);
+    }
+
+    match /notifications/{notificationId} {
+      allow get: if isAuthenticated() && isValidId(notificationId) && (isAdmin() || resource.data.userId == request.auth.uid);
+      allow list: if isAuthenticated() && (isAdmin() || resource.data.userId == request.auth.uid);
+      allow create: if isAuthenticated() && isValidId(notificationId) && isValidNotification(incoming(), notificationId) && (
+        isAdmin() || incoming().userId == request.auth.uid
+      );
+      allow update: if isAuthenticated() && isValidId(notificationId) && isValidNotification(incoming(), notificationId) && (
+        isAdmin() ||
+        (
+          existing().userId == request.auth.uid &&
+          incoming().userId == existing().userId &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['isRead'])
+        )
+      );
+      allow delete: if isAdmin() && isValidId(notificationId);
+    }
+
+    match /referrals/{referralId} {
+      allow get: if isAuthenticated() && isValidId(referralId) && (isAdmin() || resource.data.referrerId == request.auth.uid || resource.data.referredUserId == request.auth.uid);
+      allow list: if isAuthenticated() && (isAdmin() || resource.data.referrerId == request.auth.uid);
+      allow create: if isAuthenticated() && isValidId(referralId) && (isAdmin() || incoming().referredUserId == request.auth.uid);
+      allow update, delete: if isAdmin() && isValidId(referralId);
+    }
+
+    match /companies/{companyId} {
+      allow get, list: if isAuthenticated() && (isAdmin() || resource.data.ownerUid == request.auth.uid || resource.data.verificationStatus == 'approved');
+      allow create: if isAuthenticated() && isValidId(companyId) && (isAdmin() || incoming().ownerUid == request.auth.uid);
+      allow update: if isAuthenticated() && isValidId(companyId) && (isAdmin() || existing().ownerUid == request.auth.uid);
+      allow delete: if isAdmin() && isValidId(companyId);
+    }
+
+    match /opportunities/{opportunityId} {
+      allow get, list: if isAuthenticated() && (isAdmin() || resource.data.approvalStatus == 'approved' || resource.data.companyId == request.auth.uid);
+      allow create, update: if isAuthenticated() && isValidId(opportunityId) && (isAdmin() || incoming().companyId == request.auth.uid);
+      allow delete: if isAdmin() && isValidId(opportunityId);
+    }
+
+    match /shortlists/{shortlistId} {
+      allow get, list: if isAuthenticated() && (isAdmin() || resource.data.companyId == request.auth.uid || resource.data.studentId == request.auth.uid);
+      allow create, update, delete: if isAuthenticated() && isValidId(shortlistId) && (isAdmin() || incoming().companyId == request.auth.uid);
+    }
+
+    // =========================================================================
+    // AUDIT LOGS & EMAIL LOGS (STRICTLY ADMIN / APPEND-ONLY AUDIT TRAIL)
+    // =========================================================================
+    match /auditLogs/{logId} {
+      allow get, list: if isAdmin();
+      allow create: if isAdmin() && isValidId(logId) && isValidAuditLog(incoming(), logId);
+      allow update, delete: if false;
+    }
+
+    match /emailLogs/{logId} {
+      allow get, list: if isAdmin();
+      allow create: if isAdmin() && isValidId(logId);
+      allow update, delete: if false;
+    }
+  }
+}

@@ -1,0 +1,210 @@
+{
+  "entities": {
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Authorized administrator allowlist record granting VirIntern RBAC privileges",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "name": { "type": "string", "maxLength": 150 },
+        "role": { "type": "string", "enum": ["admin", "super_admin"] },
+        "status": { "type": "string", "enum": ["active", "inactive", "suspended", "revoked"] },
+        "active": { "type": "boolean" },
+        "permissions": { "type": "array" },
+        "grantedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["uid", "active"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Student, corporate partner, or administrator user profile",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 150 },
+        "email": { "type": "string", "maxLength": 254 },
+        "role": { "type": "string", "enum": ["student", "company", "admin"] },
+        "internshipStatus": { "type": "string", "enum": ["none", "agreement_pending", "active", "completed"] },
+        "progress": { "type": "number" },
+        "isSuspended": { "type": "boolean" },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["uid", "name", "email", "role"]
+    },
+    "DomainItem": {
+      "title": "DomainItem",
+      "description": "Virtual internship domain track",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 160 },
+        "slug": { "type": "string", "maxLength": 128 },
+        "isActive": { "type": "boolean" },
+        "durationDays": { "type": "number" }
+      },
+      "required": ["id", "name", "isActive"]
+    },
+    "InternshipRecord": {
+      "title": "InternshipRecord",
+      "description": "Student enrollment and milestone progress for a virtual internship",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 256 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "domainId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["agreement_pending", "active", "completed"] },
+        "progress": { "type": "number" },
+        "currentTask": { "type": "number" },
+        "completedTasks": { "type": "array" },
+        "certificateEligible": { "type": "boolean" }
+      },
+      "required": ["userId", "domainId", "status", "progress"]
+    },
+    "TaskSubmission": {
+      "title": "TaskSubmission",
+      "description": "Intern milestone project submission and verification review record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "taskNumber": { "type": "number" },
+        "domainId": { "type": "string", "maxLength": 128 },
+        "status": {
+          "type": "string",
+          "enum": [
+            "draft",
+            "submitted",
+            "pending_review",
+            "under_review",
+            "evaluated",
+            "passed",
+            "approved",
+            "revision_required",
+            "rejected"
+          ]
+        },
+        "rubricScore": { "type": "number" },
+        "isManuallyVerified": { "type": "boolean" },
+        "submittedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "userId", "taskNumber", "status"]
+    },
+    "TaskEvaluation": {
+      "title": "TaskEvaluation",
+      "description": "Verified AI or admin-overridden task evaluation record",
+      "type": "object",
+      "properties": {
+        "evaluationId": { "type": "string", "maxLength": 128 },
+        "submissionId": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "taskId": { "type": "string", "maxLength": 128 },
+        "totalScore": { "type": "number" },
+        "status": { "type": "string", "enum": ["passed", "revision_required"] },
+        "evaluatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["evaluationId", "submissionId", "userId", "totalScore", "status"]
+    },
+    "LeaderboardEntry": {
+      "title": "LeaderboardEntry",
+      "description": "Aggregated student points and ranking record",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "userName": { "type": "string", "maxLength": 150 },
+        "totalPoints": { "type": "number" },
+        "tasksCompleted": { "type": "number" },
+        "averageScore": { "type": "number" },
+        "rank": { "type": "number" }
+      },
+      "required": ["userId", "userName", "totalPoints", "tasksCompleted"]
+    },
+    "CertificateRecord": {
+      "title": "CertificateRecord",
+      "description": "Verified internship completion or appreciation certificate",
+      "type": "object",
+      "properties": {
+        "certificateId": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "studentName": { "type": "string", "maxLength": 150 },
+        "internshipDomain": { "type": "string", "maxLength": 160 },
+        "type": { "type": "string", "enum": ["Completion", "Appreciation", "Excellence"] },
+        "status": { "type": "string", "enum": ["valid", "revoked"] }
+      },
+      "required": ["certificateId", "userId", "studentName", "type", "status"]
+    },
+    "AppNotification": {
+      "title": "AppNotification",
+      "description": "User notification entry",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 200 },
+        "message": { "type": "string", "maxLength": 1000 },
+        "isRead": { "type": "boolean" },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "userId", "title", "message", "isRead"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable append-only administrator audit log entry",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "adminId": { "type": "string", "maxLength": 128 },
+        "action": { "type": "string", "maxLength": 100 },
+        "targetType": { "type": "string", "maxLength": 64 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "timestamp": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "adminId", "action", "targetId", "timestamp"]
+    }
+  },
+  "firestore": {
+    "/adminUsers/{uid}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Authoritative active administrator allowlist"
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User profile documents"
+    },
+    "/domains/{domainId}": {
+      "schema": { "$ref": "#/entities/DomainItem" },
+      "description": "Virtual internship tracks"
+    },
+    "/internships/{internshipId}": {
+      "schema": { "$ref": "#/entities/InternshipRecord" },
+      "description": "Student internship enrollment and milestone progress"
+    },
+    "/submissions/{submissionId}": {
+      "schema": { "$ref": "#/entities/TaskSubmission" },
+      "description": "Student task submissions and verification queue"
+    },
+    "/evaluations/{evaluationId}": {
+      "schema": { "$ref": "#/entities/TaskEvaluation" },
+      "description": "Task rubric evaluations"
+    },
+    "/leaderboard/{userId}": {
+      "schema": { "$ref": "#/entities/LeaderboardEntry" },
+      "description": "Student leaderboard rankings"
+    },
+    "/certificates/{certificateId}": {
+      "schema": { "$ref": "#/entities/CertificateRecord" },
+      "description": "Issued completion and appreciation certificates"
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/AppNotification" },
+      "description": "In-app notifications scoped to userId"
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Append-only admin action audit trail"
+    }
+  }
+}

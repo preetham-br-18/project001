@@ -30,6 +30,8 @@ export default function App() {
         if (isAdmin) setActiveTab('admin');
         else if (user.role === 'company') setActiveTab('company');
         else setActiveTab('dashboard');
+      } else if (activeTab === 'admin' && !isAdmin) {
+        setActiveTab(user.role === 'company' ? 'company' : 'dashboard');
       }
     } else if (
       activeTab === 'dashboard' ||
@@ -41,7 +43,7 @@ export default function App() {
     ) {
       setActiveTab('home');
     }
-  }, [user, isAdmin, loading]);
+  }, [user, isAdmin, loading, activeTab]);
 
   const openAuth = (mode: 'login' | 'register' = 'login') => {
     setAuthMode(mode);

@@ -28,7 +28,7 @@ import { exportToCsv } from '../utils/adminUtils';
 type AdminSubTab = 'queue' | 'roster' | 'domains' | 'companies' | 'audit';
 
 export const AdminPortal: React.FC = () => {
-  const { user } = useAuth();
+  const { user, isAdmin, loading, adminRecord } = useAuth();
   const [subTab, setSubTab] = useState<AdminSubTab>('queue');
   const [submissions, setSubmissions] = useState<TaskSubmission[]>([]);
   const [queueError, setQueueError] = useState<string | null>(null);
@@ -51,6 +51,8 @@ export const AdminPortal: React.FC = () => {
   const [newDomainDesc, setNewDomainDesc] = useState('');
 
   useEffect(() => {
+    if (loading || !user || !isAdmin) return;
+
     const onLoadErr = (e: any) => {
       const detail = e?.detail;
       setQueueError(
@@ -80,7 +82,7 @@ export const AdminPortal: React.FC = () => {
       unsubOpps();
       unsubAudit();
     };
-  }, []);
+  }, [loading, user?.uid, isAdmin]);
 
   const filteredSubmissions = submissions.filter((s) => {
     if (statusFilter === 'all') return true;
@@ -165,6 +167,20 @@ export const AdminPortal: React.FC = () => {
     (s) => s.status === 'submitted' || s.status === 'pending_review'
   ).length;
 
+  if (!loading && (!user || !isAdmin)) {
+    return (
+      <div className="max-w-xl mx-auto px-4 py-16">
+        <div className="bg-white rounded-2xl border border-[#E0DFDC] p-6 text-center space-y-2">
+          <AlertTriangle className="w-8 h-8 text-amber-600 mx-auto" />
+          <h2 className="text-lg font-bold text-[#191919]">Administrator Access Required</h2>
+          <p className="text-xs text-[#666666]">
+            Your account does not currently have an active administrator authorization record.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6 animate-fadeIn">
       {/* Header */}
@@ -174,11 +190,16 @@ export const AdminPortal: React.FC = () => {
             <Shield className="w-6 h-6" />
           </div>
           <div>
-            <h1 className="text-xl sm:text-2xl font-extrabold text-[#191919]">
-              Admin Verification & Operations Portal
-            </h1>
+            <div className="flex items-center gap-2 flex-wrap">
+              <h1 className="text-xl sm:text-2xl font-extrabold text-[#191919]">
+                Admin Verification & Operations Portal
+              </h1>
+              <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-[#057642] text-[10px] font-bold uppercase">
+                {adminRecord?.status || 'active'} admin
+              </span>
+            </div>
             <p className="text-xs text-[#666666]">
-              Signed in as {user?.email} • {pendingCount} pending submissions • {users.length} total users
+              Signed in as {user?.email || user?.uid} • {pendingCount} pending submissions • {users.length} total users
             </p>
           </div>
         </div>

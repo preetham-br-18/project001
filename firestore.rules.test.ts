@@ -21,6 +21,7 @@ import {
 const PROJECT_ID = 'virintern-daa89';
 const ADMIN_UID = 'fEzJGHdgeASWWwE86wkUqhJ2Vs92';
 const ADMIN_ALT_UID = 'admin-allowlist-uid-2';
+const ADMIN_DELEGATED_UID = '5zMyE0jJrHM55OVfCYCShOOS1hx1';
 const INTERN_A_UID = 'intern-user-a-001';
 const INTERN_B_UID = 'intern-user-b-002';
 const SPOOFER_UID = 'spoofer-unverified-003';
@@ -90,6 +91,16 @@ function allowlistAdminDb() {
     .firestore();
 }
 
+function delegatedAdminDb() {
+  return testEnv
+    .authenticatedContext(ADMIN_DELEGATED_UID, {
+      email: 'admin@virintern.org',
+      email_verified: true,
+      firebase: { sign_in_provider: 'password' },
+    })
+    .firestore();
+}
+
 describe('VirIntern Production Firestore Security Rules', () => {
   before(async () => {
     setLogLevel('error');
@@ -119,6 +130,34 @@ describe('VirIntern Production Firestore Security Rules', () => {
         active: true,
         grantedBy: ADMIN_UID,
         createdAt: NOW_ISO,
+      });
+
+      await setDoc(doc(db, 'adminUsers', ADMIN_DELEGATED_UID), {
+        uid: ADMIN_DELEGATED_UID,
+        email: 'admin@virintern.org',
+        name: 'VirIntern Admin',
+        role: 'admin',
+        status: 'active',
+        active: true,
+        permissions: [
+          'manage_students',
+          'manage_roster',
+          'manage_programs',
+          'manage_projects',
+          'manage_tasks',
+          'manage_submissions',
+          'manage_evaluations',
+          'manage_verification_queue',
+          'manage_certificates',
+          'manage_leaderboard',
+          'manage_settings',
+          'manage_companies',
+          'view_admin_dashboard',
+          'view_audit_logs',
+        ],
+        grantedBy: ADMIN_UID,
+        createdAt: NOW_ISO,
+        updatedAt: NOW_ISO,
       });
 
       await setDoc(doc(db, 'domains', 'web-dev'), {
@@ -285,11 +324,12 @@ describe('VirIntern Production Firestore Security Rules', () => {
   });
 
   it('allows verified /adminUsers/{uid} allowlist admin and primary admin UID full review access', async () => {
-    for (const db of [adminDb(), allowlistAdminDb()]) {
+    for (const db of [adminDb(), allowlistAdminDb(), delegatedAdminDb()]) {
       await assertSucceeds(getDocs(collection(db, 'users')));
       await assertSucceeds(getDocs(collection(db, 'submissions')));
       await assertSucceeds(getDocs(collection(db, 'auditLogs')));
     }
+    await assertSucceeds(getDoc(doc(delegatedAdminDb(), 'adminUsers', ADMIN_DELEGATED_UID)));
   });
 
   // =========================================================================

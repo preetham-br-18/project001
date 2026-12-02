@@ -25,8 +25,38 @@ import {
   ShortlistStatus,
   RecruitmentOpportunity,
   OpportunityApprovalStatus,
-  CandidateProfileView
+  CandidateProfileView,
+  AdminUserRecord,
+  AdminPermission
 } from '../types';
+
+export const FULL_ADMIN_PERMISSIONS: AdminPermission[] = [
+  'manage_students',
+  'manage_roster',
+  'manage_programs',
+  'manage_projects',
+  'manage_tasks',
+  'manage_submissions',
+  'manage_evaluations',
+  'manage_verification_queue',
+  'manage_certificates',
+  'manage_leaderboard',
+  'manage_settings',
+  'manage_companies',
+  'view_admin_dashboard',
+  'view_audit_logs',
+];
+
+export function isActiveAdminRecord(record?: AdminUserRecord | null): boolean {
+  if (!record) return false;
+  const explicitlyInactive =
+    record.active === false ||
+    record.status === 'inactive' ||
+    record.status === 'suspended' ||
+    record.status === 'revoked';
+  if (explicitlyInactive) return false;
+  return record.active === true || record.status === 'active';
+}
 
 export const DEFAULT_SETTINGS: SystemSettings = {
   tasksPerLevel: {
@@ -45,6 +75,7 @@ import {
   doc,
   setDoc,
   getDoc,
+  getDocFromServer,
   getDocs,
   updateDoc,
   deleteDoc,
@@ -3872,6 +3903,109 @@ class DataService {
       } catch {
         // fallback
       }
+    }
+  }
+
+  // ADMIN ALLOWLIST VERIFICATION (/adminUsers/{uid})
+  public async getAdminUserRecord(uid: string): Promise<AdminUserRecord | null> {
+    if (!uid || typeof uid !== 'string' || !uid.trim()) return null;
+
+    try {
+      const ref = safeDoc('adminUsers', uid);
+      if (!ref) return null;
+      let snap;
+      try {
+        snap = await withTimeout(getDocFromServer(ref), 3500);
+      } catch {
+        snap = await withTimeout(getDoc(ref), 3000);
+      }
+      if (snap && snap.exists()) {
+        const data = snap.data() as AdminUserRecord;
+        return {
+          ...data,
+          uid: data.uid || snap.id,
+          active: data.active === true || data.status === 'active',
+          status: data.status || (data.active ? 'active' : 'inactive'),
+          permissions:
+            Array.isArray(data.permissions) && data.permissions.length > 0
+              ? data.permissions
+              : FULL_ADMIN_PERMISSIONS,
+        };
+      }
+    } catch {
+      // Non-admin accounts may receive permission-denied or not-found; return null cleanly
+    }
+    return null;
+  }
+
+  public subscribeAdminUserRecord(
+    uid: string,
+    callback: (record: AdminUserRecord | null) => void
+  ): () => void {
+    if (!uid || typeof uid !== 'string' || !uid.trim()) return () => {};
+
+    let unsubFirestore: (() => void) | null = null;
+    try {
+      const ref = safeDoc('adminUsers', uid);
+      if (ref) {
+        unsubFirestore = onSnapshot(
+          ref,
+          (snap) => {
+            if (!snap.exists()) {
+              callback(null);
+              return;
+            }
+            const data = snap.data() as AdminUserRecord;
+            callback({
+              ...data,
+              uid: data.uid || snap.id,
+              active: data.active === true || data.status === 'active',
+              status: data.status || (data.active ? 'active' : 'inactive'),
+              permissions:
+                Array.isArray(data.permissions) && data.permissions.length > 0
+                  ? data.permissions
+                  : FULL_ADMIN_PERMISSIONS,
+            });
+          },
+          () => {
+            callback(null);
+          }
+        );
+      }
+    } catch {
+      callback(null);
+    }
+
+    return () => {
+      if (unsubFirestore) unsubFirestore();
+    };
+  }
+
+  public async saveAdminUserRecord(record: AdminUserRecord): Promise<void> {
+    if (!record || !record.uid || typeof record.uid !== 'string' || !record.uid.trim()) {
+      throw new Error('Valid admin UID is required');
+    }
+    const ref = safeDoc('adminUsers', record.uid);
+    if (!ref) throw new Error('Invalid adminUsers document reference');
+
+    const now = new Date().toISOString();
+    const payload: AdminUserRecord = {
+      ...record,
+      uid: record.uid.trim(),
+      active: record.active === true || record.status === 'active',
+      status: record.status || (record.active ? 'active' : 'inactive'),
+      permissions:
+        Array.isArray(record.permissions) && record.permissions.length > 0
+          ? record.permissions
+          : FULL_ADMIN_PERMISSIONS,
+      createdAt: record.createdAt || now,
+      updatedAt: now,
+    };
+
+    try {
+      await setDoc(ref, cleanFirestoreData(payload), { merge: true });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, `adminUsers/${record.uid}`);
     }
   }
 
