@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { AlertCircle, X } from 'lucide-react';
 import { useAuth } from './contexts/AuthContext';
 import { ActiveTab, Navbar } from './components/Navbar';
 import { AuthModal } from './components/AuthModal';
@@ -14,40 +15,68 @@ import {
   OpportunitiesView,
   ProfileSettingsView,
 } from './components/PublicViews';
-import { DomainItem } from './types';
+import { DomainItem, UserProfile } from './types';
 import { dataService } from './services/dataService';
 
 export default function App() {
-  const { user, loading, isAdmin, refreshUser } = useAuth();
+  const { user, loading, isAdmin, authError, clearAuthError, refreshUser } = useAuth();
   const [activeTab, setActiveTab] = useState<ActiveTab>('home');
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
+  const prevUserUidRef = useRef<string | null>(null);
+
+  const navigateToDashboardForUser = (targetUser: UserProfile, adminFlag: boolean) => {
+    const destination: ActiveTab =
+      adminFlag || targetUser.role === 'admin'
+        ? 'admin'
+        : targetUser.role === 'company'
+        ? 'company'
+        : 'dashboard';
+    console.info('[AUTH] Dashboard navigation started', {
+      uid: targetUser.uid,
+      destination,
+      role: targetUser.role,
+    });
+    setActiveTab(destination);
+  };
 
   useEffect(() => {
     if (loading) return;
     if (user) {
-      if (activeTab === 'home') {
-        if (isAdmin) setActiveTab('admin');
-        else if (user.role === 'company') setActiveTab('company');
-        else setActiveTab('dashboard');
+      const justSignedIn = prevUserUidRef.current !== user.uid;
+      prevUserUidRef.current = user.uid;
+
+      if (justSignedIn || activeTab === 'home') {
+        if (justSignedIn) setAuthModalOpen(false);
+        navigateToDashboardForUser(user, isAdmin);
       } else if (activeTab === 'admin' && !isAdmin) {
         setActiveTab(user.role === 'company' ? 'company' : 'dashboard');
       }
-    } else if (
-      activeTab === 'dashboard' ||
-      activeTab === 'admin' ||
-      activeTab === 'company' ||
-      activeTab === 'career' ||
-      activeTab === 'profile' ||
-      activeTab === 'opportunities'
-    ) {
-      setActiveTab('home');
+    } else {
+      prevUserUidRef.current = null;
+      if (
+        activeTab === 'dashboard' ||
+        activeTab === 'admin' ||
+        activeTab === 'company' ||
+        activeTab === 'career' ||
+        activeTab === 'profile' ||
+        activeTab === 'opportunities'
+      ) {
+        setActiveTab('home');
+      }
     }
   }, [user, isAdmin, loading, activeTab]);
 
   const openAuth = (mode: 'login' | 'register' = 'login') => {
     setAuthMode(mode);
     setAuthModalOpen(true);
+  };
+
+  const handleAuthSuccess = (profile?: UserProfile) => {
+    if (profile) {
+      prevUserUidRef.current = profile.uid;
+      navigateToDashboardForUser(profile, profile.role === 'admin' || isAdmin);
+    }
   };
 
   const handleStartTrack = async (domain: DomainItem) => {
@@ -71,6 +100,25 @@ export default function App() {
         onSelectTab={setActiveTab}
         onOpenAuth={openAuth}
       />
+
+      {authError && !authModalOpen && (
+        <div className="max-w-7xl mx-auto w-full px-4 sm:px-6 pt-4 no-print">
+          <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 flex items-start justify-between gap-3 text-xs text-red-800 shadow-2xs">
+            <div className="flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+              <span>{authError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={clearAuthError}
+              className="p-0.5 rounded hover:bg-red-100 text-red-600 cursor-pointer"
+              aria-label="Dismiss authentication alert"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
 
       <main className="flex-1 pb-12">
         {loading ? (
@@ -141,6 +189,7 @@ export default function App() {
         isOpen={authModalOpen}
         initialMode={authMode}
         onClose={() => setAuthModalOpen(false)}
+        onSuccess={handleAuthSuccess}
       />
     </div>
   );

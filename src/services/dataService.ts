@@ -94,6 +94,20 @@ function withTimeout<T>(promise: Promise<T>, ms = 6500): Promise<T> {
   ]);
 }
 
+async function fetchWithTimeout(
+  input: RequestInfo | URL,
+  init: RequestInit = {},
+  ms = 3000
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ms);
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // Safeguard Firestore doc creation against undefined arguments that trigger internal ResourcePath.fromString indexOf errors
 function safeDoc(collectionName: string, ...segments: (string | undefined | null)[]) {
   if (!collectionName || typeof collectionName !== 'string' || !collectionName.trim()) return null;
@@ -1148,23 +1162,30 @@ class DataService {
       this.setLocal('questions', INTERVIEW_QUESTIONS_SEED);
     }
 
-    // Attempt firestore bootstrap silently
-    try {
-      const pkgRef = doc(db, 'packages', DEFAULT_PACKAGE.id);
-      const pkgSnap = await getDoc(pkgRef);
-      if (!pkgSnap.exists()) {
-        await setDoc(pkgRef, DEFAULT_PACKAGE);
-      }
-
-      // Bootstrap packageBenefits if Firestore collection is empty
-      const benefitsSnap = await getDocs(collection(db, 'packageBenefits'));
-      if (benefitsSnap.empty) {
-        for (const benefit of DEFAULT_PACKAGE_BENEFITS) {
-          await setDoc(doc(db, 'packageBenefits', benefit.id), benefit);
+    // Attempt firestore bootstrap silently only when authenticated (with bounded timeouts)
+    if (auth?.currentUser) {
+      try {
+        const pkgRef = doc(db, 'packages', DEFAULT_PACKAGE.id);
+        const pkgSnap = await withTimeout(getDoc(pkgRef), 3000);
+        if (!pkgSnap.exists()) {
+          await withTimeout(setDoc(pkgRef, DEFAULT_PACKAGE), 3000);
         }
+
+        // Bootstrap packageBenefits if Firestore collection is empty
+        const benefitsSnap = await withTimeout(getDocs(collection(db, 'packageBenefits')), 3000);
+        if (benefitsSnap.empty) {
+          await withTimeout(
+            Promise.all(
+              DEFAULT_PACKAGE_BENEFITS.map((benefit) =>
+                setDoc(doc(db, 'packageBenefits', benefit.id), benefit)
+              )
+            ),
+            3500
+          );
+        }
+      } catch {
+        // Firestore offline or rules not deployed yet; local storage guarantees full function
       }
-    } catch (err) {
-      // Firestore offline or rules not deployed yet; local storage guarantees full function
     }
   }
 
@@ -3633,52 +3654,67 @@ class DataService {
     return local;
   }
 
-  public async getUserProfile(uid: string): Promise<UserProfile | null> {
-    if (!uid || typeof uid !== 'string' || !uid.trim()) return null;
+  public async getUserProfileWithStatus(uid: string): Promise<{
+    user: UserProfile | null;
+    fromFirestore: boolean;
+    errorCode?: string;
+  }> {
+    if (!uid || typeof uid !== 'string' || !uid.trim()) {
+      return { user: null, fromFirestore: false };
+    }
 
     const local = this.getLocal<UserProfile | null>(`user_${uid}`, null);
-    if (local) {
-      // Revalidate in background without blocking caller
-      fetch(`/api/users/${uid}`).then(async (res) => {
+    const allUsers = this.getLocal<UserProfile[]>('all_users', []);
+    const cachedUser = allUsers.find((u) => u.uid === uid) || null;
+
+    const firestoreTask = (async (): Promise<{
+      user: UserProfile | null;
+      errorCode?: string;
+    }> => {
+      try {
+        const ref = safeDoc('users', uid);
+        if (!ref) return { user: null };
+        const snap = await withTimeout(getDoc(ref), 3500);
+        if (snap && snap.exists()) {
+          return { user: { ...(snap.data() as UserProfile), uid } };
+        }
+        return { user: null };
+      } catch (err: any) {
+        const code = err?.code || (err?.message === 'timeout' ? 'timeout' : 'firestore-read-error');
+        return { user: null, errorCode: String(code) };
+      }
+    })();
+
+    const serverTask = (async (): Promise<UserProfile | null> => {
+      try {
+        const res = await fetchWithTimeout(`/api/users/${encodeURIComponent(uid)}`, { cache: 'no-store' }, 2500);
         if (res.ok) {
           const data = await res.json();
-          if (data.user) {
-            this.setLocal(`user_${uid}`, data.user);
-            this.emit(`user_${uid}`, data.user);
-          }
+          if (data?.user) return data.user as UserProfile;
         }
-      }).catch(() => {});
-      return local;
+      } catch {}
+      return null;
+    })();
+
+    const [fsResult, serverUser] = await Promise.all([firestoreTask, serverTask]);
+
+    if (fsResult.user) {
+      this.setLocal(`user_${uid}`, fsResult.user);
+      return { user: fsResult.user, fromFirestore: true };
     }
 
-    const allUsers = this.getLocal<UserProfile[]>('all_users', []);
-    const cachedUser = allUsers.find(u => u.uid === uid);
-    if (cachedUser) return cachedUser;
-
-    try {
-      const res = await fetch(`/api/users/${uid}`);
-      if (res.ok) {
-        const data = await res.json();
-        if (data.user) {
-          this.setLocal(`user_${uid}`, data.user);
-          return data.user;
-        }
-      }
-    } catch {}
-
-    try {
-      const ref = safeDoc('users', uid);
-      if (!ref) return null;
-      const snap = await withTimeout(getDoc(ref), 3500);
-      if (snap && snap.exists()) {
-        const u = snap.data() as UserProfile;
-        this.setLocal(`user_${uid}`, u);
-        return u;
-      }
-    } catch (e) {
-      // fallback
+    if (serverUser) {
+      this.setLocal(`user_${uid}`, serverUser);
+      return { user: serverUser, fromFirestore: false, errorCode: fsResult.errorCode };
     }
-    return null;
+
+    const fallback = local || cachedUser;
+    return { user: fallback, fromFirestore: false, errorCode: fsResult.errorCode };
+  }
+
+  public async getUserProfile(uid: string): Promise<UserProfile | null> {
+    const res = await this.getUserProfileWithStatus(uid);
+    return res.user;
   }
 
   public subscribeUserProfile(uid: string, callback: (user: UserProfile | null) => void): () => void {
@@ -3767,6 +3803,34 @@ class DataService {
     };
   }
 
+  public syncUserLocalAndServer(user: UserProfile): void {
+    if (!user || !user.uid || typeof user.uid !== 'string' || !user.uid.trim()) return;
+
+    this.setLocal(`user_${user.uid}`, user);
+    if (typeof window !== 'undefined' && user.name && user.name.toLowerCase() !== 'student' && user.name.toLowerCase() !== 'intern') {
+      if (user.email) localStorage.setItem(`virintern_user_name_${user.email.toLowerCase().trim()}`, user.name);
+      if (user.uid) localStorage.setItem(`virintern_user_name_${user.uid}`, user.name);
+      localStorage.setItem('virintern_last_signup_name', user.name);
+    }
+    const all = this.getLocal<UserProfile[]>('all_users', []);
+    const idx = all.findIndex(u => u.uid === user.uid);
+    if (idx >= 0) {
+      all[idx] = user;
+    } else {
+      all.push(user);
+    }
+    this.setLocal('all_users', all);
+    this.emit(`user_${user.uid}`, user);
+    this.emit('all_users', all);
+
+    // Non-blocking background sync to Express store
+    fetchWithTimeout('/api/users', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(user)
+    }, 3000).catch(() => {});
+  }
+
   public async saveUser(user: UserProfile): Promise<void> {
     if (!user || !user.uid || typeof user.uid !== 'string' || !user.uid.trim()) return;
 
@@ -3776,7 +3840,7 @@ class DataService {
       if (user.uid) localStorage.setItem(`virintern_user_name_${user.uid}`, user.name);
       localStorage.setItem('virintern_last_signup_name', user.name);
     }
-    const all = await this.getAllUsers();
+    const all = this.getLocal<UserProfile[]>('all_users', []);
     const idx = all.findIndex(u => u.uid === user.uid);
     if (idx >= 0) {
       all[idx] = user;
@@ -3788,23 +3852,28 @@ class DataService {
     this.emit(`user_${user.uid}`, user);
     this.emit('all_users', all);
 
-    // Persist to server backend
-    try {
-      await fetch('/api/users', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(user)
-      });
-    } catch {}
+    // Persist to server backend and Firestore in parallel with strict timeouts so login/UI never hang
+    const serverWrite = fetchWithTimeout('/api/users', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(user)
+    }, 3000).catch((err) => {
+      console.warn('[AUTH] Backend /api/users sync warning:', err?.message || err);
+    });
 
-    try {
-      const ref = safeDoc('users', user.uid);
-      if (ref) {
-        await setDoc(ref, cleanFirestoreData(user), { merge: true });
+    const firestoreWrite = (async () => {
+      try {
+        const ref = safeDoc('users', user.uid);
+        if (ref) {
+          await withTimeout(setDoc(ref, cleanFirestoreData(user), { merge: true }), 3500);
+        }
+      } catch (err: any) {
+        const code = err?.code || (err?.message === 'timeout' ? 'timeout' : 'firestore-write-error');
+        console.warn('[AUTH] Firestore user save warning:', { operation: 'saveUser', code, uid: user.uid });
       }
-    } catch (err) {
-      // fallback
-    }
+    })();
+
+    await Promise.allSettled([serverWrite, firestoreWrite]);
   }
 
   // E-AGREEMENT PERSISTENCE (Stored in Firebase database e_agreements + users)
@@ -3907,35 +3976,44 @@ class DataService {
   }
 
   // ADMIN ALLOWLIST VERIFICATION (/adminUsers/{uid})
-  public async getAdminUserRecord(uid: string): Promise<AdminUserRecord | null> {
-    if (!uid || typeof uid !== 'string' || !uid.trim()) return null;
+  public async getAdminUserRecordWithStatus(uid: string): Promise<{
+    record: AdminUserRecord | null;
+    errorCode?: string;
+  }> {
+    if (!uid || typeof uid !== 'string' || !uid.trim()) {
+      return { record: null };
+    }
 
     try {
       const ref = safeDoc('adminUsers', uid);
-      if (!ref) return null;
-      let snap;
-      try {
-        snap = await withTimeout(getDocFromServer(ref), 3500);
-      } catch {
-        snap = await withTimeout(getDoc(ref), 3000);
-      }
+      if (!ref) return { record: null };
+      // memoryLocalCache() is enabled on db, so a single bounded getDoc hits the server directly
+      const snap = await withTimeout(getDoc(ref), 3500);
       if (snap && snap.exists()) {
         const data = snap.data() as AdminUserRecord;
         return {
-          ...data,
-          uid: data.uid || snap.id,
-          active: data.active === true || data.status === 'active',
-          status: data.status || (data.active ? 'active' : 'inactive'),
-          permissions:
-            Array.isArray(data.permissions) && data.permissions.length > 0
-              ? data.permissions
-              : FULL_ADMIN_PERMISSIONS,
+          record: {
+            ...data,
+            uid: data.uid || snap.id,
+            active: data.active === true || data.status === 'active',
+            status: data.status || (data.active ? 'active' : 'inactive'),
+            permissions:
+              Array.isArray(data.permissions) && data.permissions.length > 0
+                ? data.permissions
+                : FULL_ADMIN_PERMISSIONS,
+          },
         };
       }
-    } catch {
-      // Non-admin accounts may receive permission-denied or not-found; return null cleanly
+      return { record: null };
+    } catch (err: any) {
+      const code = err?.code || (err?.message === 'timeout' ? 'timeout' : 'admin-lookup-error');
+      return { record: null, errorCode: String(code) };
     }
-    return null;
+  }
+
+  public async getAdminUserRecord(uid: string): Promise<AdminUserRecord | null> {
+    const res = await this.getAdminUserRecordWithStatus(uid);
+    return res.record;
   }
 
   public subscribeAdminUserRecord(

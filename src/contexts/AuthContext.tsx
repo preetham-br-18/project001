@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
   onAuthStateChanged,
   signInWithEmailAndPassword,
@@ -33,6 +33,8 @@ interface AuthContextValue {
   firebaseUser: FirebaseUser | null;
   adminRecord: AdminUserRecord | null;
   loading: boolean;
+  authError: string | null;
+  clearAuthError: () => void;
   isAdmin: boolean;
   isFirebaseReady: boolean;
   hasAdminPermission: (permission: AdminPermission) => boolean;
@@ -68,8 +70,24 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [adminRecord, setAdminRecord] = useState<AdminUserRecord | null>(null);
   const [loading, setLoading] = useState(true);
+  const [authError, setAuthError] = useState<string | null>(null);
 
-  const persistSessionUser = (profile: UserProfile | null) => {
+  // Prevent race conditions between explicit login/signup/redirect calls and onAuthStateChanged
+  const inFlightResolutionRef = useRef<Map<string, Promise<UserProfile>>>(new Map());
+  const pendingOverridesRef = useRef<Partial<UserProfile> | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const clearAuthError = useCallback(() => setAuthError(null), []);
+
+  const persistSessionUser = useCallback((profile: UserProfile | null) => {
+    if (!mountedRef.current) return;
     setUser(profile);
     try {
       if (profile) {
@@ -78,7 +96,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         localStorage.removeItem(SESSION_STORAGE_KEY);
       }
     } catch {}
-  };
+  }, []);
 
   const assertFirebaseAuthReady = () => {
     if (!isFirebaseConfigured || !auth) {
@@ -89,76 +107,195 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return auth;
   };
 
-  const buildProfileFromFirebase = async (
-    fbUser: FirebaseUser,
-    overrides?: Partial<UserProfile>
-  ): Promise<UserProfile> => {
-    const email = (fbUser.email || overrides?.email || '').toLowerCase().trim();
-    const [existing, adminDoc] = await Promise.all([
-      dataService.getUserProfile(fbUser.uid),
-      dataService.getAdminUserRecord(fbUser.uid),
-    ]);
-    setAdminRecord(adminDoc);
+  const resolveAuthenticatedSession = useCallback(
+    async (
+      fbUser: FirebaseUser,
+      options?: {
+        source?: 'login' | 'register' | 'google' | 'redirect' | 'auth-state-change';
+        overrides?: Partial<UserProfile>;
+      }
+    ): Promise<UserProfile> => {
+      const uid = fbUser.uid;
+      const existingInFlight = inFlightResolutionRef.current.get(uid);
+      if (existingInFlight) {
+        return existingInFlight;
+      }
 
-    const isBootstrapAdmin = isAuthorizedAdmin(fbUser.uid, email);
-    const isAllowlistAdmin = isActiveAdminRecord(adminDoc);
-    const adminCheck = isBootstrapAdmin || isAllowlistAdmin;
+      const mergedOverrides: Partial<UserProfile> | undefined =
+        options?.overrides || pendingOverridesRef.current || undefined;
 
-    const fallbackNonAdminRole: UserRole =
-      overrides?.role && overrides.role !== 'admin'
-        ? overrides.role
-        : existing?.role && existing.role !== 'admin'
-        ? existing.role
-        : 'student';
+      const task = (async (): Promise<UserProfile> => {
+        const email = (fbUser.email || mergedOverrides?.email || '').toLowerCase().trim();
 
-    const resolvedRole: UserRole = adminCheck ? 'admin' : fallbackNonAdminRole;
+        console.info('[AUTH] User profile fetching started', {
+          uid,
+          source: options?.source || 'session',
+        });
 
-    const resolvedName =
-      overrides?.name ||
-      fbUser.displayName ||
-      adminDoc?.name ||
-      (existing?.name &&
-      existing.name.toLowerCase() !== 'student' &&
-      existing.name.toLowerCase() !== 'intern'
-        ? existing.name
-        : email.split('@')[0] || 'Student');
+        const [profileLookup, adminLookup] = await Promise.all([
+          dataService.getUserProfileWithStatus(uid),
+          dataService.getAdminUserRecordWithStatus(uid),
+        ]);
 
-    const now = new Date().toISOString();
-    const profile: UserProfile = {
-      uid: fbUser.uid,
-      name: resolvedName,
-      email,
-      photoURL: fbUser.photoURL || existing?.photoURL,
-      role: resolvedRole,
-      selectedDomain: existing?.selectedDomain,
-      referralCode:
-        existing?.referralCode || `VIR${Math.floor(1000 + Math.random() * 9000)}`,
-      referredBy: overrides?.referredBy || existing?.referredBy,
-      internshipStatus: existing?.internshipStatus || 'none',
-      internshipStartDate: existing?.internshipStartDate,
-      internshipEndDate: existing?.internshipEndDate,
-      progress: existing?.progress ?? 0,
-      agreementAccepted: existing?.agreementAccepted ?? false,
-      agreementAcceptedAt: existing?.agreementAcceptedAt,
-      agreementVersion: existing?.agreementVersion,
-      hasPaidPackage: existing?.hasPaidPackage ?? false,
-      paidPackageAt: existing?.paidPackageAt,
-      isSuspended: existing?.isSuspended ?? false,
-      skills: existing?.skills,
-      bio: existing?.bio,
-      resumeUrl: existing?.resumeUrl,
-      githubProfileUrl: existing?.githubProfileUrl,
-      linkedinProfileUrl: existing?.linkedinProfileUrl,
-      consentShareProfile: existing?.consentShareProfile ?? true,
-      consentShareResume: existing?.consentShareResume ?? true,
-      companyId: existing?.companyId,
-      createdAt: existing?.createdAt || now,
-      updatedAt: now,
-    };
+        if (profileLookup.errorCode) {
+          console.warn('[AUTH] Firestore profile fetch note', {
+            operation: 'getUserProfile',
+            code: profileLookup.errorCode,
+            uid,
+          });
+        }
 
-    await dataService.saveUser(profile);
-    return profile;
-  };
+        const existing = profileLookup.user;
+        const adminDoc = adminLookup.record;
+
+        console.info('[AUTH] User role verification started', { uid });
+
+        if (adminLookup.errorCode && adminLookup.errorCode !== 'not-found') {
+          console.warn('[AUTH] Admin record lookup note', {
+            operation: 'getAdminUserRecord',
+            code: adminLookup.errorCode,
+            uid,
+          });
+        }
+
+        const isBootstrapAdmin = isAuthorizedAdmin(uid, email);
+        const isAllowlistAdmin = isActiveAdminRecord(adminDoc);
+        const isExplicitlyDisabledAdmin = Boolean(
+          adminDoc && !isAllowlistAdmin && !isBootstrapAdmin
+        );
+        const profileClaimedAdmin =
+          existing?.role === 'admin' && !isBootstrapAdmin && !isAllowlistAdmin;
+
+        if (isExplicitlyDisabledAdmin || profileClaimedAdmin) {
+          const denialCode =
+            adminLookup.errorCode ||
+            (isExplicitlyDisabledAdmin ? 'admin-inactive' : 'admin-record-missing');
+          console.error('[AUTH] Admin/student verification completed (admin access denied)', {
+            operation: 'verifyAdminRole',
+            code: denialCode,
+            uid,
+          });
+
+          const denialMessage = isExplicitlyDisabledAdmin
+            ? 'Administrator access denied: your admin account is currently inactive or suspended. Please contact a super administrator.'
+            : adminLookup.errorCode === 'permission-denied'
+            ? 'Administrator verification failed due to Firestore permissions (permission-denied). Please ensure Firestore rules are deployed for adminUsers.'
+            : 'Administrator authorization failed: no active admin record was found in adminUsers for this account.';
+
+          if (auth) {
+            await signOut(auth).catch(() => {});
+          }
+          if (mountedRef.current) {
+            setFirebaseUser(null);
+            setAdminRecord(null);
+            persistSessionUser(null);
+            setAuthError(denialMessage);
+          }
+          const denialErr = new Error(denialMessage) as Error & { code?: string };
+          denialErr.code = denialCode;
+          throw denialErr;
+        }
+
+        const adminCheck = isBootstrapAdmin || isAllowlistAdmin;
+        const fallbackNonAdminRole: UserRole =
+          mergedOverrides?.role && mergedOverrides.role !== 'admin'
+            ? mergedOverrides.role
+            : existing?.role && existing.role !== 'admin'
+            ? existing.role
+            : 'student';
+
+        const resolvedRole: UserRole = adminCheck ? 'admin' : fallbackNonAdminRole;
+
+        console.info('[AUTH] Admin/student verification completed', {
+          uid,
+          role: resolvedRole,
+          isAdmin: adminCheck,
+          profileFound: Boolean(existing),
+          fromFirestore: profileLookup.fromFirestore,
+        });
+
+        let resolvedProfile: UserProfile;
+
+        if (existing) {
+          // Preserve existing student/user profile data without overwriting Firestore fields on login
+          const existingValidName =
+            existing.name &&
+            existing.name.toLowerCase() !== 'student' &&
+            existing.name.toLowerCase() !== 'intern'
+              ? existing.name
+              : undefined;
+
+          resolvedProfile = {
+            ...existing,
+            uid,
+            email: email || existing.email || '',
+            name:
+              mergedOverrides?.name ||
+              existingValidName ||
+              fbUser.displayName ||
+              adminDoc?.name ||
+              (email ? email.split('@')[0] : 'Student'),
+            photoURL: fbUser.photoURL || existing.photoURL,
+            role: resolvedRole,
+          };
+
+          // Always sync local cache & Express store non-blockingly; backfill Firestore only if missing remotely
+          if (profileLookup.fromFirestore) {
+            dataService.syncUserLocalAndServer(resolvedProfile);
+          } else {
+            dataService.syncUserLocalAndServer(resolvedProfile);
+            void dataService.saveUser(resolvedProfile);
+          }
+        } else {
+          // Missing profile fallback: construct initial profile cleanly without blocking navigation
+          const now = new Date().toISOString();
+          const resolvedName =
+            mergedOverrides?.name ||
+            fbUser.displayName ||
+            adminDoc?.name ||
+            (email ? email.split('@')[0] : 'Student');
+
+          resolvedProfile = {
+            uid,
+            name: resolvedName,
+            email,
+            photoURL: fbUser.photoURL || undefined,
+            role: resolvedRole,
+            referralCode: `VIR${Math.floor(1000 + Math.random() * 9000)}`,
+            referredBy: mergedOverrides?.referredBy,
+            internshipStatus: 'none',
+            progress: 0,
+            agreementAccepted: false,
+            hasPaidPackage: false,
+            isSuspended: false,
+            consentShareProfile: true,
+            consentShareResume: true,
+            createdAt: now,
+            updatedAt: now,
+          };
+
+          await dataService.saveUser(resolvedProfile);
+        }
+
+        if (mountedRef.current) {
+          setFirebaseUser(fbUser);
+          setAdminRecord(adminDoc);
+          setAuthError(null);
+          persistSessionUser(resolvedProfile);
+        }
+
+        return resolvedProfile;
+      })();
+
+      inFlightResolutionRef.current.set(uid, task);
+      try {
+        return await task;
+      } finally {
+        inFlightResolutionRef.current.delete(uid);
+      }
+    },
+    [persistSessionUser]
+  );
 
   useEffect(() => {
     if (!isFirebaseConfigured || !auth) {
@@ -169,6 +306,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return;
     }
 
+    let isActive = true;
     let unsubProfile: (() => void) | null = null;
     let unsubAdminDoc: (() => void) | null = null;
     let latestAdminDoc: AdminUserRecord | null = null;
@@ -176,25 +314,41 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     // Complete any pending Google redirect sign-in if popup was blocked
     getRedirectResult(auth)
       .then(async (redirectCred) => {
-        if (redirectCred?.user) {
-          let pendingRole: UserRole = 'student';
-          try {
-            const rawRole = sessionStorage.getItem(PENDING_GOOGLE_ROLE_KEY);
-            if (rawRole === 'company') pendingRole = 'company';
-            sessionStorage.removeItem(PENDING_GOOGLE_ROLE_KEY);
-          } catch {}
-          const profile = await buildProfileFromFirebase(redirectCred.user, {
-            role: pendingRole,
+        if (!isActive || !redirectCred?.user) return;
+        console.info('[AUTH] Firebase authentication successful', { method: 'google-redirect' });
+        console.info('[AUTH] User UID retrieved', { uid: redirectCred.user.uid });
+        let pendingRole: UserRole = 'student';
+        try {
+          const rawRole = sessionStorage.getItem(PENDING_GOOGLE_ROLE_KEY);
+          if (rawRole === 'company') pendingRole = 'company';
+          sessionStorage.removeItem(PENDING_GOOGLE_ROLE_KEY);
+        } catch {}
+        pendingOverridesRef.current = { role: pendingRole };
+        try {
+          await resolveAuthenticatedSession(redirectCred.user, {
+            source: 'redirect',
+            overrides: { role: pendingRole },
           });
-          persistSessionUser(profile);
+          console.info('[AUTH] Login completed', {
+            uid: redirectCred.user.uid,
+            method: 'google-redirect',
+          });
+        } finally {
+          pendingOverridesRef.current = null;
         }
       })
       .catch((err) => {
-        console.warn('Google redirect completion note:', getFriendlyAuthErrorMessage(err));
+        const code = extractFirebaseErrorCode(err) || 'redirect-error';
+        console.warn('[AUTH] Google redirect note', {
+          operation: 'getRedirectResult',
+          code,
+          message: getFriendlyAuthErrorMessage(err),
+        });
       });
 
     const unsubAuth = onAuthStateChanged(auth, async (fbUser) => {
-      setFirebaseUser(fbUser);
+      if (!isActive) return;
+
       if (unsubProfile) {
         unsubProfile();
         unsubProfile = null;
@@ -204,12 +358,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         unsubAdminDoc = null;
       }
 
+      setFirebaseUser(fbUser);
+
       if (fbUser) {
         try {
-          const profile = await buildProfileFromFirebase(fbUser);
-          persistSessionUser(profile);
+          const profile = await resolveAuthenticatedSession(fbUser, {
+            source: 'auth-state-change',
+          });
+          if (!isActive) return;
 
           unsubAdminDoc = dataService.subscribeAdminUserRecord(fbUser.uid, (freshAdmin) => {
+            if (!isActive) return;
             latestAdminDoc = freshAdmin;
             setAdminRecord(freshAdmin);
             setUser((prev) => {
@@ -231,33 +390,47 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           });
 
           unsubProfile = dataService.subscribeUserProfile(fbUser.uid, (fresh) => {
-            if (fresh) {
-              const verifiedAdmin =
-                isAuthorizedAdmin(fresh.uid, fresh.email) || isActiveAdminRecord(latestAdminDoc);
-              const safeRole: UserRole = verifiedAdmin
-                ? 'admin'
-                : fresh.role === 'company'
-                ? 'company'
-                : 'student';
-              persistSessionUser({ ...fresh, role: safeRole });
-            }
+            if (!isActive || !fresh) return;
+            const verifiedAdmin =
+              isAuthorizedAdmin(fresh.uid, fresh.email) || isActiveAdminRecord(latestAdminDoc);
+            const safeRole: UserRole = verifiedAdmin
+              ? 'admin'
+              : fresh.role === 'company'
+              ? 'company'
+              : 'student';
+            persistSessionUser({ ...fresh, role: safeRole });
           });
-        } catch (err) {
-          console.warn('Auth profile sync error:', err);
+
+          if (profile) {
+            setAuthError(null);
+          }
+        } catch (err: any) {
+          const code = extractFirebaseErrorCode(err) || err?.code || 'auth-state-sync-error';
+          console.error('[AUTH] Auth state session sync error', {
+            operation: 'onAuthStateChanged',
+            code,
+            message: err?.message || String(err),
+          });
+          if (isActive) {
+            setAuthError(err?.message || getFriendlyAuthErrorMessage(err));
+          }
+        } finally {
+          if (isActive) setLoading(false);
         }
       } else {
         setAdminRecord(null);
         persistSessionUser(null);
+        if (isActive) setLoading(false);
       }
-      setLoading(false);
     });
 
     return () => {
+      isActive = false;
       unsubAuth();
       if (unsubProfile) unsubProfile();
       if (unsubAdminDoc) unsubAdminDoc();
     };
-  }, []);
+  }, [persistSessionUser, resolveAuthenticatedSession]);
 
   const loginWithEmail = async (email: string, password: string): Promise<UserProfile> => {
     const firebaseAuth = assertFirebaseAuthReady();
@@ -269,13 +442,29 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       throw new Error('Please enter your password.');
     }
 
+    setAuthError(null);
+    console.info('[AUTH] Login started', { method: 'email' });
+
     try {
       const cred = await signInWithEmailAndPassword(firebaseAuth, cleanEmail, password);
-      const profile = await buildProfileFromFirebase(cred.user);
-      persistSessionUser(profile);
+      console.info('[AUTH] Firebase authentication successful', { method: 'email' });
+      console.info('[AUTH] User UID retrieved', { uid: cred.user.uid });
+
+      const profile = await resolveAuthenticatedSession(cred.user, { source: 'login' });
+      console.info('[AUTH] Login completed', { uid: profile.uid, role: profile.role });
       return profile;
     } catch (fbErr: unknown) {
-      throw new Error(getFriendlyAuthErrorMessage(fbErr));
+      const code = extractFirebaseErrorCode(fbErr) || (fbErr as any)?.code || 'login-error';
+      const friendly = getFriendlyAuthErrorMessage(fbErr);
+      console.error('[AUTH] Login error', {
+        operation: 'loginWithEmail',
+        code,
+        message: fbErr instanceof Error ? fbErr.message : String(fbErr),
+      });
+      if (mountedRef.current) setAuthError(friendly);
+      throw new Error(friendly);
+    } finally {
+      pendingOverridesRef.current = null;
     }
   };
 
@@ -298,28 +487,52 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       throw new Error('Password must be at least 6 characters long.');
     }
 
+    setAuthError(null);
+    console.info('[AUTH] Login started', { method: 'email-register' });
+
+    const overrides: Partial<UserProfile> = {
+      name: cleanName,
+      role: requestedRole,
+      referredBy: params.referralCode?.trim() || undefined,
+    };
+    pendingOverridesRef.current = overrides;
+
     try {
       const cred = await createUserWithEmailAndPassword(
         firebaseAuth,
         cleanEmail,
         params.password
       );
+      console.info('[AUTH] Firebase authentication successful', { method: 'email-register' });
+      console.info('[AUTH] User UID retrieved', { uid: cred.user.uid });
+
       await updateProfile(cred.user, { displayName: cleanName }).catch(() => {});
-      const profile = await buildProfileFromFirebase(cred.user, {
-        name: cleanName,
-        role: requestedRole,
-        referredBy: params.referralCode?.trim() || undefined,
+
+      const profile = await resolveAuthenticatedSession(cred.user, {
+        source: 'register',
+        overrides,
       });
 
       if (params.referralCode?.trim()) {
-        await dataService
+        void dataService
           .trackReferralSignup(params.referralCode.trim(), profile)
           .catch(() => {});
       }
-      persistSessionUser(profile);
+
+      console.info('[AUTH] Login completed', { uid: profile.uid, role: profile.role });
       return profile;
     } catch (fbErr: unknown) {
-      throw new Error(getFriendlyAuthErrorMessage(fbErr));
+      const code = extractFirebaseErrorCode(fbErr) || (fbErr as any)?.code || 'register-error';
+      const friendly = getFriendlyAuthErrorMessage(fbErr);
+      console.error('[AUTH] Registration error', {
+        operation: 'registerWithEmail',
+        code,
+        message: fbErr instanceof Error ? fbErr.message : String(fbErr),
+      });
+      if (mountedRef.current) setAuthError(friendly);
+      throw new Error(friendly);
+    } finally {
+      pendingOverridesRef.current = null;
     }
   };
 
@@ -333,6 +546,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     try {
       await sendPasswordResetEmail(firebaseAuth, cleanEmail);
     } catch (fbErr: unknown) {
+      const code = extractFirebaseErrorCode(fbErr) || 'reset-password-error';
+      console.error('[AUTH] Password reset error', {
+        operation: 'resetPassword',
+        code,
+        message: fbErr instanceof Error ? fbErr.message : String(fbErr),
+      });
       throw new Error(getFriendlyAuthErrorMessage(fbErr));
     }
   };
@@ -341,21 +560,46 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const firebaseAuth = assertFirebaseAuthReady();
     const requestedRole: UserRole = role === 'company' ? 'company' : 'student';
 
+    setAuthError(null);
+    console.info('[AUTH] Login started', { method: 'google' });
+
+    const overrides: Partial<UserProfile> = { role: requestedRole };
+    pendingOverridesRef.current = overrides;
+
     try {
       const cred = await signInWithPopup(firebaseAuth, googleProvider);
-      const profile = await buildProfileFromFirebase(cred.user, { role: requestedRole });
-      persistSessionUser(profile);
+      console.info('[AUTH] Firebase authentication successful', { method: 'google' });
+      console.info('[AUTH] User UID retrieved', { uid: cred.user.uid });
+
+      const profile = await resolveAuthenticatedSession(cred.user, {
+        source: 'google',
+        overrides,
+      });
+      console.info('[AUTH] Login completed', { uid: profile.uid, role: profile.role });
       return profile;
     } catch (fbErr: unknown) {
-      const code = extractFirebaseErrorCode(fbErr);
+      const code = extractFirebaseErrorCode(fbErr) || (fbErr as any)?.code || 'google-login-error';
       if (code === 'auth/popup-blocked') {
+        console.warn('[AUTH] Google popup blocked, switching to redirect', {
+          operation: 'loginWithGoogle',
+          code,
+        });
         try {
           sessionStorage.setItem(PENDING_GOOGLE_ROLE_KEY, requestedRole);
         } catch {}
         await signInWithRedirect(firebaseAuth, googleProvider);
         return null;
       }
-      throw new Error(getFriendlyAuthErrorMessage(fbErr));
+      const friendly = getFriendlyAuthErrorMessage(fbErr);
+      console.error('[AUTH] Google login error', {
+        operation: 'loginWithGoogle',
+        code,
+        message: fbErr instanceof Error ? fbErr.message : String(fbErr),
+      });
+      if (mountedRef.current) setAuthError(friendly);
+      throw new Error(friendly);
+    } finally {
+      pendingOverridesRef.current = null;
     }
   };
 
@@ -367,25 +611,27 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
     dataService.clearSession();
     setAdminRecord(null);
+    setAuthError(null);
     persistSessionUser(null);
   };
 
   const refreshUser = async () => {
     const targetUid = firebaseUser?.uid || user?.uid;
     if (!targetUid) return;
-    const [fresh, freshAdmin] = await Promise.all([
-      dataService.getUserProfile(targetUid),
-      dataService.getAdminUserRecord(targetUid),
+    const [profileLookup, adminLookup] = await Promise.all([
+      dataService.getUserProfileWithStatus(targetUid),
+      dataService.getAdminUserRecordWithStatus(targetUid),
     ]);
-    setAdminRecord(freshAdmin);
-    if (fresh) {
+    setAdminRecord(adminLookup.record);
+    if (profileLookup.user) {
       const verifiedAdmin =
-        isAuthorizedAdmin(fresh.uid, fresh.email) || isActiveAdminRecord(freshAdmin);
+        isAuthorizedAdmin(profileLookup.user.uid, profileLookup.user.email) ||
+        isActiveAdminRecord(adminLookup.record);
       persistSessionUser({
-        ...fresh,
+        ...profileLookup.user,
         role: verifiedAdmin
           ? 'admin'
-          : fresh.role === 'company'
+          : profileLookup.user.role === 'company'
           ? 'company'
           : 'student',
       });
@@ -417,6 +663,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         firebaseUser,
         adminRecord,
         loading,
+        authError,
+        clearAuthError,
         isAdmin,
         isFirebaseReady: isFirebaseConfigured,
         hasAdminPermission,

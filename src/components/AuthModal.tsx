@@ -13,13 +13,13 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { firebaseConfig } from '../firebase/config';
-import { UserRole } from '../types';
+import { UserProfile, UserRole } from '../types';
 
 interface AuthModalProps {
   isOpen: boolean;
   initialMode?: 'login' | 'register';
   onClose: () => void;
-  onSuccess?: () => void;
+  onSuccess?: (profile?: UserProfile) => void;
 }
 
 type AuthModalMode = 'login' | 'register' | 'reset';
@@ -36,6 +36,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     resetPassword,
     loginWithGoogle,
     isFirebaseReady,
+    authError,
+    clearAuthError,
   } = useAuth();
   const [mode, setMode] = useState<AuthModalMode>(initialMode);
   const [role, setRole] = useState<UserRole>('student');
@@ -48,25 +50,37 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [infoMessage, setInfoMessage] = useState('');
 
   useEffect(() => {
+    setSubmitting(false);
     if (isOpen) {
       setMode(initialMode);
       setError('');
       setInfoMessage('');
+      clearAuthError();
     }
-  }, [isOpen, initialMode]);
+  }, [isOpen, initialMode, clearAuthError]);
+
+  useEffect(() => {
+    if (isOpen && authError && !error) {
+      setError(authError);
+    }
+  }, [isOpen, authError, error]);
 
   if (!isOpen) return null;
 
   const switchMode = (nextMode: AuthModalMode) => {
     setMode(nextMode);
+    setSubmitting(false);
     setError('');
     setInfoMessage('');
+    clearAuthError();
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     setError('');
     setInfoMessage('');
+    clearAuthError();
     setSubmitting(true);
     try {
       if (mode === 'reset') {
@@ -77,18 +91,17 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         return;
       }
 
-      if (mode === 'login') {
-        await loginWithEmail(email, password);
-      } else {
-        await registerWithEmail({
-          name,
-          email,
-          password,
-          role,
-          referralCode,
-        });
-      }
-      onSuccess?.();
+      const profile =
+        mode === 'login'
+          ? await loginWithEmail(email, password)
+          : await registerWithEmail({
+              name,
+              email,
+              password,
+              role,
+              referralCode,
+            });
+      onSuccess?.(profile);
       onClose();
     } catch (err: any) {
       setError(err?.message || 'Authentication failed. Please try again.');
@@ -98,13 +111,15 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   };
 
   const handleGoogle = async () => {
+    if (submitting) return;
     setError('');
     setInfoMessage('');
+    clearAuthError();
     setSubmitting(true);
     try {
       const profile = await loginWithGoogle(role);
       if (profile) {
-        onSuccess?.();
+        onSuccess?.(profile);
         onClose();
       }
     } catch (err: any) {
