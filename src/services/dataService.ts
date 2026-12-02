@@ -69,7 +69,7 @@ export const DEFAULT_SETTINGS: SystemSettings = {
   crossStudentBalancing: true
 };
 import { db, auth, checkFirestoreServiceAvailability } from '../firebase/firebase';
-import { ADMIN_UID } from '../firebase/config';
+import { ADMIN_UID, firebaseConfig } from '../firebase/config';
 import {
   collection,
   doc,
@@ -87,10 +87,107 @@ import {
 import { handleFirestoreError, OperationType } from '../firebase/errorHandling';
 import { generateStudentTasks, getStudentTrackIndex } from './domainProjectsService';
 
+export type ClassifiedDbErrorCode =
+  | 'permission-denied'
+  | 'unauthenticated'
+  | 'unavailable'
+  | 'deadline-exceeded'
+  | 'not-found'
+  | 'failed-precondition'
+  | 'invalid-argument'
+  | 'service-disabled'
+  | 'network-error'
+  | 'client-timeout'
+  | 'already-approved'
+  | 'unknown';
+
+export function classifyFirestoreError(err: any): {
+  code: ClassifiedDbErrorCode;
+  message: string;
+} {
+  const rawCode = String(err?.code || '').toLowerCase().trim();
+  const rawMsg = String(err?.message || err || 'Unknown database error');
+  const lowerMsg = rawMsg.toLowerCase();
+
+  if (rawCode === 'already-approved') {
+    return { code: 'already-approved', message: rawMsg };
+  }
+  if (
+    rawCode === 'service-disabled' ||
+    lowerMsg.includes('permission denied on the service') ||
+    lowerMsg.includes('cloud firestore api has not been used')
+  ) {
+    return { code: 'service-disabled', message: rawMsg };
+  }
+  if (rawCode === 'permission-denied' || rawCode.endsWith('/permission-denied')) {
+    return { code: 'permission-denied', message: rawMsg };
+  }
+  if (rawCode === 'unauthenticated' || rawCode.endsWith('/unauthenticated')) {
+    return { code: 'unauthenticated', message: rawMsg };
+  }
+  if (rawCode === 'deadline-exceeded') {
+    return { code: 'deadline-exceeded', message: rawMsg };
+  }
+  if (rawCode === 'not-found') {
+    return { code: 'not-found', message: rawMsg };
+  }
+  if (rawCode === 'failed-precondition') {
+    return { code: 'failed-precondition', message: rawMsg };
+  }
+  if (rawCode === 'invalid-argument') {
+    return { code: 'invalid-argument', message: rawMsg };
+  }
+  if (rawCode === 'unavailable' || lowerMsg.includes('client is offline')) {
+    return { code: 'unavailable', message: rawMsg };
+  }
+  if (rawCode === 'client-timeout' || lowerMsg === 'timeout' || lowerMsg.includes('client-timeout')) {
+    return { code: 'client-timeout', message: rawMsg };
+  }
+  if (
+    lowerMsg.includes('failed to fetch') ||
+    lowerMsg.includes('networkerror') ||
+    lowerMsg.includes('network request failed') ||
+    rawCode === 'aborted'
+  ) {
+    return { code: 'network-error', message: rawMsg };
+  }
+  return { code: 'unknown', message: rawMsg };
+}
+
+function logDbDiagnostic(
+  level: 'info' | 'warn' | 'error',
+  event: 'Query started' | 'Query completed' | 'Write started' | 'Write acknowledged' | 'Error',
+  meta: {
+    operation: string;
+    path: string;
+    uid?: string | null;
+    errorCode?: string;
+    errorMessage?: string;
+    extra?: Record<string, any>;
+  }
+): void {
+  const payload = {
+    '[DB] Firebase project ID': firebaseConfig.projectId,
+    '[DB] Authenticated UID': meta.uid ?? auth?.currentUser?.uid ?? null,
+    '[DB] Firestore operation': meta.operation,
+    '[DB] Collection/document path': meta.path,
+    ...(meta.errorCode ? { '[DB] Firebase error code': meta.errorCode } : {}),
+    ...(meta.errorMessage ? { '[DB] Firebase error message': meta.errorMessage } : {}),
+    ...(meta.extra || {}),
+  };
+  console[level](`[DB] ${event}`, payload);
+}
+
 function withTimeout<T>(promise: Promise<T>, ms = 6500): Promise<T> {
   return Promise.race([
     promise,
-    new Promise<T>((_, reject) => setTimeout(() => reject(new Error('timeout')), ms))
+    new Promise<T>((_, reject) =>
+      setTimeout(() => {
+        const timeoutErr = new Error('client-timeout') as Error & { code?: string };
+        timeoutErr.code = 'client-timeout';
+        reject(timeoutErr);
+      }, ms)
+    )
   ]);
 }
 
@@ -1919,6 +2016,13 @@ class DataService {
       return age < 60000;
     });
 
+    const collectionPath = userId ? `submissions (where userId == ${userId})` : 'submissions';
+    logDbDiagnostic('info', 'Query started', {
+      operation: 'getDocs',
+      path: collectionPath,
+      uid: auth?.currentUser?.uid || userId || null,
+    });
+
     let serverFetchOk = false;
     const serverPromise = (async (): Promise<TaskSubmission[]> => {
       try {
@@ -1941,9 +2045,25 @@ class DataService {
     })();
 
     let firestoreFetchOk = false;
+    let firestoreFailure: { code: ClassifiedDbErrorCode; message: string } | null = null;
     const firestorePromise = (async (): Promise<TaskSubmission[]> => {
       const availability = await checkFirestoreServiceAvailability();
       if (!availability.available) {
+        const reasonCode: ClassifiedDbErrorCode =
+          availability.reason === 'service-disabled' ? 'service-disabled' : 'unavailable';
+        firestoreFailure = {
+          code: reasonCode,
+          message:
+            reasonCode === 'service-disabled'
+              ? `Cloud Firestore API (firestore.googleapis.com) is not enabled on Firebase project ${firebaseConfig.projectId}.`
+              : 'Firestore service is temporarily unreachable over the network.',
+        };
+        logDbDiagnostic('warn', 'Error', {
+          operation: 'getDocs',
+          path: collectionPath,
+          errorCode: firestoreFailure.code,
+          errorMessage: firestoreFailure.message,
+        });
         return [];
       }
       try {
@@ -1953,26 +2073,44 @@ class DataService {
         firestoreFetchOk = true;
         const list: TaskSubmission[] = [];
         snap.forEach(d => list.push(this.normalizeSubmission(d.data(), d.id)));
+        logDbDiagnostic('info', 'Query completed', {
+          operation: 'getDocs',
+          path: collectionPath,
+          extra: { count: list.length, source: 'firestore' },
+        });
         return list;
       } catch (error: any) {
-        const errCode = error?.code || (error?.message === 'timeout' ? 'timeout' : 'unknown');
-        console.warn('Firestore submissions query skipped/fallback:', {
-          code: errCode,
-          message: error?.message || String(error),
+        const classified = classifyFirestoreError(error);
+        firestoreFailure = classified;
+        logDbDiagnostic('warn', 'Error', {
+          operation: 'getDocs',
+          path: collectionPath,
+          errorCode: classified.code,
+          errorMessage: classified.message,
         });
-        if (!userId && typeof window !== 'undefined' && !serverFetchOk) {
-          window.dispatchEvent(new CustomEvent('virintern_submissions_load_error', {
-            detail: { code: errCode, message: error?.message || 'Unknown Firestore error' }
-          }));
-        }
         return [];
       }
     })();
 
     const [serverSubs, firestoreSubs] = await Promise.all([serverPromise, firestorePromise]);
 
-    if (!userId && (firestoreFetchOk || serverFetchOk) && typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('virintern_submissions_loaded'));
+    if (!userId && typeof window !== 'undefined') {
+      if (firestoreFetchOk || (serverFetchOk && firestoreFailure?.code === 'service-disabled')) {
+        window.dispatchEvent(new CustomEvent('virintern_submissions_loaded'));
+      } else if (firestoreFailure && !serverFetchOk) {
+        window.dispatchEvent(
+          new CustomEvent('virintern_submissions_load_error', {
+            detail: {
+              operation: 'getDocs',
+              path: 'submissions',
+              code: firestoreFailure.code,
+              message: firestoreFailure.message,
+            },
+          })
+        );
+      } else if (serverFetchOk) {
+        window.dispatchEvent(new CustomEvent('virintern_submissions_loaded'));
+      }
     }
 
     const hasAuthoritativeSource = firestoreFetchOk || serverFetchOk;
@@ -2128,11 +2266,12 @@ class DataService {
     let lastError: any = null;
 
     if (!fsAvailability.available && fsAvailability.reason === 'service-disabled') {
-      // Cloud Firestore API is not enabled on the Firebase project yet;
-      // persist directly to the live VirIntern server database (/api/submissions) instead of stalling on offline Firestore queues.
-      console.warn('[SUBMISSION] Cloud Firestore service unavailable on project; persisting via VirIntern backend API', {
+      logDbDiagnostic('warn', 'Write started', {
+        operation: 'POST /api/submissions (Firestore service-disabled fallback)',
         path: `submissions/${targetSubId}`,
-        taskNumber: taskNum,
+        uid: currentUid,
+        errorCode: 'service-disabled',
+        errorMessage: `Cloud Firestore API is not enabled on Firebase project ${firebaseConfig.projectId}; persisting via Express backend.`,
       });
       const backendPayload = buildPayload(allowedCreateFields, {
         id: targetSubId,
@@ -2169,10 +2308,11 @@ class DataService {
       }
       savedViaBackend = true;
     } else {
-      console.info('[SUBMISSION] Firestore write started', {
+      logDbDiagnostic('info', 'Write started', {
+        operation: 'setDoc/updateDoc',
         path: `submissions/${targetSubId}`,
-        taskNumber: taskNum,
         uid: currentUid,
+        extra: { taskNumber: taskNum },
       });
 
       const maxAttempts = 2;
@@ -2184,19 +2324,14 @@ class DataService {
           try {
             existingSnap = await withTimeout(getDocFromServer(targetRef), 5000);
           } catch (readErr: any) {
-            const readCode = String(
-              readErr?.code || (readErr?.message === 'timeout' ? 'timeout' : 'unknown')
-            );
-            const isOfflineErr =
-              readCode === 'unavailable' ||
-              readCode === 'timeout' ||
-              String(readErr?.message || '').includes('offline');
-            // Never read uncommitted memoryLocalCache writes via getDoc() when server is offline;
-            // propagate offline/timeout so we don't mistakenly treat an uncommitted write as existing.
+            const classifiedRead = classifyFirestoreError(readErr);
             if (
-              readCode === 'permission-denied' ||
-              readCode === 'unauthenticated' ||
-              isOfflineErr
+              classifiedRead.code === 'permission-denied' ||
+              classifiedRead.code === 'unauthenticated' ||
+              classifiedRead.code === 'unavailable' ||
+              classifiedRead.code === 'client-timeout' ||
+              classifiedRead.code === 'deadline-exceeded' ||
+              classifiedRead.code === 'network-error'
             ) {
               throw readErr;
             }
@@ -2283,28 +2418,34 @@ class DataService {
           break;
         } catch (err: any) {
           lastError = err;
-          const errCode = String(err?.code || (err?.message === 'timeout' ? 'timeout' : 'unknown'));
-          console.warn('[SUBMISSION] Firestore write attempt failed', {
+          const classified = classifyFirestoreError(err);
+          logDbDiagnostic('warn', 'Error', {
             operation: currentOp,
-            code: errCode,
             path: `submissions/${targetSubId}`,
-            attempt: attemptIdx + 1,
-            message: err?.message || String(err),
+            uid: currentUid,
+            errorCode: classified.code,
+            errorMessage: classified.message,
+            extra: { attempt: attemptIdx + 1 },
           });
 
-          const isNonRetryable = [
+          const isNonRetryable: ClassifiedDbErrorCode[] = [
             'permission-denied',
             'unauthenticated',
             'invalid-argument',
             'failed-precondition',
+            'not-found',
             'already-approved',
-          ].includes(errCode);
+          ];
 
-          if (isNonRetryable) {
+          if (isNonRetryable.includes(classified.code)) {
             break;
           }
 
-          if (errCode === 'timeout' || errCode === 'deadline-exceeded' || errCode === 'unavailable') {
+          if (
+            classified.code === 'client-timeout' ||
+            classified.code === 'deadline-exceeded' ||
+            classified.code === 'unavailable'
+          ) {
             try {
               const verifySnap = await withTimeout(getDocFromServer(targetRef), 4500);
               if (verifySnap.exists()) {
@@ -2313,8 +2454,10 @@ class DataService {
                   verifiedData.submittedAt === nowIso ||
                   verifiedData.updatedAt === nowIso
                 ) {
-                  console.info('[SUBMISSION] Post-timeout server check confirmed write succeeded', {
+                  logDbDiagnostic('info', 'Write acknowledged', {
+                    operation: 'getDocFromServer(verify)',
                     path: `submissions/${targetSubId}`,
+                    uid: currentUid,
                   });
                   savedInFirestore = true;
                   break;
@@ -2333,44 +2476,49 @@ class DataService {
     }
 
     if (!savedInFirestore && !savedViaBackend) {
-      const code = String(
-        lastError?.code || (lastError?.message === 'timeout' ? 'timeout' : 'unknown')
-      );
-      if (code === 'already-approved') {
+      const classified = classifyFirestoreError(lastError);
+      if (classified.code === 'already-approved') {
         throw lastError;
       }
-      if (code === 'permission-denied') {
+      if (classified.code === 'permission-denied') {
         throw new Error(
           'Your submission was rejected by Firestore security rules (permission-denied). Please verify you are signed in with your student account and that the latest Firestore rules are published.'
         );
       }
-      if (code === 'unauthenticated') {
+      if (classified.code === 'unauthenticated') {
         throw new Error(
           'Your sign-in session expired (unauthenticated). Please sign in again before submitting.'
         );
       }
-      if (code === 'unavailable') {
+      if (classified.code === 'failed-precondition') {
         throw new Error(
-          'Database is temporarily unavailable due to network connectivity (unavailable). Your progress is safe; please retry shortly.'
+          `Database precondition failed (failed-precondition): ${classified.message}`
         );
       }
-      if (code === 'timeout' || code === 'deadline-exceeded') {
+      if (classified.code === 'unavailable' || classified.code === 'network-error') {
         throw new Error(
-          'Your submission was NOT saved to the live database (timeout). Please check your internet connection and click Submit again.'
+          `Database is temporarily unreachable (${classified.code}): ${classified.message}. Please retry shortly.`
+        );
+      }
+      if (classified.code === 'deadline-exceeded' || classified.code === 'client-timeout') {
+        throw new Error(
+          `Your submission was NOT acknowledged by Firestore (${classified.code}). Please verify Cloud Firestore connectivity and click Submit again.`
         );
       }
       throw new Error(
-        `Your submission was NOT saved to the live database (${code}). ${
-          lastError?.message || 'Please try again.'
-        }`
+        `Your submission was NOT saved to the live database (${classified.code}): ${classified.message}`
       );
     }
 
-    console.info('[SUBMISSION] Firestore write completed', {
+    logDbDiagnostic('info', 'Write acknowledged', {
+      operation: savedInFirestore ? 'setDoc/updateDoc' : 'POST /api/submissions',
       path: `submissions/${targetSubId}`,
-      taskNumber: taskNum,
-      attemptNumber: newSub.attemptNumber || 1,
-      storage: savedInFirestore ? 'firestore+server' : 'server',
+      uid: currentUid,
+      extra: {
+        taskNumber: taskNum,
+        attemptNumber: newSub.attemptNumber || 1,
+        storage: savedInFirestore ? 'firestore+server' : 'server',
+      },
     });
 
     const authoritativeSub: TaskSubmission = newSub;
@@ -2634,6 +2782,8 @@ class DataService {
     })();
 
     const fsLeaderboardPromise = (async (): Promise<LeaderboardRecord[]> => {
+      const availability = await checkFirestoreServiceAvailability();
+      if (!availability.available) return [];
       try {
         const snap = await withTimeout(getDocs(collection(db, 'leaderboard')), 5000);
         const list: LeaderboardRecord[] = [];
@@ -2961,6 +3111,8 @@ class DataService {
     })();
 
     const firestorePromise = (async (): Promise<AuditLogRecord[]> => {
+      const availability = await checkFirestoreServiceAvailability();
+      if (!availability.available) return [];
       try {
         const snap = await withTimeout(getDocs(collection(db, 'auditLogs')), 5000);
         const list: AuditLogRecord[] = [];
@@ -3004,11 +3156,16 @@ class DataService {
     refresh();
 
     let unsubFirestore: (() => void) | null = null;
-    try {
-      unsubFirestore = onSnapshot(collection(db, 'auditLogs'), () => {
-        if (!disposed) refresh();
-      }, () => {});
-    } catch {}
+    checkFirestoreServiceAvailability()
+      .then((availability) => {
+        if (disposed || !availability.available) return;
+        try {
+          unsubFirestore = onSnapshot(collection(db, 'auditLogs'), () => {
+            if (!disposed) refresh();
+          }, () => {});
+        } catch {}
+      })
+      .catch(() => {});
 
     const unsubEvent = this.on('audit_logs', (logs) => {
       if (!disposed && Array.isArray(logs)) callback(logs);
@@ -3388,105 +3545,164 @@ class DataService {
       }).catch(() => {});
     }
 
-    // 4. Persist full updated records into Firestore (using setDoc(..., { merge: true }) so it NEVER throws NOT_FOUND)
+    // 4. Persist verified decision to Firestore (when service enabled) AND Express server backend
+    const fsAvailability = await checkFirestoreServiceAvailability();
     let savedInFirestore = false;
+    let savedViaServer = false;
+    let lastReviewErr: any = null;
+
+    logDbDiagnostic('info', 'Write started', {
+      operation: 'reviewSubmission',
+      path: `submissions/${target.id}`,
+      uid: activeAdminUid,
+      extra: { decision, score },
+    });
+
+    // Always sync Express verification backend
     try {
-      const subRef = safeDoc('submissions', target.id);
-      const evalRef = safeDoc('evaluations', evalId);
-      const intRef = safeDoc('internships', target.userId);
-      const intDomRef = target.domainId ? safeDoc('internships', `${target.userId}_${target.domainId}`) : null;
-      const auditDoc: AuditLogRecord = {
-        id: `audit_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-        adminId: activeAdminUid,
-        action: 'ADMIN_MANUAL_VERIFICATION',
-        targetType: 'SUBMISSION',
-        targetId: target.id,
-        newScore: score,
-        reason: feedback || `Admin manually marked as ${decision} with score ${score}/100`,
-        timestamp: nowIso,
-        metadata: {
-          userId: target.userId,
-          userName: target.userName,
-          taskNumber: target.taskNumber,
-          status: decision,
-          earnedPoints
-        }
-      };
-      const auditRef = safeDoc('auditLogs', auditDoc.id);
-
-      // Build student's updated leaderboard entry for Firestore leaderboard/{userId}
-      const userApprovedSubs = all.filter(
-        s => s.userId === target!.userId && s.status === 'approved'
+      const serverRes = await fetchWithTimeout(
+        '/api/admin/verify-submission',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            adminId: activeAdminUid,
+            adminName: reviewedBy,
+            submissionId: target.id,
+            score,
+            status: decision,
+            feedback,
+            difficulty: target.level,
+            userId: target.userId,
+            taskNumber: target.taskNumber,
+            domainId: target.domainId,
+            submission: target,
+          }),
+        },
+        6000
       );
-      let totalPts = 0;
-      let totalScoreSum = 0;
-      let bDone = 0;
-      let iDone = 0;
-      let aDone = 0;
-      for (const s of userApprovedSubs) {
-        const sScore = Number(s.rubricScore ?? 85);
-        totalScoreSum += sScore;
-        const d = (s.level || 'Intermediate').toLowerCase();
-        let mp = 150;
-        if (d === 'beginner' || d === 'easy') { mp = 100; bDone++; }
-        else if (d === 'advanced' || d === 'hard') { mp = 200; aDone++; }
-        else { iDone++; }
-        totalPts += Math.round((sScore / 100) * mp);
+      const serverJson = await serverRes.json().catch(() => ({}));
+      if (serverRes.ok && serverJson?.success) {
+        savedViaServer = true;
       }
-      const doneCount = userApprovedSubs.length;
-      const avgScore = doneCount > 0 ? Math.round(totalScoreSum / doneCount) : 0;
-      const badges: string[] = [];
-      if (doneCount >= 5) badges.push('Capstone Graduate 🎓');
-      if (aDone >= 1) badges.push('Advanced Pioneer ⚡');
-      if (avgScore >= 95) badges.push('Mastery Score 🌟');
-      else if (avgScore >= 85) badges.push('Top Scorer 🎯');
-      if (totalPts >= 500) badges.push('Grandmaster 🏆');
-      else if (totalPts >= 300) badges.push('Senior Fellow ⚡');
-      else if (totalPts >= 100) badges.push('Rising Intern 🌱');
+    } catch {}
 
-      const lbRecord: LeaderboardRecord = {
-        userId: target.userId,
-        userName: userProfile?.name || target.userName || 'Intern',
-        userPhoto: userProfile?.photoURL,
-        domainId: target.domainId || userProfile?.selectedDomain,
-        domainName: target.domainName,
-        totalPoints: totalPts,
-        tasksCompleted: doneCount,
-        averageScore: avgScore,
-        beginnerCompleted: bDone,
-        intermediateCompleted: iDone,
-        advancedCompleted: aDone,
-        badges,
-        rank: 0,
-        updatedAt: nowIso
-      };
-      const lbRef = !this.isExcludedFromStudentLeaderboard(userProfile, target.userEmail, target.userId)
-        ? safeDoc('leaderboard', target.userId)
-        : null;
+    if (fsAvailability.available) {
+      try {
+        const subRef = safeDoc('submissions', target.id);
+        const evalRef = safeDoc('evaluations', evalId);
+        const intRef = safeDoc('internships', target.userId);
+        const intDomRef = target.domainId ? safeDoc('internships', `${target.userId}_${target.domainId}`) : null;
+        const auditDoc: AuditLogRecord = {
+          id: `audit_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+          adminId: activeAdminUid,
+          action: 'ADMIN_MANUAL_VERIFICATION',
+          targetType: 'SUBMISSION',
+          targetId: target.id,
+          newScore: score,
+          reason: feedback || `Admin manually marked as ${decision} with score ${score}/100`,
+          timestamp: nowIso,
+          metadata: {
+            userId: target.userId,
+            userName: target.userName,
+            taskNumber: target.taskNumber,
+            status: decision,
+            earnedPoints
+          }
+        };
+        const auditRef = safeDoc('auditLogs', auditDoc.id);
 
-      const writes: Promise<any>[] = [];
-      if (subRef) writes.push(setDoc(subRef, cleanFirestoreData(target), { merge: true }));
-      if (evalRef) writes.push(setDoc(evalRef, cleanFirestoreData(evalRecord), { merge: true }));
-      if (internship && intRef) writes.push(setDoc(intRef, cleanFirestoreData(internship), { merge: true }));
-      if (internship && intDomRef) writes.push(setDoc(intDomRef, cleanFirestoreData(internship), { merge: true }));
-      if (auditRef) writes.push(setDoc(auditRef, cleanFirestoreData(auditDoc), { merge: true }));
-      if (lbRef) {
-        if (doneCount > 0) {
-          writes.push(setDoc(lbRef, cleanFirestoreData(lbRecord), { merge: true }));
-        } else {
-          writes.push(deleteDoc(lbRef).catch(() => {}));
+        const userApprovedSubs = all.filter(
+          s => s.userId === target!.userId && s.status === 'approved'
+        );
+        let totalPts = 0;
+        let totalScoreSum = 0;
+        let bDone = 0;
+        let iDone = 0;
+        let aDone = 0;
+        for (const s of userApprovedSubs) {
+          const sScore = Number(s.rubricScore ?? 85);
+          totalScoreSum += sScore;
+          const d = (s.level || 'Intermediate').toLowerCase();
+          let mp = 150;
+          if (d === 'beginner' || d === 'easy') { mp = 100; bDone++; }
+          else if (d === 'advanced' || d === 'hard') { mp = 200; aDone++; }
+          else { iDone++; }
+          totalPts += Math.round((sScore / 100) * mp);
         }
+        const doneCount = userApprovedSubs.length;
+        const avgScore = doneCount > 0 ? Math.round(totalScoreSum / doneCount) : 0;
+        const badges: string[] = [];
+        if (doneCount >= 5) badges.push('Capstone Graduate 🎓');
+        if (aDone >= 1) badges.push('Advanced Pioneer ⚡');
+        if (avgScore >= 95) badges.push('Mastery Score 🌟');
+        else if (avgScore >= 85) badges.push('Top Scorer 🎯');
+        if (totalPts >= 500) badges.push('Grandmaster 🏆');
+        else if (totalPts >= 300) badges.push('Senior Fellow ⚡');
+        else if (totalPts >= 100) badges.push('Rising Intern 🌱');
+
+        const lbRecord: LeaderboardRecord = {
+          userId: target.userId,
+          userName: userProfile?.name || target.userName || 'Intern',
+          userPhoto: userProfile?.photoURL,
+          domainId: target.domainId || userProfile?.selectedDomain,
+          domainName: target.domainName,
+          totalPoints: totalPts,
+          tasksCompleted: doneCount,
+          averageScore: avgScore,
+          beginnerCompleted: bDone,
+          intermediateCompleted: iDone,
+          advancedCompleted: aDone,
+          badges,
+          rank: 0,
+          updatedAt: nowIso
+        };
+        const lbRef = !this.isExcludedFromStudentLeaderboard(userProfile, target.userEmail, target.userId)
+          ? safeDoc('leaderboard', target.userId)
+          : null;
+
+        const writes: Promise<any>[] = [];
+        if (subRef) writes.push(setDoc(subRef, cleanFirestoreData(target), { merge: true }));
+        if (evalRef) writes.push(setDoc(evalRef, cleanFirestoreData(evalRecord), { merge: true }));
+        if (internship && intRef) writes.push(setDoc(intRef, cleanFirestoreData(internship), { merge: true }));
+        if (internship && intDomRef) writes.push(setDoc(intDomRef, cleanFirestoreData(internship), { merge: true }));
+        if (auditRef) writes.push(setDoc(auditRef, cleanFirestoreData(auditDoc), { merge: true }));
+        if (lbRef) {
+          if (doneCount > 0) {
+            writes.push(setDoc(lbRef, cleanFirestoreData(lbRecord), { merge: true }));
+          } else {
+            writes.push(deleteDoc(lbRef).catch(() => {}));
+          }
+        }
+
+        await withTimeout(Promise.all(writes), 8000);
+        savedInFirestore = true;
+      } catch (fsErr) {
+        lastReviewErr = fsErr;
+        const classified = classifyFirestoreError(fsErr);
+        logDbDiagnostic('warn', 'Error', {
+          operation: 'reviewSubmission',
+          path: `submissions/${target.id}`,
+          uid: activeAdminUid,
+          errorCode: classified.code,
+          errorMessage: classified.message,
+        });
       }
-
-      await withTimeout(Promise.all(writes), 8000);
-      savedInFirestore = true;
-    } catch (fsErr) {
-      console.warn('Firestore verify sync note:', fsErr);
     }
 
-    if (!savedInFirestore) {
-      throw new Error('Verification could not be saved to server or Firestore. Make sure you are signed in as an authorized admin.');
+    if (!savedInFirestore && !savedViaServer) {
+      const classified = classifyFirestoreError(lastReviewErr);
+      throw new Error(
+        `Verification could not be saved (${classified.code}): ${classified.message}. Make sure you are signed in as an authorized admin.`
+      );
     }
+
+    logDbDiagnostic('info', 'Write acknowledged', {
+      operation: 'reviewSubmission',
+      path: `submissions/${target.id}`,
+      uid: activeAdminUid,
+      extra: { storage: savedInFirestore ? 'firestore+server' : 'server', decision },
+    });
 
     // 5. Notifications & emails for student
     if (decision === 'approved') {
@@ -3940,6 +4156,8 @@ class DataService {
     })();
 
     const firestorePromise = (async (): Promise<UserProfile[]> => {
+      const availability = await checkFirestoreServiceAvailability();
+      if (!availability.available) return [];
       try {
         const snap = await withTimeout(getDocs(collection(db, 'users')), 5000);
         const list: UserProfile[] = [];

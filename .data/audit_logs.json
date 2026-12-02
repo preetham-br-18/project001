@@ -1,0 +1,36 @@
+[
+  {
+    "id": "audit_1796224906490_6br7",
+    "adminId": "fEzJGHdgeASWWwE86wkUqhJ2Vs92",
+    "action": "ADMIN_MANUAL_VERIFICATION",
+    "targetType": "SUBMISSION",
+    "targetId": "sub_test_e2e_student_01_ai-ml_t1",
+    "newScore": 95,
+    "reason": "Great onboarding!",
+    "timestamp": "2026-12-02T15:21:46.490Z",
+    "metadata": {
+      "userId": "test_e2e_student_01",
+      "userName": "E2E Student",
+      "taskNumber": 1,
+      "status": "approved",
+      "earnedPoints": 143
+    }
+  },
+  {
+    "id": "audit_1796224906447_vjzi",
+    "adminId": "fEzJGHdgeASWWwE86wkUqhJ2Vs92",
+    "action": "ADMIN_MANUAL_VERIFICATION",
+    "targetType": "SUBMISSION",
+    "targetId": "sub_test_e2e_student_01_ai-ml_t1",
+    "newScore": 60,
+    "reason": "Add screenshot link to notes",
+    "timestamp": "2026-12-02T15:21:46.447Z",
+    "metadata": {
+      "userId": "test_e2e_student_01",
+      "userName": "E2E Student",
+      "taskNumber": 1,
+      "status": "revision_required",
+      "earnedPoints": 0
+    }
+  }
+]

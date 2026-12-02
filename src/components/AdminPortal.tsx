@@ -50,13 +50,16 @@ export const AdminPortal: React.FC = () => {
   const [newDomainName, setNewDomainName] = useState('');
   const [newDomainDesc, setNewDomainDesc] = useState('');
 
+  const [syncingQueue, setSyncingQueue] = useState(false);
+
   useEffect(() => {
     if (loading || !user || !isAdmin) return;
 
     const onLoadErr = (e: any) => {
       const detail = e?.detail;
+      const opText = detail?.operation ? ` [${detail.operation}]` : '';
       setQueueError(
-        `Firestore queue error (${detail?.code || 'unknown'}): ${
+        `Database queue error (${detail?.code || 'unknown'})${opText}: ${
           detail?.message || 'Permission or connectivity failure'
         }`
       );
@@ -164,7 +167,7 @@ export const AdminPortal: React.FC = () => {
   };
 
   const pendingCount = submissions.filter(
-    (s) => s.status === 'submitted' || s.status === 'pending_review'
+    (s) => s.status === 'submitted' || s.status === 'pending_review' || s.status === 'under_review'
   ).length;
 
   if (!loading && (!user || !isAdmin)) {
@@ -269,10 +272,22 @@ export const AdminPortal: React.FC = () => {
               </div>
               <button
                 type="button"
-                onClick={() => dataService.getSubmissions().then(setSubmissions)}
-                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full border border-[#E0DFDC] text-xs font-semibold text-[#191919] hover:bg-slate-50 cursor-pointer"
+                disabled={syncingQueue}
+                onClick={async () => {
+                  setSyncingQueue(true);
+                  try {
+                    const fresh = await dataService.getSubmissions();
+                    setSubmissions(fresh);
+                  } catch (err: any) {
+                    setQueueError(err?.message || 'Could not refresh verification queue.');
+                  } finally {
+                    setSyncingQueue(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full border border-[#E0DFDC] text-xs font-semibold text-[#191919] hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
               >
-                <RefreshCw className="w-3.5 h-3.5" /> Sync Live
+                <RefreshCw className={`w-3.5 h-3.5 ${syncingQueue ? 'animate-spin' : ''}`} />
+                {syncingQueue ? 'Syncing...' : 'Sync Live'}
               </button>
             </div>
 
@@ -371,13 +386,43 @@ export const AdminPortal: React.FC = () => {
               </p>
             ) : (
               <div className="space-y-4 text-xs">
-                <div className="p-3 rounded-xl bg-slate-50 border border-[#E0DFDC] space-y-1">
-                  <p className="font-bold text-sm text-[#191919]">{selectedSub.userName}</p>
+                <div className="p-3 rounded-xl bg-slate-50 border border-[#E0DFDC] space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="font-bold text-sm text-[#191919]">{selectedSub.userName}</p>
+                    {selectedSub.attemptNumber && (
+                      <span className="px-2 py-0.5 rounded-full bg-slate-200 text-slate-700 text-[10px] font-bold">
+                        Attempt #{selectedSub.attemptNumber}
+                      </span>
+                    )}
+                  </div>
                   <p className="text-[#666666]">
                     Task {selectedSub.taskNumber} — {selectedSub.projectTitle}
                   </p>
+                  {selectedSub.offerLetterFileName && (
+                    <p className="text-[11px] text-emerald-700 font-semibold">
+                      Offer Letter: {selectedSub.offerLetterFileName}
+                    </p>
+                  )}
+                  {selectedSub.youtubeProofText && (
+                    <p className="text-[11px] text-slate-700">
+                      <span className="font-semibold">YouTube Handle:</span>{' '}
+                      {selectedSub.youtubeProofText}
+                    </p>
+                  )}
+                  {selectedSub.socialProofUrl && (
+                    <a
+                      href={selectedSub.socialProofUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-[11px] text-[#0A66C2] hover:underline inline-flex items-center gap-1 break-all"
+                    >
+                      LinkedIn Commencement Post <ExternalLink className="w-3 h-3 shrink-0" />
+                    </a>
+                  )}
                   {selectedSub.content && (
-                    <p className="pt-2 text-slate-700 whitespace-pre-wrap">{selectedSub.content}</p>
+                    <p className="pt-1.5 border-t border-slate-200 text-slate-700 whitespace-pre-wrap">
+                      {selectedSub.content}
+                    </p>
                   )}
                 </div>
 

@@ -1,0 +1,32 @@
+{
+  "49LGtmrv6XWOvfl1FqZB2IJTuYP2_ai-ml": {
+    "id": "49LGtmrv6XWOvfl1FqZB2IJTuYP2_ai-ml",
+    "userId": "49LGtmrv6XWOvfl1FqZB2IJTuYP2",
+    "domainId": "ai-ml",
+    "domainName": "Artificial Intelligence and Machine Learning",
+    "startDate": "2026-12-02T15:04:00.184Z",
+    "endDate": "2027-01-01T15:04:00.184Z",
+    "status": "active",
+    "progress": 0,
+    "currentTask": 1,
+    "completedTasks": [],
+    "task1VerificationCompleted": false,
+    "createdAt": "2026-12-02T15:04:00.184Z",
+    "updatedAt": "2026-12-02T15:04:00.480Z"
+  },
+  "49LGtmrv6XWOvfl1FqZB2IJTuYP2": {
+    "id": "49LGtmrv6XWOvfl1FqZB2IJTuYP2_ai-ml",
+    "userId": "49LGtmrv6XWOvfl1FqZB2IJTuYP2",
+    "domainId": "ai-ml",
+    "domainName": "Artificial Intelligence and Machine Learning",
+    "startDate": "2026-12-02T15:04:00.184Z",
+    "endDate": "2027-01-01T15:04:00.184Z",
+    "status": "active",
+    "progress": 0,
+    "currentTask": 1,
+    "completedTasks": [],
+    "task1VerificationCompleted": false,
+    "createdAt": "2026-12-02T15:04:00.184Z",
+    "updatedAt": "2026-12-02T15:04:00.480Z"
+  }
+}
