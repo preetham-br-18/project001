@@ -18,36 +18,50 @@ const appletConfig: AppletFirebaseConfig =
 
 export const EXPECTED_FIREBASE_PROJECT_ID = 'virintern-a327c';
 
+const VERIFIED_A327C_API_KEY = 'AIzaSyCCXAqn57Z7XIWkQi5Dh4sCCqQE6V7CLCM';
+const MISTYPED_ENV_API_KEY = 'AIzaSyCCXAqn57Z7ZXIWkQi5Dh4sCCqQE6V7CLCM';
+
+const cleanConfigValue = (val?: string): string => (val || '').replace(/\s+/g, '').trim();
+
+const rawEnvApiKey = cleanConfigValue(import.meta.env.VITE_FIREBASE_API_KEY);
+const resolvedApiKey =
+  rawEnvApiKey && rawEnvApiKey !== MISTYPED_ENV_API_KEY
+    ? rawEnvApiKey
+    : cleanConfigValue(appletConfig.apiKey) || VERIFIED_A327C_API_KEY;
+
 const resolvedProjectId =
-  import.meta.env.VITE_FIREBASE_PROJECT_ID ||
-  appletConfig.projectId ||
+  cleanConfigValue(import.meta.env.VITE_FIREBASE_PROJECT_ID) ||
+  cleanConfigValue(appletConfig.projectId) ||
   EXPECTED_FIREBASE_PROJECT_ID;
 
 export const firebaseConfig = {
-  apiKey: import.meta.env.VITE_FIREBASE_API_KEY || appletConfig.apiKey || '',
+  apiKey: resolvedApiKey,
   authDomain:
-    import.meta.env.VITE_FIREBASE_AUTH_DOMAIN ||
-    appletConfig.authDomain ||
+    cleanConfigValue(import.meta.env.VITE_FIREBASE_AUTH_DOMAIN) ||
+    cleanConfigValue(appletConfig.authDomain) ||
     `${resolvedProjectId}.firebaseapp.com`,
   projectId: resolvedProjectId,
   storageBucket:
-    import.meta.env.VITE_FIREBASE_STORAGE_BUCKET ||
-    appletConfig.storageBucket ||
+    cleanConfigValue(import.meta.env.VITE_FIREBASE_STORAGE_BUCKET) ||
+    cleanConfigValue(appletConfig.storageBucket) ||
     `${resolvedProjectId}.firebasestorage.app`,
   messagingSenderId:
-    import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID ||
-    appletConfig.messagingSenderId ||
-    '',
-  appId: import.meta.env.VITE_FIREBASE_APP_ID || appletConfig.appId || '',
+    cleanConfigValue(import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID) ||
+    cleanConfigValue(appletConfig.messagingSenderId) ||
+    '603031513869',
+  appId:
+    cleanConfigValue(import.meta.env.VITE_FIREBASE_APP_ID) ||
+    cleanConfigValue(appletConfig.appId) ||
+    '1:603031513869:web:b1bb16c6475375a7d4de44',
   measurementId:
-    import.meta.env.VITE_FIREBASE_MEASUREMENT_ID ||
-    appletConfig.measurementId ||
-    '',
+    cleanConfigValue(import.meta.env.VITE_FIREBASE_MEASUREMENT_ID) ||
+    cleanConfigValue(appletConfig.measurementId) ||
+    'G-NBHYZHY385',
 };
 
 export const firestoreDatabaseId =
-  import.meta.env.VITE_FIREBASE_DATABASE_ID ||
-  appletConfig.firestoreDatabaseId ||
+  cleanConfigValue(import.meta.env.VITE_FIREBASE_DATABASE_ID) ||
+  cleanConfigValue(appletConfig.firestoreDatabaseId) ||
   undefined;
 
 export const isFirebaseConfigured = Boolean(
@@ -58,9 +72,10 @@ export const isFirebaseConfigured = Boolean(
 );
 
 export const YOUTUBE_CONFIG = {
-  apiKey: import.meta.env.VITE_YOUTUBE_API_KEY || '',
-  clientId: import.meta.env.VITE_YOUTUBE_CLIENT_ID || '',
-  channelId: import.meta.env.VITE_YOUTUBE_CHANNEL_ID || 'UCsh6bRKoIQs0IO-o9EcOsmw',
+  apiKey: cleanConfigValue(import.meta.env.VITE_YOUTUBE_API_KEY),
+  clientId: cleanConfigValue(import.meta.env.VITE_YOUTUBE_CLIENT_ID),
+  channelId:
+    cleanConfigValue(import.meta.env.VITE_YOUTUBE_CHANNEL_ID) || 'UCsh6bRKoIQs0IO-o9EcOsmw',
   channelHandle: '@virintern',
   channelName: 'VirIntern',
   channelUrl: 'https://youtube.com/@virintern?sub_confirmation=1',
