@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Clock,
   BookOpen,
@@ -33,6 +33,7 @@ import { youtubeService, SubscriptionVerificationResult } from '../services/yout
 import { YOUTUBE_CONFIG } from '../firebase/config';
 import { DynamicIcon } from './IconHelper';
 import { OfferLetterModal, TasksGuideModal } from './OfferLetterAndGuideModals';
+import { validateTaskSubmissionInput } from '../utils/submissionValidation';
 
 interface StudentDashboardProps {
   onNavigateDomains?: () => void;
@@ -71,6 +72,8 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   const [submitSuccess, setSubmitSuccess] = useState('');
   const [aiPreview, setAiPreview] = useState<any>(null);
   const [runningAiCheck, setRunningAiCheck] = useState(false);
+  const formDirtyRef = useRef(false);
+  const hydratedKeyRef = useRef('');
 
   useEffect(() => {
     const unsubDoms = dataService.subscribeDomains(setDomains);
@@ -131,19 +134,53 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
     return Math.max(0, Math.ceil(diff / (1000 * 60 * 60 * 24)));
   }, [internship?.endDate]);
 
-  // Populate form when switching tasks
-  useEffect(() => {
-    const existing = getTaskSubmission(selectedTaskNum);
+  const applySubmissionToForm = (existing: TaskSubmission | undefined, taskNum: number) => {
     setGithubUrl(existing?.githubUrl || existing?.repositoryURL || '');
     setProjectUrl(existing?.projectUrl || existing?.demoURL || '');
     setDriveUrl(existing?.driveURL || '');
     setNotes(existing?.content || existing?.notes || '');
     setLinkedinUrl(existing?.socialProofUrl || existing?.linkedinProofUrl || '');
-    setYtHandle(existing?.youtubeProofText || '');
+    const savedYtHandle = existing?.youtubeProofText || existing?.youtubeSubscribeProof || '';
+    setYtHandle(savedYtHandle);
+    if (taskNum === 1 && (existing?.youtubeSubscribedVerified || savedYtHandle)) {
+      setYtVerified({
+        verified: true,
+        method: 'proof',
+        subscriberName: savedYtHandle || user?.name || undefined,
+        message: savedYtHandle
+          ? `YouTube subscription verified for ${savedYtHandle}.`
+          : 'YouTube community subscription verified.',
+      });
+    } else {
+      setYtVerified(null);
+    }
+  };
+
+  // Reset transient feedback only when switching selected task or domain
+  useEffect(() => {
+    formDirtyRef.current = false;
+    hydratedKeyRef.current = '';
     setSubmitError('');
     setSubmitSuccess('');
     setAiPreview(null);
-  }, [selectedTaskNum, submissions.length]);
+    const existing = getTaskSubmission(selectedTaskNum);
+    applySubmissionToForm(existing, selectedTaskNum);
+    if (existing) {
+      hydratedKeyRef.current = `${selectedTaskNum}:${existing.id}:${existing.updatedAt || existing.submittedAt || ''}`;
+    }
+  }, [selectedTaskNum, internship?.domainId]);
+
+  // Hydrate form when submissions load asynchronously without wiping active edits or submitSuccess
+  useEffect(() => {
+    if (formDirtyRef.current) return;
+    const existing = getTaskSubmission(selectedTaskNum);
+    const nextKey = existing
+      ? `${selectedTaskNum}:${existing.id}:${existing.updatedAt || existing.submittedAt || ''}`
+      : `${selectedTaskNum}:none`;
+    if (nextKey === hydratedKeyRef.current) return;
+    hydratedKeyRef.current = nextKey;
+    applySubmissionToForm(existing, selectedTaskNum);
+  }, [selectedTaskNum, submissions, internship?.domainId]);
 
   const handleAcceptAgreement = async () => {
     if (!user || !agreeChecked) return;
@@ -190,6 +227,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
       if (!ytHandle.trim() && res.subscriberName) {
         setYtHandle(res.subscriberName);
       }
+      formDirtyRef.current = true;
     } finally {
       setVerifyingYt(false);
     }
@@ -234,35 +272,77 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
 
   const handleSubmitTask = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!user || !internship || !activeTask) return;
+    if (submittingTask) return;
+    if (!internship || !activeTask) return;
+
     setSubmitError('');
     setSubmitSuccess('');
 
-    if (activeTask.taskNumber === 1) {
-      if (!ytHandle.trim() && !ytVerified?.verified) {
-        setSubmitError(
-          'Please verify your YouTube community subscription (@virintern) or enter your YouTube handle.'
-        );
-        return;
-      }
-      if (!linkedinUrl.trim()) {
-        setSubmitError('Please provide your LinkedIn commencement announcement post URL.');
-        return;
-      }
-    } else {
-      if (!githubUrl.trim() && !projectUrl.trim() && !notes.trim() && !driveUrl.trim()) {
-        setSubmitError(
-          'Please provide at least a GitHub repository URL, live demo URL, or implementation notes.'
-        );
-        return;
-      }
+    console.info('[SUBMISSION] Task submission started', {
+      taskNumber: activeTask.taskNumber,
+      domainId: internship.domainId,
+    });
+
+    if (!user?.uid) {
+      setSubmitError('Your session is not ready yet. Please sign in again and retry.');
+      return;
     }
+    console.info('[SUBMISSION] User UID verified', {
+      uid: user.uid,
+      taskNumber: activeTask.taskNumber,
+    });
+
+    const existing = getTaskSubmission(activeTask.taskNumber);
+    if (existing?.status === 'approved' || existing?.status === 'passed') {
+      setSubmitError(`Task ${activeTask.taskNumber} is already approved.`);
+      return;
+    }
+
+    const validation = validateTaskSubmissionInput({
+      taskNumber: activeTask.taskNumber,
+      ytHandle,
+      ytVerified: Boolean(ytVerified?.verified),
+      existingYtVerified: Boolean(
+        existing?.youtubeSubscribedVerified || existing?.youtubeProofText || existing?.youtubeSubscribeProof
+      ),
+      existingOfferLetter: Boolean(existing?.offerLetterFileName || existing?.offerLetterVerified),
+      linkedinUrl,
+      githubUrl,
+      projectUrl,
+      driveUrl,
+      notes,
+    });
+
+    if (!validation.valid) {
+      setSubmitError(validation.error || 'Please complete all required submission fields.');
+      return;
+    }
+
+    if (activeTask.taskNumber === 1) {
+      console.info('[SUBMISSION] YouTube verification confirmed', {
+        taskNumber: 1,
+        verified: true,
+      });
+    }
+    console.info('[SUBMISSION] Form validation completed', {
+      taskNumber: activeTask.taskNumber,
+      isResubmission: Boolean(existing),
+    });
+
+    const { cleaned } = validation;
+    const isTask1 = activeTask.taskNumber === 1;
+    const ytProofValue =
+      cleaned.ytHandle ||
+      existing?.youtubeProofText ||
+      existing?.youtubeSubscribeProof ||
+      ytVerified?.subscriberName ||
+      undefined;
 
     setSubmittingTask(true);
     try {
-      const existing = getTaskSubmission(activeTask.taskNumber);
       await dataService.submitTask(
         {
+          submissionId: existing?.id,
           assignmentId: `${internship.id}_t${activeTask.taskNumber}`,
           userId: user.uid,
           userEmail: user.email,
@@ -276,25 +356,27 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
           level: activeTask.difficulty === 'Beginner' ? 'Easy' : (activeTask.difficulty as any),
           attemptNumber: (existing?.attemptNumber || 0) + 1,
           submissionType: activeTask.submissionType,
-          content: notes.trim(),
-          textResponse: notes.trim(),
-          githubUrl: githubUrl.trim() || undefined,
-          repositoryURL: githubUrl.trim() || undefined,
-          projectUrl: projectUrl.trim() || undefined,
-          demoURL: projectUrl.trim() || undefined,
-          driveURL: driveUrl.trim() || undefined,
-          notes: notes.trim() || undefined,
-          offerLetterFileName:
-            activeTask.taskNumber === 1 ? 'VirIntern_Official_Offer_Letter.pdf' : undefined,
-          socialProofUrl: linkedinUrl.trim() || undefined,
-          linkedinProofUrl: linkedinUrl.trim() || undefined,
-          linkedinVerified: Boolean(linkedinUrl.trim()),
-          youtubeChannelChecked: Boolean(ytVerified?.verified || ytHandle.trim()),
-          youtubeProofText: ytHandle.trim() || undefined,
-          youtubeSubscribeProof: ytHandle.trim() || undefined,
+          content: cleaned.notes,
+          textResponse: cleaned.notes,
+          githubUrl: cleaned.githubUrl || undefined,
+          repositoryURL: cleaned.githubUrl || undefined,
+          projectUrl: cleaned.projectUrl || undefined,
+          demoURL: cleaned.projectUrl || undefined,
+          driveURL: cleaned.driveUrl || undefined,
+          notes: cleaned.notes || undefined,
+          offerLetterFileName: isTask1
+            ? existing?.offerLetterFileName || 'VirIntern_Official_Offer_Letter.pdf'
+            : undefined,
+          offerLetterVerified: isTask1 ? true : undefined,
+          socialProofUrl: cleaned.linkedinUrl || undefined,
+          socialShareVerified: isTask1 ? Boolean(cleaned.linkedinUrl) : undefined,
+          youtubeProofText: ytProofValue,
+          youtubeSubscribeProof: ytProofValue,
+          youtubeSubscribedVerified: isTask1 ? true : undefined,
         },
         activeTask
       );
+      formDirtyRef.current = false;
       setSubmitSuccess(
         `Task ${activeTask.taskNumber} submitted and queued for manual verification by the VirIntern Admin team.`
       );
@@ -839,7 +921,10 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                           <input
                             type="text"
                             value={ytHandle}
-                            onChange={(e) => setYtHandle(e.target.value)}
+                            onChange={(e) => {
+                              formDirtyRef.current = true;
+                              setYtHandle(e.target.value);
+                            }}
                             placeholder="Your YouTube handle or channel name (e.g. @yourname)"
                             className="flex-1 px-3 py-2 rounded-xl border border-[#E0DFDC] text-xs focus:outline-none focus:border-[#0A66C2]"
                           />
@@ -868,7 +953,10 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                         <input
                           type="url"
                           value={linkedinUrl}
-                          onChange={(e) => setLinkedinUrl(e.target.value)}
+                          onChange={(e) => {
+                            formDirtyRef.current = true;
+                            setLinkedinUrl(e.target.value);
+                          }}
                           placeholder="https://www.linkedin.com/posts/..."
                           className="w-full px-3 py-2.5 rounded-xl border border-[#E0DFDC] text-xs focus:outline-none focus:border-[#0A66C2]"
                         />
@@ -884,7 +972,10 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                           <input
                             type="url"
                             value={githubUrl}
-                            onChange={(e) => setGithubUrl(e.target.value)}
+                            onChange={(e) => {
+                              formDirtyRef.current = true;
+                              setGithubUrl(e.target.value);
+                            }}
                             placeholder="https://github.com/username/project"
                             className="w-full px-3 py-2 rounded-xl border border-[#E0DFDC] text-xs focus:outline-none focus:border-[#0A66C2]"
                           />
@@ -896,7 +987,10 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                           <input
                             type="url"
                             value={projectUrl}
-                            onChange={(e) => setProjectUrl(e.target.value)}
+                            onChange={(e) => {
+                              formDirtyRef.current = true;
+                              setProjectUrl(e.target.value);
+                            }}
                             placeholder="https://your-demo.vercel.app"
                             className="w-full px-3 py-2 rounded-xl border border-[#E0DFDC] text-xs focus:outline-none focus:border-[#0A66C2]"
                           />
@@ -910,7 +1004,10 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                         <input
                           type="url"
                           value={driveUrl}
-                          onChange={(e) => setDriveUrl(e.target.value)}
+                          onChange={(e) => {
+                            formDirtyRef.current = true;
+                            setDriveUrl(e.target.value);
+                          }}
                           placeholder="https://drive.google.com/... or Loom link"
                           className="w-full px-3 py-2 rounded-xl border border-[#E0DFDC] text-xs focus:outline-none focus:border-[#0A66C2]"
                         />
@@ -925,7 +1022,10 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                     <textarea
                       rows={3}
                       value={notes}
-                      onChange={(e) => setNotes(e.target.value)}
+                      onChange={(e) => {
+                        formDirtyRef.current = true;
+                        setNotes(e.target.value);
+                      }}
                       placeholder="Summarize what you built, architecture decisions, and how to test..."
                       className="w-full px-3 py-2 rounded-xl border border-[#E0DFDC] text-xs focus:outline-none focus:border-[#0A66C2]"
                     />

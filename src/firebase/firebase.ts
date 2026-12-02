@@ -14,9 +14,9 @@ import {
   isFirebaseConfigured
 } from './config';
 
-// Silence Firestore internal offline connection warnings in preview/restricted sandbox environments
+// Log genuine Firestore errors while keeping verbose debug noise off
 try {
-  setLogLevel('silent');
+  setLogLevel('error');
 } catch {
   // Ignore
 }
@@ -26,11 +26,11 @@ const app = !getApps().length ? initializeApp(firebaseConfig) : getApp();
 // Initialize a single Firebase Auth instance when Web SDK credentials are present
 export const auth: Auth | null = isFirebaseConfigured ? getAuth(app) : null;
 
-// Initialize a single Firestore instance with memoryLocalCache to avoid sandboxed iframe IndexedDB errors
+// Initialize a single Firestore instance with auto-detected long polling + memoryLocalCache
 export const db: Firestore = initializeFirestore(
   app,
   {
-    experimentalForceLongPolling: true,
+    experimentalAutoDetectLongPolling: true,
     localCache: memoryLocalCache()
   },
   firestoreDatabaseId

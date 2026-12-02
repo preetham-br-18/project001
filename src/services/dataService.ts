@@ -1718,8 +1718,8 @@ class DataService {
     const intRef = safeDoc('internships', user.uid);
     const userRef = safeDoc('users', user.uid);
     Promise.all([
-      intRef ? setDoc(intRef, cleanFirestoreData(record)).catch(() => {}) : Promise.resolve(),
-      userRef ? setDoc(userRef, cleanFirestoreData(updatedUser), { merge: true }).catch(() => {}) : Promise.resolve(),
+      intRef ? withTimeout(setDoc(intRef, cleanFirestoreData(record)), 4000).catch(() => {}) : Promise.resolve(),
+      userRef ? withTimeout(setDoc(userRef, cleanFirestoreData(updatedUser), { merge: true }), 4000).catch(() => {}) : Promise.resolve(),
       this.addNotification({
         userId: user.uid,
         title: 'Internship Started! 🚀',
@@ -1957,12 +1957,81 @@ class DataService {
     return merged;
   }
 
+  private inFlightSubmissions = new Map<string, Promise<{ submission: TaskSubmission; evaluation?: TaskEvaluationRecord }>>();
+
+  private buildIdempotentSubmissionId(
+    userId: string,
+    domainId: string | undefined,
+    taskNumber: number,
+    requestedId?: string
+  ): string {
+    const validIdPattern = /^[a-zA-Z0-9_-]{1,128}$/;
+    if (requestedId && validIdPattern.test(requestedId)) {
+      return requestedId;
+    }
+    const existingLocal = this.getLocal<TaskSubmission[]>(`submissions_${userId}`, []).find(
+      (s) =>
+        s.userId === userId &&
+        isSameDomain(s.domainId, domainId, s.domainName, domainId) &&
+        Number(s.taskNumber) === taskNumber &&
+        s.status !== 'approved' &&
+        s.status !== 'passed'
+    );
+    if (existingLocal?.id && validIdPattern.test(existingLocal.id)) {
+      return existingLocal.id;
+    }
+    const safeUid = String(userId).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 56);
+    const safeDomain = String(domainId || 'general').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40);
+    return `sub_${safeUid}_${safeDomain}_t${taskNumber}`;
+  }
+
   public async submitTask(
     submission: Omit<TaskSubmission, 'id' | 'status' | 'submittedAt'>,
     taskDetails?: Partial<ProjectTask>
   ): Promise<{ submission: TaskSubmission; evaluation?: TaskEvaluationRecord }> {
-    const subId = submission.submissionId || `sub_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
     const taskNum = Number(submission.taskNumber || 1);
+    const dedupeKey = `${submission.userId}:${submission.domainId || 'general'}:${taskNum}`;
+    const inFlight = this.inFlightSubmissions.get(dedupeKey);
+    if (inFlight) {
+      return inFlight;
+    }
+
+    const execution = this.executeSubmitTask(submission, taskDetails).finally(() => {
+      this.inFlightSubmissions.delete(dedupeKey);
+    });
+    this.inFlightSubmissions.set(dedupeKey, execution);
+    return execution;
+  }
+
+  private async executeSubmitTask(
+    submission: Omit<TaskSubmission, 'id' | 'status' | 'submittedAt'>,
+    taskDetails?: Partial<ProjectTask>
+  ): Promise<{ submission: TaskSubmission; evaluation?: TaskEvaluationRecord }> {
+    const taskNum = Number(submission.taskNumber || 1);
+    const currentUid = auth?.currentUser?.uid;
+    if (!currentUid || currentUid !== submission.userId) {
+      const authMismatchErr = new Error(
+        'Your Firebase sign-in session does not match this student account. Please sign out and sign in again.'
+      ) as Error & { code?: string };
+      authMismatchErr.code = currentUid ? 'permission-denied' : 'unauthenticated';
+      console.error('[SUBMISSION] Auth UID verification failed', {
+        operation: 'verifyUserUid',
+        code: authMismatchErr.code,
+        expectedUid: submission.userId,
+        currentUid: currentUid || null,
+      });
+      throw authMismatchErr;
+    }
+    console.info('[SUBMISSION] User UID verified', { uid: currentUid, taskNumber: taskNum });
+
+    const subId = this.buildIdempotentSubmissionId(
+      submission.userId,
+      submission.domainId,
+      taskNum,
+      submission.submissionId
+    );
+    const nowIso = new Date().toISOString();
+
     const newSub: TaskSubmission = {
       ...submission,
       id: subId,
@@ -1970,194 +2039,341 @@ class DataService {
       taskNumber: taskNum,
       status: 'submitted',
       isManuallyVerified: false,
-      submittedAt: new Date().toISOString()
+      submittedAt: nowIso,
+      updatedAt: nowIso,
     };
 
-    // Prepare task payload for strict evaluation
-    const taskPayload = {
-      taskId: taskDetails?.taskId || taskDetails?.id || submission.taskId || submission.projectId || `task-${taskNum}`,
-      domain: taskDetails?.domain || submission.domainName || submission.domainId || 'Virtual Internship',
-      domainId: taskDetails?.domainId || submission.domainId,
-      taskNumber: taskNum,
-      title: taskDetails?.title || submission.projectTitle || `Task ${taskNum}`,
-      objective: taskDetails?.objective || '',
-      description: taskDetails?.description || '',
-      difficulty: taskDetails?.difficulty || submission.level || 'Intermediate',
-      requirements: taskDetails?.requirements || taskDetails?.instructions || [],
-      expectedOutput: taskDetails?.expectedOutput || '',
-      allowedSubmissionTypes: taskDetails?.allowedSubmissionTypes || ['text', 'github', 'project_url', 'pdf', 'image', 'file'],
-      evaluationRubric: taskDetails?.evaluationRubric || {
-        functionality: 30,
-        requirements: 25,
-        quality: 20,
-        documentation: 10,
-        errorHandling: 10,
-        originality: 5
-      },
-      passingScore: taskDetails?.passingScore || 70,
-      maximumAttempts: taskDetails?.maximumAttempts || 3
-    };
-
-    // 1. Immediately persist user-scoped local submissions
-    const userSubs = this.getLocal<TaskSubmission[]>(`submissions_${newSub.userId}`, []);
-    const filteredUserSubs = userSubs.filter(s => !(s.userId === newSub.userId && isSameDomain(s.domainId, newSub.domainId, s.domainName, newSub.domainName) && Number(s.taskNumber) === taskNum));
-    filteredUserSubs.unshift(newSub);
-    this.setLocal(`submissions_${newSub.userId}`, filteredUserSubs);
-    this.setLocal(`sub_${newSub.id}`, newSub);
-    this.setLocal(`submission_${newSub.userId}_task_${taskNum}`, newSub);
-
-    // Also update global local store
-    const allSubs = this.getLocal<TaskSubmission[]>('submissions', []);
-    const filteredAll = allSubs.filter(s => !(s.userId === newSub.userId && isSameDomain(s.domainId, newSub.domainId, s.domainName, newSub.domainName) && Number(s.taskNumber) === taskNum));
-    filteredAll.unshift(newSub);
-    this.setLocal('submissions', filteredAll);
-
-    // 2. Sync internship & user record so admin sees student immediately
-    try {
-      const internship = (await this.getInternship(newSub.userId, newSub.domainId)) || (await this.getInternship(newSub.userId));
-      if (internship) {
-        internship.task1VerificationCompleted = internship.task1VerificationCompleted || false;
-        internship.updatedAt = new Date().toISOString();
-        this.setLocal(`internship_${newSub.userId}`, internship);
-        if (newSub.domainId) {
-          this.setLocal(`internship_${newSub.userId}_${newSub.domainId}`, internship);
-        }
-        try {
-          localStorage.setItem('virintern_cached_internship', JSON.stringify(internship));
-        } catch {}
-        this.emit(`internship_${newSub.userId}`, internship);
-
-        fetch('/api/internships', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(internship)
-        }).catch(() => {});
-
-        const intDocRef = safeDoc('internships', newSub.userId);
-        if (intDocRef) {
-          setDoc(intDocRef, cleanFirestoreData(internship), { merge: true }).catch(() => {});
-        }
-      }
-    } catch {}
-
-    // Emit local reactive events immediately
-    this.emit(`submissions_${newSub.userId}`, filteredUserSubs);
-    this.emit('submissions', filteredAll);
-    this.emit('submission_created', newSub);
-    this.emit('submission_updated', newSub);
-
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('virintern_submission_updated', { detail: newSub }));
-      window.dispatchEvent(new CustomEvent('virintern_submission_created', { detail: newSub }));
+    const subRef = safeDoc('submissions', subId);
+    if (!subRef) {
+      throw new Error('Could not create a valid Firestore submission reference.');
     }
 
-    let evaluation = undefined as TaskEvaluationRecord | undefined;
-    let savedInFirestore = false;
-    let firestoreError: any = null;
-    let authoritativeSub: TaskSubmission = newSub;
-
-    // Vercel serves this project as a static Vite app. Do not depend on the
-    // Express /api route here: it is not deployed by the static output config.
-    // Write only fields explicitly allowed by firestore.rules.
-    const allowedSubmissionFields = [
+    // Strict create payload matching firestore.rules isValidSubmission & allow create
+    const allowedCreateFields = [
       'id', 'submissionId', 'assignmentId', 'userId', 'userEmail', 'userName',
       'domainId', 'domainName', 'taskId', 'projectId', 'projectTitle',
       'taskNumber', 'level', 'progressionLevel', 'version', 'attemptNumber',
       'submissionType', 'content', 'textResponse', 'codeSnippet', 'githubUrl',
       'repositoryURL', 'projectUrl', 'demoURL', 'driveURL', 'pdfUrl', 'imageUrl',
       'fileUrls', 'fileName', 'fileDataUri', 'fileType', 'notes',
-      'task1VerificationType', 'offerLetterUrl', 'offerLetterFileName',
-      'offerLetterDataUri', 'letterFileUrl', 'socialProofUrl', 'linkedinVerified',
-      'linkedinProofUrl', 'youtubeChannelChecked', 'youtubeProofText',
-      'youtubeSubscribeProof', 'youtubeScreenshotUrl', 'youtubeScreenshotFileName',
-      'status', 'isManuallyVerified', 'submittedAt'
+      'offerLetterFileName', 'offerLetterFileUrl', 'offerLetterVerified',
+      'youtubeSubscribeProof', 'youtubeProofText', 'youtubeSubscribedVerified',
+      'socialProofUrl', 'socialShareVerified',
+      'status', 'isManuallyVerified', 'submittedAt', 'updatedAt',
     ];
-    const firestoreSubmission: Record<string, any> = {};
-    for (const key of allowedSubmissionFields) {
-      if ((newSub as any)[key] !== undefined) {
-        firestoreSubmission[key] = (newSub as any)[key];
-      }
-    }
 
-    try {
-      const currentUid = auth.currentUser?.uid;
-      if (!currentUid || currentUid !== newSub.userId) {
-        throw new Error('Your Firebase sign-in session does not match this student account. Sign out and sign in again.');
+    // Strict update payload matching firestore.rules allow update affectedKeys().hasOnly(...)
+    const allowedUpdateFields = [
+      'content', 'githubUrl', 'projectUrl', 'repositoryURL', 'demoURL',
+      'driveURL', 'pdfUrl', 'imageUrl', 'textResponse', 'codeSnippet',
+      'fileName', 'fileDataUri', 'fileType', 'fileUrls', 'notes',
+      'status', 'submittedAt', 'updatedAt', 'attemptNumber', 'version',
+      'youtubeProofText', 'socialProofUrl', 'offerLetterFileName',
+    ];
+
+    const buildPayload = (fields: string[], overrides?: Record<string, any>) => {
+      const payload: Record<string, any> = {};
+      const source = { ...newSub, ...(overrides || {}) } as Record<string, any>;
+      for (const key of fields) {
+        if (source[key] !== undefined) {
+          payload[key] = source[key];
+        }
       }
-      const subRef = safeDoc('submissions', newSub.id);
-      if (!subRef) throw new Error('Could not create a valid Firestore submission reference.');
-      await withTimeout(setDoc(subRef, cleanFirestoreData(firestoreSubmission), { merge: true }), 15000);
-      savedInFirestore = true;
-    } catch (err: any) {
-      firestoreError = err;
-      console.error('Firestore task submission failed:', err?.code || err?.message || err);
+      return cleanFirestoreData(payload);
+    };
+
+    const validRuleSubmissionKeys = new Set([
+      ...allowedCreateFields,
+      'evaluationId', 'isSuspicious', 'suspiciousReason', 'rubricScore',
+      'adminFeedback', 'rubricFeedback', 'decisionReason', 'reviewedBy',
+      'reviewedAt', 'verifiedByAdminName', 'verifiedByAdminId', 'aiFeedback',
+    ]);
+
+    let targetSubId = subId;
+    let targetRef = subRef;
+
+    console.info('[SUBMISSION] Firestore write started', {
+      path: `submissions/${targetSubId}`,
+      taskNumber: taskNum,
+      uid: currentUid,
+    });
+
+    let savedInFirestore = false;
+    let lastError: any = null;
+    const maxAttempts = 2;
+
+    for (let attemptIdx = 0; attemptIdx < maxAttempts; attemptIdx++) {
+      let currentOp: 'getDoc' | 'setDoc' | 'updateDoc' = 'getDoc';
+      try {
+        let existingSnap: Awaited<ReturnType<typeof getDoc>> | null = null;
+        try {
+          existingSnap = await withTimeout(getDocFromServer(targetRef), 5000);
+        } catch (readErr: any) {
+          const readCode = readErr?.code || (readErr?.message === 'timeout' ? 'timeout' : 'unknown');
+          if (readCode === 'permission-denied' || readCode === 'unauthenticated') {
+            throw readErr;
+          }
+          // Fall back to standard getDoc if getDocFromServer hits transient network
+          existingSnap = await withTimeout(getDoc(targetRef), 4000).catch(() => null);
+        }
+
+        if (existingSnap && existingSnap.exists()) {
+          const remoteData = existingSnap.data() as Record<string, any>;
+          if (remoteData?.status === 'approved' || remoteData?.status === 'passed') {
+            const approvedErr = new Error(
+              `Task ${taskNum} has already been approved and cannot be overwritten.`
+            ) as Error & { code?: string };
+            approvedErr.code = 'already-approved';
+            throw approvedErr;
+          }
+
+          const hasLegacyDisallowedKeys = Object.keys(remoteData || {}).some(
+            (k) => !validRuleSubmissionKeys.has(k)
+          );
+
+          if (hasLegacyDisallowedKeys) {
+            // Existing legacy doc contains keys rejected by strict firestore.rules isValidSubmission;
+            // write to a clean deterministic document ID instead so update rules are not violated.
+            const fallbackDeterministicId = this.buildIdempotentSubmissionId(
+              submission.userId,
+              submission.domainId,
+              taskNum
+            );
+            const cleanId =
+              fallbackDeterministicId !== targetSubId
+                ? fallbackDeterministicId
+                : `${targetSubId}_v${Math.max(2, Number(remoteData?.attemptNumber || 1) + 1)}`.slice(0, 128);
+            const cleanRef = safeDoc('submissions', cleanId);
+            if (cleanRef) {
+              targetSubId = cleanId;
+              targetRef = cleanRef;
+              newSub.id = cleanId;
+              newSub.submissionId = cleanId;
+              newSub.attemptNumber = Math.max(
+                Number(newSub.attemptNumber || 1),
+                Number(remoteData?.attemptNumber || 0) + 1
+              );
+              currentOp = 'setDoc';
+              const createPayload = buildPayload(allowedCreateFields, {
+                id: cleanId,
+                submissionId: cleanId,
+                attemptNumber: newSub.attemptNumber,
+                status: 'submitted',
+                isManuallyVerified: false,
+                submittedAt: nowIso,
+                updatedAt: nowIso,
+              });
+              await withTimeout(setDoc(targetRef, createPayload), 10000);
+              savedInFirestore = true;
+              break;
+            }
+          }
+
+          const nextAttempt = Math.max(
+            Number(newSub.attemptNumber || 1),
+            Number(remoteData?.attemptNumber || 0) + 1
+          );
+          newSub.attemptNumber = nextAttempt;
+          currentOp = 'updateDoc';
+          const updatePayload = buildPayload(allowedUpdateFields, {
+            attemptNumber: nextAttempt,
+            status: 'submitted',
+            submittedAt: nowIso,
+            updatedAt: nowIso,
+          });
+          await withTimeout(updateDoc(targetRef, updatePayload), 10000);
+        } else {
+          currentOp = 'setDoc';
+          const createPayload = buildPayload(allowedCreateFields, {
+            id: targetSubId,
+            submissionId: targetSubId,
+            status: 'submitted',
+            isManuallyVerified: false,
+            submittedAt: nowIso,
+            updatedAt: nowIso,
+          });
+          await withTimeout(setDoc(targetRef, createPayload), 10000);
+        }
+
+        savedInFirestore = true;
+        break;
+      } catch (err: any) {
+        lastError = err;
+        const errCode = String(err?.code || (err?.message === 'timeout' ? 'timeout' : 'unknown'));
+        console.error('[SUBMISSION] Firestore write error', {
+          operation: currentOp,
+          code: errCode,
+          path: `submissions/${targetSubId}`,
+          attempt: attemptIdx + 1,
+          message: err?.message || String(err),
+        });
+
+        const isNonRetryable = [
+          'permission-denied',
+          'unauthenticated',
+          'invalid-argument',
+          'failed-precondition',
+          'already-approved',
+        ].includes(errCode);
+
+        if (isNonRetryable) {
+          break;
+        }
+
+        // If client timed out or lost connection mid-flight, verify whether the write actually succeeded on server
+        if (errCode === 'timeout' || errCode === 'deadline-exceeded' || errCode === 'unavailable') {
+          try {
+            const verifySnap = await withTimeout(getDocFromServer(targetRef), 4500);
+            if (verifySnap.exists()) {
+              const verifiedData = verifySnap.data() as Record<string, any>;
+              if (
+                verifiedData.submittedAt === nowIso ||
+                verifiedData.updatedAt === nowIso
+              ) {
+                console.info('[SUBMISSION] Post-timeout server check confirmed write succeeded', {
+                  path: `submissions/${targetSubId}`,
+                });
+                savedInFirestore = true;
+                break;
+              }
+            }
+          } catch {
+            // Continue to retry if verify check also fails
+          }
+        }
+
+        if (attemptIdx + 1 < maxAttempts) {
+          await new Promise((resolve) => setTimeout(resolve, 600));
+        }
+      }
     }
 
     if (!savedInFirestore) {
-      // Roll back optimistic browser-only state. Never show a queued status
-      // unless Firestore has acknowledged the write.
-      const rollbackUserSubs = this.getLocal<TaskSubmission[]>(`submissions_${newSub.userId}`, [])
-        .filter(s => s.id !== newSub.id && s.submissionId !== newSub.id);
-      const rollbackAllSubs = this.getLocal<TaskSubmission[]>('submissions', [])
-        .filter(s => s.id !== newSub.id && s.submissionId !== newSub.id);
-      this.setLocal(`submissions_${newSub.userId}`, rollbackUserSubs);
-      this.setLocal('submissions', rollbackAllSubs);
-      this.setLocal(`submission_${newSub.userId}_task_${taskNum}`, null);
-      this.setLocal(`sub_${newSub.id}`, null);
-      this.emit(`submissions_${newSub.userId}`, rollbackUserSubs);
-      this.emit('submissions', rollbackAllSubs);
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('virintern_submission_updated', { detail: null }));
+      const code = String(
+        lastError?.code || (lastError?.message === 'timeout' ? 'timeout' : 'unknown')
+      );
+      if (code === 'already-approved') {
+        throw lastError;
       }
-      const code = firestoreError?.code ? ` (${firestoreError.code})` : '';
-      const detail = firestoreError?.message || 'Firestore did not confirm the write.';
-      throw new Error(`Your submission was NOT saved to the live database${code}. ${detail}`);
+      if (code === 'permission-denied') {
+        throw new Error(
+          'Your submission was rejected by Firestore security rules (permission-denied). Please verify you are signed in with your student account and that the latest Firestore rules are published.'
+        );
+      }
+      if (code === 'unauthenticated') {
+        throw new Error(
+          'Your sign-in session expired (unauthenticated). Please sign in again before submitting.'
+        );
+      }
+      if (code === 'unavailable') {
+        throw new Error(
+          'Database is temporarily unavailable due to network connectivity (unavailable). Your progress is safe; please retry shortly.'
+        );
+      }
+      if (code === 'timeout' || code === 'deadline-exceeded') {
+        throw new Error(
+          'Your submission was NOT saved to the live database (timeout). Please check your internet connection and click Submit again.'
+        );
+      }
+      throw new Error(
+        `Your submission was NOT saved to the live database (${code}). ${
+          lastError?.message || 'Please try again.'
+        }`
+      );
     }
 
-    // Re-sync local caches with authoritative submission
-    const updatedUserSubs = filteredUserSubs.map(s => s.id === authoritativeSub.id ? authoritativeSub : s);
-    this.setLocal(`submissions_${authoritativeSub.userId}`, updatedUserSubs);
+    console.info('[SUBMISSION] Firestore write completed', {
+      path: `submissions/${targetSubId}`,
+      taskNumber: taskNum,
+      attemptNumber: newSub.attemptNumber || 1,
+    });
+
+    const authoritativeSub: TaskSubmission = newSub;
+
+    // Persist confirmed submission to local caches only AFTER Firestore acknowledges the write
+    const userSubs = this.getLocal<TaskSubmission[]>(`submissions_${authoritativeSub.userId}`, []);
+    const filteredUserSubs = userSubs.filter(
+      (s) =>
+        !(
+          s.userId === authoritativeSub.userId &&
+          isSameDomain(
+            s.domainId,
+            authoritativeSub.domainId,
+            s.domainName,
+            authoritativeSub.domainName
+          ) &&
+          Number(s.taskNumber) === taskNum
+        ) && s.id !== authoritativeSub.id
+    );
+    filteredUserSubs.unshift(authoritativeSub);
+    this.setLocal(`submissions_${authoritativeSub.userId}`, filteredUserSubs);
     this.setLocal(`sub_${authoritativeSub.id}`, authoritativeSub);
     this.setLocal(`submission_${authoritativeSub.userId}_task_${taskNum}`, authoritativeSub);
 
-    const updatedAllSubs = filteredAll.map(s => s.id === authoritativeSub.id ? authoritativeSub : s);
-    this.setLocal('submissions', updatedAllSubs);
+    const allSubs = this.getLocal<TaskSubmission[]>('submissions', []);
+    const filteredAll = allSubs.filter(
+      (s) =>
+        !(
+          s.userId === authoritativeSub.userId &&
+          isSameDomain(
+            s.domainId,
+            authoritativeSub.domainId,
+            s.domainName,
+            authoritativeSub.domainName
+          ) &&
+          Number(s.taskNumber) === taskNum
+        ) && s.id !== authoritativeSub.id
+    );
+    filteredAll.unshift(authoritativeSub);
+    this.setLocal('submissions', filteredAll);
 
-    // 5. Save evaluation if present
-    if (evaluation) {
-      const evals = this.getLocal<TaskEvaluationRecord[]>('evaluations', []);
-      const evalFiltered = evals.filter(e => e.evaluationId !== evaluation!.evaluationId);
-      evalFiltered.unshift(evaluation);
-      this.setLocal('evaluations', evalFiltered);
-      this.setLocal(`eval_${evaluation.evaluationId}`, evaluation);
-      this.setLocal(`eval_sub_${authoritativeSub.id}`, evaluation);
+    // Optional non-blocking sync to local Express mirror (never blocks or fails Firestore-confirmed submission)
+    fetchWithTimeout(
+      '/api/evaluations/submit-and-evaluate',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          task: {
+            taskId: taskDetails?.taskId || taskDetails?.id || authoritativeSub.taskId,
+            domainId: taskDetails?.domainId || authoritativeSub.domainId,
+            domain: taskDetails?.domain || authoritativeSub.domainName,
+            taskNumber: taskNum,
+            title: taskDetails?.title || authoritativeSub.projectTitle,
+          },
+          submission: authoritativeSub,
+        }),
+      },
+      2500
+    ).catch(() => {});
 
-      try {
-        const evalRef = safeDoc('evaluations', evaluation.evaluationId);
-        if (evalRef) {
-          await withTimeout(setDoc(evalRef, cleanFirestoreData(evaluation), { merge: true }), 5000);
-        }
-      } catch {}
-    }
-
-    this.emit(`submissions_${authoritativeSub.userId}`, updatedUserSubs);
-    this.emit('submissions', updatedAllSubs);
+    this.emit(`submissions_${authoritativeSub.userId}`, filteredUserSubs);
+    this.emit('submissions', filteredAll);
     this.emit('submission_created', authoritativeSub);
     this.emit('submission_updated', authoritativeSub);
+
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('virintern_submission_created', { detail: authoritativeSub }));
       window.dispatchEvent(new CustomEvent('virintern_submission_updated', { detail: authoritativeSub }));
     }
 
-    // Notice to student: Queued for manual admin verification
-    await this.addNotification({
-      userId: authoritativeSub.userId,
-      title: `Task ${authoritativeSub.taskNumber} Submitted for Admin Review ⏳`,
-      message: `Your project submission for Task ${authoritativeSub.taskNumber} has been received and is queued for manual verification by the VirIntern Admin team. Once approved, your score, feedback, and leaderboard points will be assigned.`,
-      type: 'submission_received'
+    console.info('[SUBMISSION] Submission status updated', {
+      docId: authoritativeSub.id,
+      status: authoritativeSub.status,
+      attemptNumber: authoritativeSub.attemptNumber || 1,
     });
 
-    return { submission: authoritativeSub, evaluation };
+    // Non-fatal notification (never fail an already-confirmed submission)
+    try {
+      await this.addNotification({
+        userId: authoritativeSub.userId,
+        title: `Task ${authoritativeSub.taskNumber} Submitted for Admin Review ⏳`,
+        message: `Your project submission for Task ${authoritativeSub.taskNumber} has been received and is queued for manual verification by the VirIntern Admin team. Once approved, your score, feedback, and leaderboard points will be assigned.`,
+        type: 'submission_received',
+      });
+    } catch {}
+
+    return { submission: authoritativeSub, evaluation: undefined };
   }
 
   // -------------------------------------------------------------
@@ -3287,20 +3503,25 @@ class DataService {
     certs.push(completionCert, appreciationCert);
     this.setLocal('certificates', certs);
 
-    fetch('/api/certificates', {
+    fetchWithTimeout('/api/certificates', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(completionCert)
-    }).catch(() => {});
-    fetch('/api/certificates', {
+    }, 3000).catch(() => {});
+    fetchWithTimeout('/api/certificates', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(appreciationCert)
-    }).catch(() => {});
+    }, 3000).catch(() => {});
 
     try {
-      await setDoc(doc(db, 'certificates', completionCert.certificateId), completionCert);
-      await setDoc(doc(db, 'certificates', appreciationCert.certificateId), appreciationCert);
+      await withTimeout(
+        Promise.all([
+          setDoc(doc(db, 'certificates', completionCert.certificateId), completionCert),
+          setDoc(doc(db, 'certificates', appreciationCert.certificateId), appreciationCert),
+        ]),
+        5000
+      );
     } catch (err) {
       // fallback
     }
@@ -3454,9 +3675,9 @@ class DataService {
     try {
       const ref = safeDoc('notifications', notif.id);
       if (ref) {
-        await setDoc(ref, cleanFirestoreData(notif));
+        await withTimeout(setDoc(ref, cleanFirestoreData(notif)), 3000);
       }
-    } catch (e) {
+    } catch {
       // fallback
     }
 
@@ -3917,13 +4138,13 @@ class DataService {
       const eRef = safeDoc('e_agreements', params.userId);
       const uRef = safeDoc('users', params.userId);
       const promises: Promise<any>[] = [];
-      if (eRef) promises.push(setDoc(eRef, cleanFirestoreData(agreementDoc), { merge: true }));
-      if (uRef) promises.push(setDoc(uRef, {
+      if (eRef) promises.push(withTimeout(setDoc(eRef, cleanFirestoreData(agreementDoc), { merge: true }), 4000));
+      if (uRef) promises.push(withTimeout(setDoc(uRef, {
         agreementAccepted: true,
         agreementAcceptedAt: acceptedAt,
         agreementVersion: version,
         updatedAt: acceptedAt
-      }, { merge: true }));
+      }, { merge: true }), 4000));
       await Promise.allSettled(promises);
     } catch (e) {
       console.warn('Firestore e_agreements write note:', e);

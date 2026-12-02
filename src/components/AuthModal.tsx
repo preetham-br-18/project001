@@ -10,6 +10,8 @@ import {
   AlertCircle,
   CheckCircle2,
   ArrowLeft,
+  Copy,
+  Check,
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { firebaseConfig } from '../firebase/config';
@@ -48,6 +50,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [infoMessage, setInfoMessage] = useState('');
+  const [copiedDomain, setCopiedDomain] = useState(false);
 
   useEffect(() => {
     setSubmitting(false);
@@ -207,7 +210,41 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           {error && (
             <div className="p-3 rounded-xl bg-red-50 border border-red-200 flex items-start gap-2 text-xs text-red-700">
               <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-              <span>{error}</span>
+              <div className="space-y-2 flex-1">
+                <p>{error}</p>
+                {error.includes('Authorized domains') &&
+                  typeof window !== 'undefined' &&
+                  window.location?.hostname && (
+                    <div className="flex items-center justify-between gap-2 bg-white/80 border border-red-200 rounded-lg px-2.5 py-1.5">
+                      <code className="text-[11px] font-mono text-red-900 break-all">
+                        {window.location.hostname}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard
+                            ?.writeText(window.location.hostname)
+                            .then(() => {
+                              setCopiedDomain(true);
+                              setTimeout(() => setCopiedDomain(false), 2000);
+                            })
+                            .catch(() => {});
+                        }}
+                        className="shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded bg-red-100 hover:bg-red-200 text-red-800 font-semibold text-[11px] cursor-pointer"
+                      >
+                        {copiedDomain ? (
+                          <>
+                            <Check className="w-3 h-3" /> Copied
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3 h-3" /> Copy Domain
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  )}
+              </div>
             </div>
           )}
 

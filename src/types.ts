@@ -251,14 +251,18 @@ export interface TaskSubmission {
   task1VerificationType?: 'letter' | 'social' | 'offer_letter';
   offerLetterUrl?: string;
   offerLetterFileName?: string;
+  offerLetterFileUrl?: string;
+  offerLetterVerified?: boolean;
   offerLetterDataUri?: string;
   letterFileUrl?: string;
   socialProofUrl?: string;
+  socialShareVerified?: boolean;
   linkedinVerified?: boolean;
   linkedinProofUrl?: string;
   youtubeChannelChecked?: boolean;
   youtubeProofText?: string;
   youtubeSubscribeProof?: string;
+  youtubeSubscribedVerified?: boolean;
   youtubeScreenshotUrl?: string; // Base64 data URI or image link of YT subscribe screenshot
   youtubeScreenshotFileName?: string;
   isManuallyVerified?: boolean;
@@ -272,6 +276,7 @@ export interface TaskSubmission {
   adminFeedback?: string;
   decisionReason?: string;
   submittedAt: string;
+  updatedAt?: string;
   reviewedAt?: string;
   reviewedBy?: string;
 }

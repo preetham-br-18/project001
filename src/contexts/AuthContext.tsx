@@ -456,7 +456,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } catch (fbErr: unknown) {
       const code = extractFirebaseErrorCode(fbErr) || (fbErr as any)?.code || 'login-error';
       const friendly = getFriendlyAuthErrorMessage(fbErr);
-      console.error('[AUTH] Login error', {
+      const isExpectedUserOrDomainError = [
+        'auth/invalid-credential',
+        'auth/invalid-login-credentials',
+        'auth/wrong-password',
+        'auth/user-not-found',
+        'auth/too-many-requests',
+        'auth/unauthorized-domain',
+      ].includes(code);
+      const logFn = isExpectedUserOrDomainError ? console.warn : console.error;
+      logFn('[AUTH] Login error', {
         operation: 'loginWithEmail',
         code,
         message: fbErr instanceof Error ? fbErr.message : String(fbErr),
@@ -524,7 +533,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } catch (fbErr: unknown) {
       const code = extractFirebaseErrorCode(fbErr) || (fbErr as any)?.code || 'register-error';
       const friendly = getFriendlyAuthErrorMessage(fbErr);
-      console.error('[AUTH] Registration error', {
+      const isExpected = [
+        'auth/email-already-in-use',
+        'auth/weak-password',
+        'auth/invalid-email',
+        'auth/unauthorized-domain',
+      ].includes(code);
+      const logFn = isExpected ? console.warn : console.error;
+      logFn('[AUTH] Registration error', {
         operation: 'registerWithEmail',
         code,
         message: fbErr instanceof Error ? fbErr.message : String(fbErr),
@@ -547,7 +563,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       await sendPasswordResetEmail(firebaseAuth, cleanEmail);
     } catch (fbErr: unknown) {
       const code = extractFirebaseErrorCode(fbErr) || 'reset-password-error';
-      console.error('[AUTH] Password reset error', {
+      console.warn('[AUTH] Password reset error', {
         operation: 'resetPassword',
         code,
         message: fbErr instanceof Error ? fbErr.message : String(fbErr),
@@ -591,9 +607,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return null;
       }
       const friendly = getFriendlyAuthErrorMessage(fbErr);
-      console.error('[AUTH] Google login error', {
+      const isExpected = [
+        'auth/unauthorized-domain',
+        'auth/popup-closed-by-user',
+        'auth/cancelled-popup-request',
+        'auth/account-exists-with-different-credential',
+      ].includes(code);
+      const logFn = isExpected ? console.warn : console.error;
+      logFn('[AUTH] Google login error', {
         operation: 'loginWithGoogle',
         code,
+        hostname: typeof window !== 'undefined' ? window.location?.hostname : undefined,
         message: fbErr instanceof Error ? fbErr.message : String(fbErr),
       });
       if (mountedRef.current) setAuthError(friendly);

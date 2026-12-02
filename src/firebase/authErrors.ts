@@ -25,8 +25,13 @@ export function getFriendlyAuthErrorMessage(error: unknown): string {
       return 'Password is too weak. Please enter a password with at least 6 characters.';
     case 'auth/too-many-requests':
       return 'Too many failed attempts. Please wait a few minutes before trying again, or reset your password.';
-    case 'auth/unauthorized-domain':
-      return 'This domain is not authorized in Firebase Authentication. Add this app domain under Firebase Console → Authentication → Settings → Authorized domains.';
+    case 'auth/unauthorized-domain': {
+      const host =
+        typeof window !== 'undefined' && window.location?.hostname
+          ? window.location.hostname
+          : 'this app domain';
+      return `Domain "${host}" is not authorized in Firebase Authentication. Add "${host}" under Firebase Console (virintern-a327c) → Authentication → Settings → Authorized domains, or sign in using Email & Password.`;
+    }
     case 'auth/operation-not-allowed':
       return 'This sign-in method is currently disabled in Firebase Console. Enable Email/Password and Google under Authentication → Sign-in method.';
     case 'auth/invalid-email':
