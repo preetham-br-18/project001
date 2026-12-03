@@ -77,6 +77,7 @@ import {
   getDoc,
   getDocFromServer,
   getDocs,
+  getDocsFromServer,
   updateDoc,
   deleteDoc,
   onSnapshot,
@@ -2095,9 +2096,9 @@ class DataService {
     const [serverSubs, firestoreSubs] = await Promise.all([serverPromise, firestorePromise]);
 
     if (!userId && typeof window !== 'undefined') {
-      if (firestoreFetchOk || (serverFetchOk && firestoreFailure?.code === 'service-disabled')) {
+      if (firestoreFetchOk) {
         window.dispatchEvent(new CustomEvent('virintern_submissions_loaded'));
-      } else if (firestoreFailure && !serverFetchOk) {
+      } else if (firestoreFailure && firestoreFailure.code !== 'service-disabled') {
         window.dispatchEvent(
           new CustomEvent('virintern_submissions_load_error', {
             detail: {
@@ -2236,15 +2237,43 @@ class DataService {
       'driveURL', 'pdfUrl', 'imageUrl', 'textResponse', 'codeSnippet',
       'fileName', 'fileDataUri', 'fileType', 'fileUrls', 'notes',
       'status', 'submittedAt', 'updatedAt', 'attemptNumber', 'version',
-      'youtubeProofText', 'socialProofUrl', 'offerLetterFileName',
+      'youtubeProofText', 'youtubeSubscribeProof', 'youtubeSubscribedVerified',
+      'socialProofUrl', 'socialShareVerified',
+      'offerLetterFileName', 'offerLetterVerified',
     ];
+
+    const sanitizeScalarBounds = (key: string, value: any): any => {
+      if (typeof value !== 'string') return value;
+      if (key === 'notes' || key === 'adminFeedback') return value.slice(0, 5000);
+      if (key === 'content' || key === 'textResponse') return value.slice(0, 50000);
+      if (key === 'userEmail') return value.slice(0, 254);
+      if (key === 'userName') return value.slice(0, 150);
+      if (key === 'domainId') return value.slice(0, 128);
+      if (key === 'domainName') return value.slice(0, 160);
+      if (
+        key === 'githubUrl' ||
+        key === 'projectUrl' ||
+        key === 'repositoryURL' ||
+        key === 'demoURL' ||
+        key === 'driveURL' ||
+        key === 'socialProofUrl'
+      ) {
+        return value.slice(0, 1024);
+      }
+      return value;
+    };
 
     const buildPayload = (fields: string[], overrides?: Record<string, any>) => {
       const payload: Record<string, any> = {};
       const source = { ...newSub, ...(overrides || {}) } as Record<string, any>;
       for (const key of fields) {
-        if (source[key] !== undefined) {
-          payload[key] = source[key];
+        const val = source[key];
+        if (val !== undefined && val !== null) {
+          if (key === 'fileUrls' && Array.isArray(val)) {
+            payload[key] = val.filter((u) => typeof u === 'string').slice(0, 20);
+          } else {
+            payload[key] = sanitizeScalarBounds(key, val);
+          }
         }
       }
       return cleanFirestoreData(payload);
@@ -2257,6 +2286,7 @@ class DataService {
       'reviewedAt', 'verifiedByAdminName', 'verifiedByAdminId', 'aiFeedback',
     ]);
 
+    const deterministicBaseId = `sub_${String(submission.userId).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 56)}_${String(submission.domainId || 'general').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40)}_t${taskNum}`;
     let targetSubId = subId;
     let targetRef = subRef;
 
@@ -2318,29 +2348,38 @@ class DataService {
       const maxAttempts = 2;
 
       for (let attemptIdx = 0; attemptIdx < maxAttempts; attemptIdx++) {
-        let currentOp: 'getDocFromServer' | 'setDoc' | 'updateDoc' = 'getDocFromServer';
+        let currentOp: 'getDocsFromServer' | 'setDoc' | 'updateDoc' = 'getDocsFromServer';
         try {
-          let existingSnap: Awaited<ReturnType<typeof getDoc>> | null = null;
-          try {
-            existingSnap = await withTimeout(getDocFromServer(targetRef), 5000);
-          } catch (readErr: any) {
-            const classifiedRead = classifyFirestoreError(readErr);
-            if (
-              classifiedRead.code === 'permission-denied' ||
-              classifiedRead.code === 'unauthenticated' ||
-              classifiedRead.code === 'unavailable' ||
-              classifiedRead.code === 'client-timeout' ||
-              classifiedRead.code === 'deadline-exceeded' ||
-              classifiedRead.code === 'network-error'
-            ) {
-              throw readErr;
-            }
-            existingSnap = null;
-          }
+          // Query student's own submissions via allow list (userId == uid) so missing documents NEVER trigger allow get resource==null permission-denied.
+          const ownSubsQuery = query(
+            collection(db, 'submissions'),
+            where('userId', '==', currentUid)
+          );
+          const ownSnap = await withTimeout(getDocsFromServer(ownSubsQuery), 5500);
 
-          if (existingSnap && existingSnap.exists()) {
-            const remoteData = existingSnap.data() as Record<string, any>;
-            if (remoteData?.status === 'approved' || remoteData?.status === 'passed') {
+          let matchedDocId: string | null = null;
+          let remoteData: Record<string, any> | null = null;
+          ownSnap.forEach((docSnap) => {
+            const d = docSnap.data() as Record<string, any>;
+            const sameTargetId = docSnap.id === targetSubId || d?.id === targetSubId;
+            const sameLogicalTask =
+              Number(d?.taskNumber) === taskNum &&
+              isSameDomain(d?.domainId, submission.domainId, d?.domainName, submission.domainName);
+            if (sameTargetId || sameLogicalTask) {
+              if (
+                !remoteData ||
+                docSnap.id === targetSubId ||
+                d?.status === 'approved' ||
+                d?.status === 'passed'
+              ) {
+                matchedDocId = docSnap.id;
+                remoteData = d;
+              }
+            }
+          });
+
+          if (matchedDocId && remoteData) {
+            if (remoteData.status === 'approved' || remoteData.status === 'passed') {
               const approvedErr = new Error(
                 `Task ${taskNum} has already been approved and cannot be overwritten.`
               ) as Error & { code?: string };
@@ -2348,49 +2387,59 @@ class DataService {
               throw approvedErr;
             }
 
-            const hasLegacyDisallowedKeys = Object.keys(remoteData || {}).some(
+            const hasLegacyDisallowedKeys = Object.keys(remoteData).some(
               (k) => !validRuleSubmissionKeys.has(k)
             );
+            const hasNullSchemaValue = Object.entries(remoteData).some(
+              ([k, v]) => validRuleSubmissionKeys.has(k) && v === null
+            );
+            const hasMismatchedDocId = remoteData.id !== matchedDocId;
 
-            if (hasLegacyDisallowedKeys) {
-              const fallbackDeterministicId = this.buildIdempotentSubmissionId(
-                submission.userId,
-                submission.domainId,
-                taskNum
+            if (hasLegacyDisallowedKeys || hasNullSchemaValue || hasMismatchedDocId) {
+              const nextAttempt = Math.max(
+                Number(newSub.attemptNumber || 1),
+                Number(remoteData.attemptNumber || 0) + 1
               );
-              const cleanId =
-                fallbackDeterministicId !== targetSubId
-                  ? fallbackDeterministicId
-                  : `${targetSubId}_v${Math.max(2, Number(remoteData?.attemptNumber || 1) + 1)}`.slice(0, 128);
+              const candidateBase =
+                deterministicBaseId !== matchedDocId ? deterministicBaseId : `${deterministicBaseId}_v${nextAttempt}`;
+              const cleanId = candidateBase.slice(0, 128);
               const cleanRef = safeDoc('submissions', cleanId);
-              if (cleanRef) {
+              if (cleanRef && cleanId !== matchedDocId) {
                 targetSubId = cleanId;
                 targetRef = cleanRef;
                 newSub.id = cleanId;
                 newSub.submissionId = cleanId;
-                newSub.attemptNumber = Math.max(
-                  Number(newSub.attemptNumber || 1),
-                  Number(remoteData?.attemptNumber || 0) + 1
-                );
+                newSub.attemptNumber = nextAttempt;
                 currentOp = 'setDoc';
                 const createPayload = buildPayload(allowedCreateFields, {
                   id: cleanId,
                   submissionId: cleanId,
-                  attemptNumber: newSub.attemptNumber,
+                  attemptNumber: nextAttempt,
                   status: 'submitted',
                   isManuallyVerified: false,
                   submittedAt: nowIso,
                   updatedAt: nowIso,
                 });
+                if (JSON.stringify(createPayload).length > 900000) {
+                  throw new Error('Submission payload exceeds the maximum allowed size (900 KB). Please shorten text fields.');
+                }
                 await withTimeout(setDoc(targetRef, createPayload), 10000);
                 savedInFirestore = true;
                 break;
               }
             }
 
+            const existingRef = safeDoc('submissions', matchedDocId);
+            if (!existingRef) {
+              throw new Error('Invalid existing submission document reference.');
+            }
+            targetSubId = matchedDocId;
+            targetRef = existingRef;
+            newSub.id = matchedDocId;
+            newSub.submissionId = matchedDocId;
             const nextAttempt = Math.max(
               Number(newSub.attemptNumber || 1),
-              Number(remoteData?.attemptNumber || 0) + 1
+              Number(remoteData.attemptNumber || 0) + 1
             );
             newSub.attemptNumber = nextAttempt;
             currentOp = 'updateDoc';
@@ -2400,8 +2449,20 @@ class DataService {
               submittedAt: nowIso,
               updatedAt: nowIso,
             });
+            if (JSON.stringify(updatePayload).length > 900000) {
+              throw new Error('Submission payload exceeds the maximum allowed size (900 KB). Please shorten text fields.');
+            }
             await withTimeout(updateDoc(targetRef, updatePayload), 10000);
           } else {
+            // No existing doc in Firestore -> always create using deterministic student-scoped ID
+            targetSubId = deterministicBaseId;
+            const deterministicRef = safeDoc('submissions', targetSubId);
+            if (!deterministicRef) {
+              throw new Error('Could not build a valid Firestore submission reference.');
+            }
+            targetRef = deterministicRef;
+            newSub.id = targetSubId;
+            newSub.submissionId = targetSubId;
             currentOp = 'setDoc';
             const createPayload = buildPayload(allowedCreateFields, {
               id: targetSubId,
@@ -2411,6 +2472,9 @@ class DataService {
               submittedAt: nowIso,
               updatedAt: nowIso,
             });
+            if (JSON.stringify(createPayload).length > 900000) {
+              throw new Error('Submission payload exceeds the maximum allowed size (900 KB). Please shorten text fields.');
+            }
             await withTimeout(setDoc(targetRef, createPayload), 10000);
           }
 
@@ -3226,10 +3290,24 @@ class DataService {
               callback(merged);
             },
             (err) => {
+              const classified = classifyFirestoreError(err);
               console.warn(
                 'Firestore submissions listener fallback:',
-                err?.code || err?.message || err
+                classified.code,
+                classified.message
               );
+              if (!userId && typeof window !== 'undefined' && classified.code !== 'service-disabled') {
+                window.dispatchEvent(
+                  new CustomEvent('virintern_submissions_load_error', {
+                    detail: {
+                      operation: 'onSnapshot',
+                      path: 'submissions',
+                      code: classified.code,
+                      message: classified.message,
+                    },
+                  })
+                );
+              }
             }
           );
         } catch {}
@@ -3383,6 +3461,10 @@ class DataService {
       reviewedBy = feedbackOrReviewer || 'VirIntern Mentor';
     }
 
+    score = Math.max(0, Math.min(100, Math.round(Number(score) || 0)));
+    feedback = String(feedback || '').slice(0, 5000);
+    reviewedBy = String(reviewedBy || 'VirIntern Mentor').slice(0, 150);
+
     const nowIso = new Date().toISOString();
     target.status = decision;
     target.rubricScore = score;
@@ -3395,9 +3477,10 @@ class DataService {
     let maxPoints = 150;
     if (diff === 'beginner' || diff === 'easy') maxPoints = 100;
     else if (diff === 'advanced' || diff === 'hard') maxPoints = 200;
-    const earnedPoints = decision === 'approved' ? Math.round((Math.max(0, Math.min(100, score)) / 100) * maxPoints) : 0;
+    const earnedPoints = decision === 'approved' ? Math.round((score / 100) * maxPoints) : 0;
 
-    const evalId = target.evaluationId || `eval_${target.id}`;
+    const rawEvalId = target.evaluationId || `eval_${target.id}`;
+    const evalId = String(rawEvalId).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
     target.evaluationId = evalId;
 
     const evalRecord: TaskEvaluationRecord = {
@@ -3591,15 +3674,18 @@ class DataService {
         const subRef = safeDoc('submissions', target.id);
         const evalRef = safeDoc('evaluations', evalId);
         const intRef = safeDoc('internships', target.userId);
-        const intDomRef = target.domainId ? safeDoc('internships', `${target.userId}_${target.domainId}`) : null;
+        const safeIntDomId = target.domainId
+          ? `${target.userId}_${String(target.domainId).replace(/[^a-zA-Z0-9_-]/g, '_')}`.slice(0, 128)
+          : null;
+        const intDomRef = safeIntDomId ? safeDoc('internships', safeIntDomId) : null;
         const auditDoc: AuditLogRecord = {
           id: `audit_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
           adminId: activeAdminUid,
           action: 'ADMIN_MANUAL_VERIFICATION',
           targetType: 'SUBMISSION',
-          targetId: target.id,
+          targetId: String(target.id).slice(0, 128),
           newScore: score,
-          reason: feedback || `Admin manually marked as ${decision} with score ${score}/100`,
+          reason: (feedback || `Admin manually marked as ${decision} with score ${score}/100`).slice(0, 5000),
           timestamp: nowIso,
           metadata: {
             userId: target.userId,
@@ -3683,17 +3769,44 @@ class DataService {
           updatedAt: nowIso,
         } as Record<string, any>;
         for (const key of allowedSubmissionFsFields) {
-          if (subSource[key] !== undefined) {
-            fsSubmissionPayload[key] = subSource[key];
+          const val = subSource[key];
+          if (val !== undefined && val !== null) {
+            if (key === 'notes' || key === 'adminFeedback') {
+              fsSubmissionPayload[key] = String(val).slice(0, 5000);
+            } else if (key === 'content' || key === 'textResponse') {
+              fsSubmissionPayload[key] = String(val).slice(0, 50000);
+            } else if (key === 'fileUrls' && Array.isArray(val)) {
+              fsSubmissionPayload[key] = val.filter((u) => typeof u === 'string').slice(0, 20);
+            } else {
+              fsSubmissionPayload[key] = val;
+            }
+          }
+        }
+
+        const allowedInternshipFsFields = [
+          'id', 'userId', 'domainId', 'domainName', 'domainSlug', 'startDate', 'endDate',
+          'status', 'progress', 'currentTask', 'currentLevel', 'levelProgress',
+          'completedTasks', 'task1ProjectCompleted', 'task1VerificationCompleted',
+          'capstoneSubmitted', 'capstoneApproved', 'capstoneId',
+          'certificateEligible', 'createdAt', 'updatedAt',
+        ];
+        const cleanInternshipPayload: Record<string, any> = {};
+        if (internship) {
+          const intSource = internship as Record<string, any>;
+          for (const key of allowedInternshipFsFields) {
+            if (intSource[key] !== undefined && intSource[key] !== null) {
+              cleanInternshipPayload[key] = intSource[key];
+            }
           }
         }
 
         const writes: Promise<any>[] = [];
-        if (subRef) writes.push(setDoc(subRef, cleanFirestoreData(fsSubmissionPayload), { merge: true }));
-        if (evalRef) writes.push(setDoc(evalRef, cleanFirestoreData(evalRecord), { merge: true }));
-        if (internship && intRef) writes.push(setDoc(intRef, cleanFirestoreData(internship), { merge: true }));
-        if (internship && intDomRef) writes.push(setDoc(intDomRef, cleanFirestoreData(internship), { merge: true }));
-        if (auditRef) writes.push(setDoc(auditRef, cleanFirestoreData(auditDoc), { merge: true }));
+        // Non-merge setDoc ensures legacy/stray fields never break isValidSubmission/isValidInternship hasOnly checks
+        if (subRef) writes.push(setDoc(subRef, cleanFirestoreData(fsSubmissionPayload)));
+        if (evalRef) writes.push(setDoc(evalRef, cleanFirestoreData(evalRecord)));
+        if (internship && intRef) writes.push(setDoc(intRef, cleanFirestoreData(cleanInternshipPayload)));
+        if (internship && intDomRef) writes.push(setDoc(intDomRef, cleanFirestoreData(cleanInternshipPayload)));
+        if (auditRef) writes.push(setDoc(auditRef, cleanFirestoreData(auditDoc)));
         if (lbRef) {
           if (doneCount > 0) {
             writes.push(setDoc(lbRef, cleanFirestoreData(lbRecord), { merge: true }));

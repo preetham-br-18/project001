@@ -97,6 +97,22 @@ export function validateTaskSubmissionInput(
       };
     }
 
+    if (cleaned.linkedinUrl.length > 1024) {
+      return {
+        valid: false,
+        error: 'LinkedIn post URL must be 1024 characters or fewer.',
+        cleaned,
+      };
+    }
+
+    if (cleaned.notes.length > 50000) {
+      return {
+        valid: false,
+        error: 'Implementation notes must be 50,000 characters or fewer.',
+        cleaned,
+      };
+    }
+
     return { valid: true, cleaned };
   }
 
@@ -115,26 +131,34 @@ export function validateTaskSubmissionInput(
     };
   }
 
-  if (cleaned.githubUrl && !isValidHttpUrl(cleaned.githubUrl)) {
+  if (cleaned.githubUrl && (!isValidHttpUrl(cleaned.githubUrl) || cleaned.githubUrl.length > 1024)) {
     return {
       valid: false,
-      error: 'Please enter a valid GitHub repository URL starting with https:// or http://.',
+      error: 'Please enter a valid GitHub repository URL starting with https:// or http:// (max 1024 chars).',
       cleaned,
     };
   }
 
-  if (cleaned.projectUrl && !isValidHttpUrl(cleaned.projectUrl)) {
+  if (cleaned.projectUrl && (!isValidHttpUrl(cleaned.projectUrl) || cleaned.projectUrl.length > 1024)) {
     return {
       valid: false,
-      error: 'Please enter a valid Live Demo / Deployment URL starting with https:// or http://.',
+      error: 'Please enter a valid Live Demo / Deployment URL starting with https:// or http:// (max 1024 chars).',
       cleaned,
     };
   }
 
-  if (cleaned.driveUrl && !isValidHttpUrl(cleaned.driveUrl)) {
+  if (cleaned.driveUrl && (!isValidHttpUrl(cleaned.driveUrl) || cleaned.driveUrl.length > 1024)) {
     return {
       valid: false,
-      error: 'Please enter a valid Documentation / Drive URL starting with https:// or http://.',
+      error: 'Please enter a valid Documentation / Drive URL starting with https:// or http:// (max 1024 chars).',
+      cleaned,
+    };
+  }
+
+  if (cleaned.notes.length > 50000) {
+    return {
+      valid: false,
+      error: 'Implementation notes must be 50,000 characters or fewer.',
       cleaned,
     };
   }

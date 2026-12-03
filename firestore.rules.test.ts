@@ -335,6 +335,61 @@ describe('VirIntern Production Firestore Security Rules', () => {
   // =========================================================================
   // 3. SUBMISSIONS, EVALUATIONS & INTERNSHIPS INTEGRITY
   // =========================================================================
+  it('allows intern to check/read non-existent own deterministic submission, create Task 1, and resubmit proof fields', async () => {
+    const db = internADb();
+    const task1Id = `sub_${INTERN_A_UID}_web-dev_t1`;
+
+    // Pre-create getDoc on non-existent own submission must succeed (no resource==null error)
+    const preSnap = await assertSucceeds(getDoc(doc(db, 'submissions', task1Id)));
+    if (preSnap.exists()) {
+      throw new Error('Expected Task 1 doc to not exist yet');
+    }
+
+    // Create first-time Task 1 onboarding submission
+    await assertSucceeds(
+      setDoc(doc(db, 'submissions', task1Id), {
+        id: task1Id,
+        submissionId: task1Id,
+        userId: INTERN_A_UID,
+        taskNumber: 1,
+        domainId: 'web-dev',
+        status: 'submitted',
+        isManuallyVerified: false,
+        offerLetterFileName: 'VirIntern_Official_Offer_Letter.pdf',
+        offerLetterVerified: true,
+        youtubeProofText: '@internA',
+        youtubeSubscribeProof: '@internA',
+        youtubeSubscribedVerified: true,
+        socialProofUrl: 'https://www.linkedin.com/posts/intern-a-commencement',
+        socialShareVerified: true,
+        content: 'Commenced Virtual Internship!',
+        notes: 'Commenced Virtual Internship!',
+        attemptNumber: 1,
+        submittedAt: NOW_ISO,
+        updatedAt: NOW_ISO,
+      })
+    );
+
+    // Resubmit Task 1 updating proof fields without admin review fields
+    await assertSucceeds(
+      updateDoc(doc(db, 'submissions', task1Id), {
+        youtubeProofText: '@internA_updated',
+        youtubeSubscribeProof: '@internA_updated',
+        youtubeSubscribedVerified: true,
+        socialProofUrl: 'https://www.linkedin.com/posts/intern-a-updated',
+        socialShareVerified: true,
+        offerLetterFileName: 'VirIntern_Official_Offer_Letter.pdf',
+        offerLetterVerified: true,
+        content: 'Updated commencement announcement notes',
+        notes: 'Updated commencement announcement notes',
+        status: 'submitted',
+        attemptNumber: 2,
+        submittedAt: NOW_ISO,
+        updatedAt: NOW_ISO,
+      })
+    );
+  });
+
   it('allows intern to create and update their own pending submission without review fields', async () => {
     const db = internADb();
     await assertSucceeds(

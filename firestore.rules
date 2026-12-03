@@ -22,6 +22,10 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function startsWith(value, prefix) {
+      return value is string && value.size() >= prefix.size() && value[0:prefix.size()] == prefix;
+    }
+
     function isAuthenticated() {
       return request.auth != null && request.auth.token.firebase.sign_in_provider != 'anonymous';
     }
@@ -266,7 +270,7 @@ service cloud.firestore {
           incoming().uid == existing().uid &&
           incoming().role == existing().role &&
           (!('isSuspended' in incoming()) || ('isSuspended' in existing() ? incoming().isSuspended == existing().isSuspended : incoming().isSuspended == false)) &&
-          (!('progress' in incoming()) || ('progress' in existing() && incoming().progress == existing().progress)) &&
+          (!('progress' in incoming()) || ('progress' in existing() ? incoming().progress == existing().progress : incoming().progress == 0)) &&
           (!('hasPaidPackage' in incoming()) || ('hasPaidPackage' in existing() ? incoming().hasPaidPackage == existing().hasPaidPackage : incoming().hasPaidPackage == false)) &&
           incoming().diff(existing()).affectedKeys().hasOnly([
             'name', 'photoURL', 'selectedDomain', 'internshipStatus',
@@ -295,7 +299,11 @@ service cloud.firestore {
     // INTERNSHIPS, ASSIGNMENTS, CAPSTONES, SUBMISSIONS & EVALUATIONS
     // =========================================================================
     match /internships/{internshipId} {
-      allow get: if isAuthenticated() && isValidId(internshipId) && (isAdmin() || resource.data.userId == request.auth.uid);
+      allow get: if isAuthenticated() && isValidId(internshipId) && (
+        isAdmin() ||
+        (resource != null && resource.data.userId == request.auth.uid) ||
+        (resource == null && (internshipId == request.auth.uid || startsWith(internshipId, request.auth.uid + '_')))
+      );
       allow list: if isAuthenticated() && (isAdmin() || resource.data.userId == request.auth.uid);
       allow create: if isAuthenticated() && isValidId(internshipId) && isValidInternship(incoming()) && (
         isAdmin() ||
@@ -312,23 +320,42 @@ service cloud.firestore {
         (
           existing().userId == request.auth.uid &&
           incoming().userId == existing().userId &&
-          incoming().diff(existing()).affectedKeys().hasOnly([
-            'updatedAt', 'capstoneSubmitted', 'capstoneId', 'endDate'
-          ])
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'updatedAt', 'capstoneSubmitted', 'capstoneId', 'endDate'
+            ]) ||
+            (
+              existing().progress == 0 &&
+              (!('completedTasks' in existing()) || existing().completedTasks.size() == 0) &&
+              incoming().progress == 0 &&
+              (!('completedTasks' in incoming()) || incoming().completedTasks.size() == 0) &&
+              incoming().status in ['active', 'agreement_pending'] &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'id', 'domainId', 'domainName', 'domainSlug', 'startDate', 'endDate',
+                'status', 'currentTask', 'updatedAt', 'capstoneSubmitted', 'capstoneId'
+              ])
+            )
+          )
         )
       );
       allow delete: if isAdmin() && isValidId(internshipId);
     }
 
     match /assignments/{assignmentId} {
-      allow get: if isAuthenticated() && isValidId(assignmentId) && (isAdmin() || resource.data.studentId == request.auth.uid);
+      allow get: if isAuthenticated() && isValidId(assignmentId) && (
+        isAdmin() ||
+        (resource != null && resource.data.studentId == request.auth.uid)
+      );
       allow list: if isAuthenticated() && (isAdmin() || resource.data.studentId == request.auth.uid);
       allow create: if isAuthenticated() && isValidId(assignmentId) && (isAdmin() || incoming().studentId == request.auth.uid);
       allow update, delete: if isAdmin() && isValidId(assignmentId);
     }
 
     match /capstones/{capstoneId} {
-      allow get: if isAuthenticated() && isValidId(capstoneId) && (isAdmin() || resource.data.userId == request.auth.uid || resource.data.studentId == request.auth.uid);
+      allow get: if isAuthenticated() && isValidId(capstoneId) && (
+        isAdmin() ||
+        (resource != null && (resource.data.userId == request.auth.uid || resource.data.studentId == request.auth.uid))
+      );
       allow list: if isAuthenticated() && (isAdmin() || resource.data.userId == request.auth.uid || resource.data.studentId == request.auth.uid);
       allow create: if isAuthenticated() && isValidId(capstoneId) && (isAdmin() || incoming().userId == request.auth.uid || incoming().studentId == request.auth.uid);
       allow update: if isAuthenticated() && isValidId(capstoneId) && (isAdmin() || ((existing().userId == request.auth.uid || existing().studentId == request.auth.uid) && (incoming().userId == request.auth.uid || incoming().studentId == request.auth.uid)));
@@ -336,7 +363,11 @@ service cloud.firestore {
     }
 
     match /submissions/{submissionId} {
-      allow get: if isAuthenticated() && isValidId(submissionId) && (isAdmin() || resource.data.userId == request.auth.uid);
+      allow get: if isAuthenticated() && isValidId(submissionId) && (
+        isAdmin() ||
+        (resource != null && resource.data.userId == request.auth.uid) ||
+        (resource == null && (submissionId == 'sub_' + request.auth.uid || startsWith(submissionId, 'sub_' + request.auth.uid + '_')))
+      );
       allow list: if isAuthenticated() && (isAdmin() || resource.data.userId == request.auth.uid);
       allow create: if isAuthenticated() && isValidId(submissionId) && isValidSubmission(incoming(), submissionId) && (
         isAdmin() ||
@@ -369,7 +400,9 @@ service cloud.firestore {
             'driveURL', 'pdfUrl', 'imageUrl', 'textResponse', 'codeSnippet',
             'fileName', 'fileDataUri', 'fileType', 'fileUrls', 'notes',
             'status', 'submittedAt', 'updatedAt', 'attemptNumber', 'version',
-            'youtubeProofText', 'socialProofUrl', 'offerLetterFileName'
+            'youtubeProofText', 'youtubeSubscribeProof', 'youtubeSubscribedVerified',
+            'socialProofUrl', 'socialShareVerified',
+            'offerLetterFileName', 'offerLetterVerified'
           ])
         )
       );
@@ -377,7 +410,11 @@ service cloud.firestore {
     }
 
     match /evaluations/{evaluationId} {
-      allow get: if isAuthenticated() && isValidId(evaluationId) && (isAdmin() || resource.data.userId == request.auth.uid);
+      allow get: if isAuthenticated() && isValidId(evaluationId) && (
+        isAdmin() ||
+        (resource != null && resource.data.userId == request.auth.uid) ||
+        (resource == null && (evaluationId == 'eval_sub_' + request.auth.uid || startsWith(evaluationId, 'eval_sub_' + request.auth.uid + '_')))
+      );
       allow list: if isAuthenticated() && (isAdmin() || resource.data.userId == request.auth.uid);
       allow create, update, delete: if isAdmin() && isValidId(evaluationId);
     }
@@ -448,7 +485,11 @@ service cloud.firestore {
     }
 
     match /notifications/{notificationId} {
-      allow get: if isAuthenticated() && isValidId(notificationId) && (isAdmin() || resource.data.userId == request.auth.uid);
+      allow get: if isAuthenticated() && isValidId(notificationId) && (
+        isAdmin() ||
+        (resource != null && resource.data.userId == request.auth.uid) ||
+        (resource == null && (notificationId == 'notif_' + request.auth.uid || notificationId == 'notif_welcome_' + request.auth.uid || startsWith(notificationId, 'notif_' + request.auth.uid + '_')))
+      );
       allow list: if isAuthenticated() && (isAdmin() || resource.data.userId == request.auth.uid);
       allow create: if isAuthenticated() && isValidId(notificationId) && isValidNotification(incoming(), notificationId) && (
         isAdmin() || incoming().userId == request.auth.uid
@@ -467,10 +508,12 @@ service cloud.firestore {
     match /referrals/{referralId} {
       allow get: if isAuthenticated() && isValidId(referralId) && (
         isAdmin() ||
-        resource.data.referrerId == request.auth.uid ||
-        resource.data.referrerUid == request.auth.uid ||
-        resource.data.referredUserId == request.auth.uid ||
-        resource.data.referredUid == request.auth.uid
+        (resource != null && (
+          resource.data.referrerId == request.auth.uid ||
+          resource.data.referrerUid == request.auth.uid ||
+          resource.data.referredUserId == request.auth.uid ||
+          resource.data.referredUid == request.auth.uid
+        ))
       );
       allow list: if isAuthenticated() && (
         isAdmin() ||
@@ -486,20 +529,33 @@ service cloud.firestore {
     }
 
     match /companies/{companyId} {
-      allow get, list: if isAuthenticated() && (isAdmin() || resource.data.ownerUid == request.auth.uid || resource.data.verificationStatus == 'approved');
+      allow get: if isAuthenticated() && isValidId(companyId) && (
+        isAdmin() ||
+        (resource != null && (resource.data.ownerUid == request.auth.uid || resource.data.verificationStatus == 'approved')) ||
+        (resource == null && companyId == request.auth.uid)
+      );
+      allow list: if isAuthenticated() && (isAdmin() || resource.data.ownerUid == request.auth.uid || resource.data.verificationStatus == 'approved');
       allow create: if isAuthenticated() && isValidId(companyId) && (isAdmin() || incoming().ownerUid == request.auth.uid);
       allow update: if isAuthenticated() && isValidId(companyId) && (isAdmin() || existing().ownerUid == request.auth.uid);
       allow delete: if isAdmin() && isValidId(companyId);
     }
 
     match /opportunities/{opportunityId} {
-      allow get, list: if isAuthenticated() && (isAdmin() || resource.data.approvalStatus == 'approved' || resource.data.companyId == request.auth.uid);
+      allow get: if isAuthenticated() && isValidId(opportunityId) && (
+        isAdmin() ||
+        (resource != null && (resource.data.approvalStatus == 'approved' || resource.data.companyId == request.auth.uid))
+      );
+      allow list: if isAuthenticated() && (isAdmin() || resource.data.approvalStatus == 'approved' || resource.data.companyId == request.auth.uid);
       allow create, update: if isAuthenticated() && isValidId(opportunityId) && (isAdmin() || incoming().companyId == request.auth.uid);
       allow delete: if isAdmin() && isValidId(opportunityId);
     }
 
     match /shortlists/{shortlistId} {
-      allow get, list: if isAuthenticated() && (isAdmin() || resource.data.companyId == request.auth.uid || resource.data.studentId == request.auth.uid);
+      allow get: if isAuthenticated() && isValidId(shortlistId) && (
+        isAdmin() ||
+        (resource != null && (resource.data.companyId == request.auth.uid || resource.data.studentId == request.auth.uid))
+      );
+      allow list: if isAuthenticated() && (isAdmin() || resource.data.companyId == request.auth.uid || resource.data.studentId == request.auth.uid);
       allow create, update, delete: if isAuthenticated() && isValidId(shortlistId) && (isAdmin() || incoming().companyId == request.auth.uid);
     }
 
