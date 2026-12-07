@@ -330,9 +330,28 @@ export const CertificateVerifyView: React.FC = () => {
 
 export const OpportunitiesView: React.FC = () => {
   const [opps, setOpps] = useState<RecruitmentOpportunity[]>([]);
+  const [loadError, setLoadError] = useState('');
 
   useEffect(() => {
-    dataService.getOpportunities(undefined, true).then(setOpps);
+    let active = true;
+    const unsub = dataService.subscribeOpportunities(
+      (list) => {
+        if (active) {
+          setOpps(list.filter((o) => o.approvalStatus === 'approved'));
+          setLoadError('');
+        }
+      },
+      {
+        approvedOnly: true,
+        onError: (err) => {
+          if (active) setLoadError(err?.message || 'Unable to load approved opportunities.');
+        },
+      }
+    );
+    return () => {
+      active = false;
+      unsub();
+    };
   }, []);
 
   return (
@@ -346,6 +365,12 @@ export const OpportunitiesView: React.FC = () => {
           Verified internship-to-hire and entry-level opportunities from VirIntern corporate partners
         </p>
       </div>
+
+      {loadError && (
+        <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700">
+          {loadError}
+        </div>
+      )}
 
       {opps.length === 0 ? (
         <div className="bg-white rounded-2xl border border-[#E0DFDC] p-12 text-center text-sm text-slate-500">

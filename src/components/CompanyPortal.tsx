@@ -64,6 +64,7 @@ export const CompanyPortal: React.FC = () => {
   const [oppDesc, setOppDesc] = useState('');
   const [oppLocationType, setOppLocationType] = useState<'Remote' | 'Hybrid' | 'On-site'>('Remote');
   const [oppStipend, setOppStipend] = useState('');
+  const [submittingOpp, setSubmittingOpp] = useState(false);
   const [actionError, setActionError] = useState('');
   const [actionNotice, setActionNotice] = useState('');
 
@@ -126,9 +127,17 @@ export const CompanyPortal: React.FC = () => {
     const unsubShort = dataService.subscribeShortlists(companyId, (list) => {
       if (active) setShortlists(list);
     });
-    const unsubOpp = dataService.subscribeOpportunities((all) => {
-      if (active) setOpportunities(all.filter((o) => o.companyId === companyId));
-    });
+    const unsubOpp = dataService.subscribeOpportunities(
+      (list) => {
+        if (active) setOpportunities(list.filter((o) => o.companyId === companyId));
+      },
+      {
+        companyId,
+        onError: (err) => {
+          if (active) setActionError(err?.message || 'Unable to sync posted opportunities.');
+        },
+      }
+    );
 
     return () => {
       active = false;
@@ -254,9 +263,12 @@ export const CompanyPortal: React.FC = () => {
 
   const handleCreateOpp = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!company || !isApprovedCompany || !oppTitle.trim()) return;
+    if (!company || !isApprovedCompany || !oppTitle.trim() || !oppDesc.trim() || submittingOpp) {
+      return;
+    }
     setActionError('');
     setActionNotice('');
+    setSubmittingOpp(true);
     try {
       await dataService.createOpportunity({
         companyId: company.id,
@@ -274,6 +286,8 @@ export const CompanyPortal: React.FC = () => {
       setActionNotice('Opportunity submitted for administrator moderation.');
     } catch (err: any) {
       setActionError(err?.message || 'Unable to post opportunity.');
+    } finally {
+      setSubmittingOpp(false);
     }
   };
 
@@ -948,9 +962,10 @@ export const CompanyPortal: React.FC = () => {
             />
             <button
               type="submit"
-              className="w-full py-2.5 rounded-full bg-[#0A66C2] text-white text-xs font-semibold cursor-pointer"
+              disabled={submittingOpp}
+              className="w-full py-2.5 rounded-full bg-[#0A66C2] hover:bg-[#004182] disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
             >
-              Submit for Admin Approval
+              {submittingOpp ? 'Submitting to Moderation Queue...' : 'Submit for Admin Approval'}
             </button>
           </form>
 
@@ -960,26 +975,40 @@ export const CompanyPortal: React.FC = () => {
                 No job postings created yet. Use the form on the left to submit a role.
               </div>
             ) : (
-              opportunities.map((o) => (
-                <div
-                  key={o.id}
-                  className="bg-white rounded-xl border border-[#E0DFDC] p-4 space-y-1 text-xs"
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="font-bold text-sm text-[#191919] flex items-center gap-1.5">
-                      <Briefcase className="w-4 h-4 text-[#0A66C2]" />
-                      {o.title}
-                    </span>
-                    <span className="px-2 py-0.5 rounded-full bg-slate-100 uppercase font-bold text-[10px]">
-                      {o.approvalStatus}
-                    </span>
+              opportunities.map((o) => {
+                const statusBadge =
+                  o.approvalStatus === 'approved'
+                    ? 'bg-emerald-100 text-[#057642]'
+                    : o.approvalStatus === 'rejected'
+                    ? 'bg-red-100 text-red-700'
+                    : 'bg-amber-100 text-amber-800';
+                return (
+                  <div
+                    key={o.id}
+                    className="bg-white rounded-xl border border-[#E0DFDC] p-4 space-y-1.5 text-xs"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-sm text-[#191919] flex items-center gap-1.5">
+                        <Briefcase className="w-4 h-4 text-[#0A66C2]" />
+                        {o.title}
+                      </span>
+                      <span className={`px-2 py-0.5 rounded-full uppercase font-bold text-[10px] ${statusBadge}`}>
+                        {o.approvalStatus}
+                      </span>
+                    </div>
+                    <p className="text-[#666666]">{o.description}</p>
+                    <p className="text-slate-500">
+                      {o.locationType} {o.stipendOrSalary ? `• ${o.stipendOrSalary}` : ''}{' '}
+                      {o.deadline ? `• Deadline: ${o.deadline}` : ''}
+                    </p>
+                    {o.adminNotes && (
+                      <p className="text-[11px] px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-200 text-slate-700">
+                        <span className="font-semibold">Admin Review Note:</span> {o.adminNotes}
+                      </p>
+                    )}
                   </div>
-                  <p className="text-[#666666]">{o.description}</p>
-                  <p className="text-slate-500">
-                    {o.locationType} {o.stipendOrSalary ? `• ${o.stipendOrSalary}` : ''}
-                  </p>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
         </div>

@@ -597,6 +597,9 @@ export interface RecruitmentOpportunity {
   deadline: string;
   approvalStatus: OpportunityApprovalStatus;
   adminNotes?: string;
+  reviewedBy?: string;
+  reviewedByUid?: string;
+  reviewedAt?: string;
   createdAt: string;
   updatedAt: string;
 }

@@ -310,6 +310,9 @@ interface OpportunityStoreItem {
   deadline: string;
   approvalStatus: 'pending' | 'approved' | 'rejected';
   adminNotes?: string;
+  reviewedBy?: string;
+  reviewedByUid?: string;
+  reviewedAt?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -3034,17 +3037,25 @@ app.post('/api/opportunities', async (req, res) => {
     const authUser = await verifyFirebaseAuthRequest(req);
     if (!authUser) return res.status(401).json({ error: 'Authentication required.' });
     const isAdminCaller = isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified);
-    const data = req.body;
+    const data = req.body || {};
     if (!data.companyId || !data.title || !data.description) {
       return res.status(400).json({ error: 'companyId, title, and description are required' });
     }
     if (!isAdminCaller) {
       const comp = companiesStore.get(authUser.uid);
-      if (String(data.companyId) !== authUser.uid || !comp || comp.verificationStatus !== 'approved') {
+      if (String(data.companyId) !== authUser.uid) {
+        return res.status(403).json({ error: 'Company UID mismatch for job posting submission.' });
+      }
+      // If server store has the company record and it is explicitly not approved, block it;
+      // if cold memory hasn't synced yet, rely on Firestore security rules (isApprovedCompany) or require existing record if not yet synced
+      if (comp && comp.verificationStatus !== 'approved') {
         return res.status(403).json({ error: 'Company verification approval is required before posting opportunities.' });
       }
     }
-    const id = `opp_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+    const requestedId = typeof data.id === 'string' && /^[a-zA-Z0-9_\-]{1,128}$/.test(data.id.trim())
+      ? data.id.trim()
+      : '';
+    const id = requestedId || `opp_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
     const now = new Date().toISOString();
     const item: OpportunityStoreItem = {
       id,
@@ -3060,8 +3071,8 @@ app.post('/api/opportunities', async (req, res) => {
       stipendOrSalary: data.stipendOrSalary,
       deadline: data.deadline || new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
       approvalStatus: 'pending',
-      createdAt: now,
-      updatedAt: now,
+      createdAt: data.createdAt || now,
+      updatedAt: data.updatedAt || now,
     };
     opportunitiesStore.set(id, item);
     saveJsonFile('opportunities.json', Object.fromEntries(opportunitiesStore));
@@ -3072,20 +3083,69 @@ app.post('/api/opportunities', async (req, res) => {
   }
 });
 
-app.post('/api/admin/opportunities/:id/review', (req, res) => {
+app.post('/api/opportunities/sync', async (req, res) => {
   try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
+      return res.status(403).json({ error: 'Authorized administrator access required.' });
+    }
+    const incoming = Array.isArray(req.body?.opportunities) ? req.body.opportunities : [];
+    let syncedCount = 0;
+    for (const raw of incoming) {
+      if (!raw || !raw.id || !raw.companyId || !raw.title) continue;
+      const id = String(raw.id);
+      const existing = opportunitiesStore.get(id);
+      const rawTime = Date.parse(raw.updatedAt || raw.createdAt || '') || 0;
+      const existingTime = existing ? Date.parse(existing.updatedAt || existing.createdAt || '') || 0 : -1;
+      if (!existing || rawTime > existingTime) {
+        opportunitiesStore.set(id, {
+          ...(existing || {}),
+          ...raw,
+          id,
+        });
+        syncedCount++;
+      }
+    }
+    if (syncedCount > 0) {
+      saveJsonFile('opportunities.json', Object.fromEntries(opportunitiesStore));
+    }
+    return res.json({ success: true, syncedCount, total: opportunitiesStore.size });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/admin/opportunities/:id/review', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
+      return res.status(403).json({ error: 'Authorized administrator access required.' });
+    }
     const id = String(req.params.id);
-    const { status, adminNotes } = req.body;
-    const opp = opportunitiesStore.get(id);
+    const { status, adminNotes, reviewerName, opportunitySnapshot } = req.body || {};
+    let opp = opportunitiesStore.get(id);
+    if (!opp && opportunitySnapshot && typeof opportunitySnapshot === 'object') {
+      opp = {
+        ...opportunitySnapshot,
+        id,
+      } as OpportunityStoreItem;
+    }
     if (!opp) {
       return res.status(404).json({ error: 'Opportunity not found' });
     }
     if (!['pending', 'approved', 'rejected'].includes(status)) {
       return res.status(400).json({ error: 'Invalid approval status' });
     }
+    const now = new Date().toISOString();
     opp.approvalStatus = status;
-    if (adminNotes) opp.adminNotes = adminNotes;
-    opp.updatedAt = new Date().toISOString();
+    if (adminNotes !== undefined) {
+      opp.adminNotes = String(adminNotes || '').trim() || undefined;
+    }
+    opp.reviewedBy = String(reviewerName || authUser.displayName || authUser.email || 'VirIntern Admin');
+    opp.reviewedByUid = authUser.uid;
+    opp.reviewedAt = now;
+    opp.updatedAt = now;
+
     opportunitiesStore.set(id, opp);
     saveJsonFile('opportunities.json', Object.fromEntries(opportunitiesStore));
     broadcastEvent('opportunity_updated', opp);

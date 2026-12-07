@@ -15,6 +15,7 @@ import {
   Eye,
   Clock,
   X,
+  Briefcase,
 } from 'lucide-react';
 import {
   AuditLogRecord,
@@ -67,6 +68,12 @@ export const AdminPortal: React.FC = () => {
   const [verifyingCompanyId, setVerifyingCompanyId] = useState<string | null>(null);
   const [syncingCompanies, setSyncingCompanies] = useState(false);
 
+  // Recruitment opportunities moderation queue state
+  const [oppQueueError, setOppQueueError] = useState<string | null>(null);
+  const [oppFilter, setOppFilter] = useState<'all' | 'pending' | 'approved' | 'rejected'>('all');
+  const [moderatingOppId, setModeratingOppId] = useState<string | null>(null);
+  const [syncingOpps, setSyncingOpps] = useState(false);
+
   useEffect(() => {
     if (loading || !user || !isAdmin) return;
     let active = true;
@@ -113,9 +120,21 @@ export const AdminPortal: React.FC = () => {
       },
       isAdmin
     );
-    const unsubOpps = dataService.subscribeOpportunities((list) => {
-      if (active) setOpportunities(list);
-    });
+    const unsubOpps = dataService.subscribeOpportunities(
+      (list) => {
+        if (!active) return;
+        setOpportunities(list);
+        setOppQueueError(null);
+      },
+      {
+        forceAdmin: isAdmin,
+        onError: (err) => {
+          if (active) {
+            setOppQueueError(err?.message || 'Unable to load recruitment opportunities queue.');
+          }
+        },
+      }
+    );
     const unsubAudit = dataService.subscribeAuditLogs((list) => {
       if (active) setAuditLogs(list);
     });
@@ -284,6 +303,51 @@ export const AdminPortal: React.FC = () => {
       );
     });
 
+  const handleModerateOpportunity = async (
+    opp: RecruitmentOpportunity,
+    status: 'approved' | 'rejected'
+  ) => {
+    setModeratingOppId(opp.id);
+    setActionMsg('');
+    setOppQueueError(null);
+    try {
+      const updated = await dataService.reviewOpportunity(
+        opp.id,
+        status,
+        status === 'approved'
+          ? 'Approved for public VirIntern partner opportunities listing.'
+          : 'Rejected by VirIntern administrator during moderation review.',
+        user?.name || user?.email || 'VirIntern Admin'
+      );
+      setActionMsg(
+        `Opportunity "${updated.title}" (${updated.companyName}) marked as ${status.toUpperCase()}.`
+      );
+    } catch (err: any) {
+      setOppQueueError(err?.message || 'Could not update opportunity moderation status.');
+    } finally {
+      setModeratingOppId(null);
+    }
+  };
+
+  const pendingOppsCount = opportunities.filter((o) => o.approvalStatus === 'pending').length;
+  const approvedOppsCount = opportunities.filter((o) => o.approvalStatus === 'approved').length;
+  const rejectedOppsCount = opportunities.filter((o) => o.approvalStatus === 'rejected').length;
+
+  const filteredOpportunities = opportunities
+    .filter((o) => {
+      if (oppFilter === 'all') return true;
+      return o.approvalStatus === oppFilter;
+    })
+    .sort((a, b) => {
+      const aPending = a.approvalStatus === 'pending' ? 0 : 1;
+      const bPending = b.approvalStatus === 'pending' ? 0 : 1;
+      if (aPending !== bPending) return aPending - bPending;
+      return (
+        (Date.parse(b.updatedAt || b.createdAt || '') || 0) -
+        (Date.parse(a.updatedAt || a.createdAt || '') || 0)
+      );
+    });
+
   if (!loading && (!user || !isAdmin)) {
     return (
       <div className="max-w-xl mx-auto px-4 py-16">
@@ -329,8 +393,8 @@ export const AdminPortal: React.FC = () => {
               ['domains', `Domains (${domains.length})`],
               [
                 'companies',
-                pendingCompaniesCount > 0
-                  ? `Companies (${companies.length}) • ${pendingCompaniesCount} Pending`
+                pendingCompaniesCount + pendingOppsCount > 0
+                  ? `Companies (${companies.length}) • ${pendingCompaniesCount + pendingOppsCount} Pending`
                   : `Companies (${companies.length})`,
               ],
               ['monetization', 'Pricing & Monetization'],
@@ -344,7 +408,7 @@ export const AdminPortal: React.FC = () => {
               className={`px-3.5 py-2 rounded-full text-xs font-semibold transition-colors cursor-pointer ${
                 subTab === id
                   ? 'bg-[#0A66C2] text-white'
-                  : id === 'companies' && pendingCompaniesCount > 0
+                  : id === 'companies' && pendingCompaniesCount + pendingOppsCount > 0
                   ? 'bg-amber-100 text-amber-900 hover:bg-amber-200'
                   : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
               }`}
@@ -930,45 +994,138 @@ export const AdminPortal: React.FC = () => {
           </div>
 
           <div className="bg-white rounded-2xl border border-[#E0DFDC] p-5 space-y-4">
-            <h2 className="font-bold text-base text-[#191919]">
-              Recruitment Opportunities Moderation
-            </h2>
-            {opportunities.length === 0 ? (
-              <p className="text-xs text-slate-500">No job postings submitted yet.</p>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h2 className="font-bold text-base text-[#191919] flex items-center gap-2">
+                  <Briefcase className="w-5 h-5 text-[#0A66C2]" />
+                  Recruitment Opportunities Moderation
+                </h2>
+                <p className="text-xs text-[#666666] mt-0.5">
+                  Review job postings submitted by verified partners before publishing them to students.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex flex-wrap gap-1">
+                  {(
+                    [
+                      ['all', `All (${opportunities.length})`],
+                      ['pending', `Pending (${pendingOppsCount})`],
+                      ['approved', `Approved (${approvedOppsCount})`],
+                      ['rejected', `Rejected (${rejectedOppsCount})`],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setOppFilter(key)}
+                      className={`px-3 py-1 rounded-full text-xs font-semibold cursor-pointer ${
+                        oppFilter === key
+                          ? 'bg-[#0A66C2] text-white'
+                          : key === 'pending' && pendingOppsCount > 0
+                          ? 'bg-amber-100 text-amber-900 hover:bg-amber-200'
+                          : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  disabled={syncingOpps}
+                  onClick={async () => {
+                    setSyncingOpps(true);
+                    setOppQueueError(null);
+                    try {
+                      const list = await dataService.getOpportunities(
+                        undefined,
+                        false,
+                        isAdmin,
+                        (err) => setOppQueueError(err.message)
+                      );
+                      setOpportunities(list);
+                    } catch (err: any) {
+                      setOppQueueError(err?.message || 'Failed to sync opportunities.');
+                    } finally {
+                      setSyncingOpps(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-[#E0DFDC] bg-white hover:bg-slate-50 text-xs font-semibold text-[#191919] cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${syncingOpps ? 'animate-spin' : ''}`} />
+                  {syncingOpps ? 'Syncing...' : 'Sync Live'}
+                </button>
+              </div>
+            </div>
+
+            {oppQueueError && (
+              <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>{oppQueueError}</span>
+              </div>
+            )}
+
+            {filteredOpportunities.length === 0 ? (
+              <p className="text-xs text-slate-500">
+                {oppFilter === 'all'
+                  ? 'No job postings submitted yet.'
+                  : `No ${oppFilter} job postings found.`}
+              </p>
             ) : (
               <div className="space-y-3">
-                {opportunities.map((opp) => (
-                  <div
-                    key={opp.id}
-                    className="rounded-xl border border-[#E0DFDC] p-4 flex flex-wrap items-center justify-between gap-3 text-xs"
-                  >
-                    <div>
-                      <p className="font-bold text-sm text-[#191919]">
-                        {opp.title} — {opp.companyName}
-                      </p>
-                      <p className="text-[#666666]">{opp.description}</p>
+                {filteredOpportunities.map((opp) => {
+                  const isBusy = moderatingOppId === opp.id;
+                  const statusColor =
+                    opp.approvalStatus === 'approved'
+                      ? 'bg-emerald-100 text-[#057642]'
+                      : opp.approvalStatus === 'rejected'
+                      ? 'bg-red-100 text-red-700'
+                      : 'bg-amber-100 text-amber-800';
+                  return (
+                    <div
+                      key={opp.id}
+                      className="rounded-xl border border-[#E0DFDC] p-4 flex flex-wrap items-center justify-between gap-3 text-xs"
+                    >
+                      <div className="space-y-1 max-w-2xl">
+                        <p className="font-bold text-sm text-[#191919]">
+                          {opp.title} — {opp.companyName}
+                        </p>
+                        <p className="text-[#666666]">{opp.description}</p>
+                        <p className="text-slate-500">
+                          {opp.locationType}
+                          {opp.stipendOrSalary ? ` • ${opp.stipendOrSalary}` : ''}
+                          {opp.deadline ? ` • Deadline: ${opp.deadline}` : ''}
+                          {opp.createdAt ? ` • Submitted: ${new Date(opp.createdAt).toLocaleString()}` : ''}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span className={`px-2.5 py-0.5 rounded-full uppercase font-bold text-[10px] ${statusColor}`}>
+                          {opp.approvalStatus}
+                        </span>
+                        {opp.approvalStatus !== 'approved' && (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleModerateOpportunity(opp, 'approved')}
+                            className="px-3 py-1.5 rounded-full bg-[#057642] hover:bg-[#045c34] disabled:opacity-50 text-white font-semibold cursor-pointer"
+                          >
+                            {isBusy ? 'Saving...' : 'Approve'}
+                          </button>
+                        )}
+                        {opp.approvalStatus !== 'rejected' && (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleModerateOpportunity(opp, 'rejected')}
+                            className="px-3 py-1.5 rounded-full bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white font-semibold cursor-pointer"
+                          >
+                            {isBusy ? 'Saving...' : 'Reject'}
+                          </button>
+                        )}
+                      </div>
                     </div>
-                    <div className="flex items-center gap-2">
-                      <span className="px-2 py-0.5 rounded-full bg-slate-100 uppercase font-bold text-[10px]">
-                        {opp.approvalStatus}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => dataService.reviewOpportunity(opp.id, 'approved')}
-                        className="px-3 py-1 rounded-full bg-[#057642] text-white font-semibold cursor-pointer"
-                      >
-                        Approve
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => dataService.reviewOpportunity(opp.id, 'rejected')}
-                        className="px-3 py-1 rounded-full bg-red-600 text-white font-semibold cursor-pointer"
-                      >
-                        Reject
-                      </button>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

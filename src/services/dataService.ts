@@ -1169,6 +1169,27 @@ class DataService {
         }
       });
 
+      es.addEventListener('opportunity_updated', (evt) => {
+        const payload = parsePayload(evt as MessageEvent) as RecruitmentOpportunity | null;
+        if (payload?.id) {
+          const curAll = this.getLocal<RecruitmentOpportunity[]>('all_opportunities', []);
+          const mergedAll = this.mergeOpportunitiesList(curAll, [payload]);
+          this.setLocal('all_opportunities', mergedAll);
+          this.emitLocal('all_opportunities', mergedAll);
+
+          if (payload.companyId) {
+            const curComp = this.getLocal<RecruitmentOpportunity[]>(`opps_${payload.companyId}`, []);
+            const mergedComp = this.mergeOpportunitiesList(curComp, [payload]);
+            this.setLocal(`opps_${payload.companyId}`, mergedComp);
+            this.emitLocal(`opps_${payload.companyId}`, mergedComp);
+          }
+
+          const approved = mergedAll.filter((o) => o.approvalStatus === 'approved');
+          this.setLocal('approved_opportunities', approved);
+          this.emitLocal('approved_opportunities', approved);
+        }
+      });
+
       es.addEventListener('paid_products_updated', () => {
         this.getPaidProducts(true).catch(() => {});
         this.emitLocal('paid_products_refresh', Date.now());
@@ -6221,38 +6242,209 @@ class DataService {
     return this.on(`shortlists_${companyId}`, callback);
   }
 
-  // Opportunities
-  public async getOpportunities(companyId?: string, approvedOnly = false): Promise<RecruitmentOpportunity[]> {
+  // Opportunities (Firestore collection: opportunities/{opportunityId})
+  private mergeOpportunitiesList(
+    existing: RecruitmentOpportunity[],
+    incoming: RecruitmentOpportunity[]
+  ): RecruitmentOpportunity[] {
+    const map = new Map<string, RecruitmentOpportunity>();
+    for (const item of existing || []) {
+      if (item?.id) map.set(item.id, item);
+    }
+    for (const item of incoming || []) {
+      if (!item?.id) continue;
+      const prev = map.get(item.id);
+      if (!prev) {
+        map.set(item.id, item);
+        continue;
+      }
+      const prevTime = Date.parse(prev.updatedAt || prev.createdAt || '') || 0;
+      const itemTime = Date.parse(item.updatedAt || item.createdAt || '') || 0;
+      map.set(item.id, itemTime >= prevTime ? { ...prev, ...item } : { ...item, ...prev });
+    }
+    return Array.from(map.values()).sort(
+      (a, b) =>
+        (Date.parse(b.createdAt || b.updatedAt || '') || 0) -
+        (Date.parse(a.createdAt || a.updatedAt || '') || 0)
+    );
+  }
+
+  public async getOpportunities(
+    companyId?: string,
+    approvedOnly = false,
+    forceAdmin = false,
+    onFirestoreError?: (err: Error) => void
+  ): Promise<RecruitmentOpportunity[]> {
+    const cacheKey = companyId
+      ? `opps_${companyId}`
+      : approvedOnly
+      ? 'approved_opportunities'
+      : 'all_opportunities';
+    let merged = this.getLocal<RecruitmentOpportunity[]>(cacheKey, []);
+
     try {
       const q = new URLSearchParams();
       if (companyId) q.set('companyId', companyId);
       if (approvedOnly) q.set('approvedOnly', 'true');
-      const res = await fetch(`/api/opportunities?${q.toString()}`);
+      const headers = await this.getAuthHeaders();
+      const res = await fetchWithTimeout(`/api/opportunities?${q.toString()}`, { headers }, 4000);
       if (res.ok) {
         const data = await res.json();
-        if (data.opportunities) {
-          const key = companyId ? `opps_${companyId}` : 'all_opportunities';
-          this.setLocal(key, data.opportunities);
-          return data.opportunities;
+        if (Array.isArray(data?.opportunities)) {
+          merged = this.mergeOpportunitiesList(merged, data.opportunities as RecruitmentOpportunity[]);
         }
       }
     } catch {}
-    const key = companyId ? `opps_${companyId}` : 'all_opportunities';
-    return this.getLocal<RecruitmentOpportunity[]>(key, []);
+
+    try {
+      if (await canQueryFirestoreWithAuth()) {
+        const adminCaller =
+          forceAdmin || isAuthorizedAdmin(auth?.currentUser?.uid, auth?.currentUser?.email);
+        const fsQuery = approvedOnly
+          ? query(collection(db, 'opportunities'), where('approvalStatus', '==', 'approved'))
+          : companyId
+          ? query(collection(db, 'opportunities'), where('companyId', '==', companyId))
+          : adminCaller
+          ? collection(db, 'opportunities')
+          : query(collection(db, 'opportunities'), where('approvalStatus', '==', 'approved'));
+
+        logDbDiagnostic('info', 'Query started', {
+          operation: 'getOpportunities',
+          path: 'opportunities',
+          extra: { companyId: companyId || null, approvedOnly, adminCaller },
+        });
+        const snap = await withTimeout(getDocs(fsQuery), 6000);
+        const fsList: RecruitmentOpportunity[] = [];
+        snap.forEach((d) => {
+          const item = d.data() as RecruitmentOpportunity;
+          if (item) {
+            fsList.push({ ...item, id: item.id || d.id });
+          }
+        });
+        merged = this.mergeOpportunitiesList(merged, fsList);
+        logDbDiagnostic('info', 'Query completed', {
+          operation: 'getOpportunities',
+          path: 'opportunities',
+          extra: { count: fsList.length },
+        });
+      }
+    } catch (err: any) {
+      const classified = classifyFirestoreError(err);
+      logDbDiagnostic('error', 'Error', {
+        operation: 'getOpportunities',
+        path: 'opportunities',
+        errorCode: classified.code,
+        errorMessage: classified.message,
+      });
+      if (onFirestoreError && classified.code !== 'service-disabled') {
+        onFirestoreError(
+          new Error(`Firestore opportunities read (${classified.code}): ${classified.message}`)
+        );
+      }
+    }
+
+    const filtered = merged.filter((o) => {
+      if (companyId && o.companyId !== companyId) return false;
+      if (approvedOnly && o.approvalStatus !== 'approved') return false;
+      return true;
+    });
+
+    this.setLocal(cacheKey, filtered);
+    if (!companyId && !approvedOnly) {
+      this.setLocal(
+        'approved_opportunities',
+        filtered.filter((o) => o.approvalStatus === 'approved')
+      );
+    }
+    return filtered;
   }
 
-  public async createOpportunity(data: Omit<RecruitmentOpportunity, 'id' | 'createdAt' | 'updatedAt' | 'approvalStatus'>): Promise<RecruitmentOpportunity> {
-    const id = `opp_${Date.now()}`;
+  public async createOpportunity(
+    data: Omit<RecruitmentOpportunity, 'id' | 'createdAt' | 'updatedAt' | 'approvalStatus'>
+  ): Promise<RecruitmentOpportunity> {
+    const uid = auth?.currentUser?.uid || data.companyId;
+    if (!uid) {
+      throw new Error('You must be signed in to submit a job opportunity.');
+    }
+
+    const adminCaller = isAuthorizedAdmin(auth?.currentUser?.uid, auth?.currentUser?.email);
+    const targetCompanyId = String(adminCaller ? data.companyId || uid : uid).trim();
+    const title = String(data.title || '').trim().slice(0, 200);
+    const description = String(data.description || '').trim().slice(0, 5000);
+
+    if (!targetCompanyId || !title || !description) {
+      throw new Error('Company ID, job title, and role description are required.');
+    }
+
+    if (!adminCaller) {
+      const comp = await this.getCompany(uid);
+      if (!comp || comp.verificationStatus !== 'approved') {
+        throw new Error(
+          'Your company must be verified and approved by an administrator before posting job opportunities.'
+        );
+      }
+    }
+
+    const id = `opp_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
     const now = new Date().toISOString();
     const record: RecruitmentOpportunity = {
-      ...data,
       id,
+      companyId: targetCompanyId,
+      companyName: String(data.companyName || 'Corporate Partner').trim().slice(0, 200),
+      title,
+      ...(data.domainId ? { domainId: String(data.domainId).trim().slice(0, 128) } : {}),
+      ...(data.domainName ? { domainName: String(data.domainName).trim().slice(0, 160) } : {}),
+      requiredSkills: Array.isArray(data.requiredSkills)
+        ? data.requiredSkills.map((s) => String(s).trim()).filter(Boolean).slice(0, 30)
+        : [],
+      description,
+      locationType: data.locationType || 'Remote',
+      ...(data.location ? { location: String(data.location).trim().slice(0, 160) } : {}),
+      ...(data.stipendOrSalary
+        ? { stipendOrSalary: String(data.stipendOrSalary).trim().slice(0, 120) }
+        : {}),
+      deadline:
+        String(data.deadline || '').trim() ||
+        new Date(Date.now() + 30 * 86400000).toISOString().split('T')[0],
+      // Strictly force pending moderation status; verified companies cannot self-approve
       approvalStatus: 'pending',
       createdAt: now,
-      updatedAt: now
+      updatedAt: now,
     };
 
+    const fsAuthed = await canQueryFirestoreWithAuth();
+    let savedInFirestore = false;
+    let lastFsErr: any = null;
+
+    if (fsAuthed) {
+      try {
+        logDbDiagnostic('info', 'Write started', {
+          operation: 'createOpportunity',
+          path: `opportunities/${id}`,
+          uid,
+        });
+        await withTimeout(setDoc(doc(db, 'opportunities', id), cleanFirestoreData(record)), 6000);
+        savedInFirestore = true;
+        logDbDiagnostic('info', 'Write acknowledged', {
+          operation: 'createOpportunity',
+          path: `opportunities/${id}`,
+          uid,
+        });
+      } catch (fsErr: any) {
+        lastFsErr = fsErr;
+        const classified = classifyFirestoreError(fsErr);
+        logDbDiagnostic('error', 'Error', {
+          operation: 'createOpportunity',
+          path: `opportunities/${id}`,
+          uid,
+          errorCode: classified.code,
+          errorMessage: classified.message,
+        });
+      }
+    }
+
     let serverOpp: RecruitmentOpportunity | null = null;
+    let serverErrMsg = '';
     try {
       const headers = await this.getAuthHeaders();
       const res = await fetchWithTimeout(
@@ -6260,67 +6452,393 @@ class DataService {
         {
           method: 'POST',
           headers,
-          body: JSON.stringify(record)
+          body: JSON.stringify(record),
         },
         5000
       );
-      if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        if (res.status === 401 || res.status === 403) {
-          throw new Error(errData.error || 'Company verification approval is required before posting opportunities.');
-        }
+      if (res.ok) {
+        const d = await res.json().catch(() => ({}));
+        if (d?.opportunity) serverOpp = d.opportunity as RecruitmentOpportunity;
       } else {
-        const d = await res.json();
-        if (d.opportunity) serverOpp = d.opportunity;
+        const errData = await res.json().catch(() => ({}));
+        serverErrMsg = errData?.error || `Server error (${res.status})`;
       }
-    } catch (err: any) {
-      if (err?.message?.includes('approval') || err?.message?.includes('Authentication')) {
-        throw err;
+    } catch (srvErr: any) {
+      serverErrMsg = srvErr?.message || 'Unable to reach server API';
+    }
+
+    // Never swallow a Firestore failure unless Cloud Firestore is explicitly disabled and backend saved cleanly
+    const fsClassified = lastFsErr ? classifyFirestoreError(lastFsErr) : null;
+    if (fsAuthed && !savedInFirestore) {
+      if (fsClassified?.code !== 'service-disabled' || !serverOpp) {
+        throw new Error(
+          fsClassified?.code === 'permission-denied'
+            ? 'Permission denied by Firestore rules: ensure your company profile is verified/approved and Firestore rules are deployed.'
+            : `Unable to save job opportunity to Firestore (${fsClassified?.code || 'unknown'}): ${
+                fsClassified?.message || serverErrMsg || 'Write failed'
+              }`
+        );
       }
     }
 
-    const finalRecord = serverOpp || record;
-    const list = await this.getOpportunities(data.companyId);
-    if (!list.some((o) => o.id === finalRecord.id)) {
-      list.unshift(finalRecord);
+    if (!savedInFirestore && !serverOpp) {
+      throw new Error(
+        serverErrMsg || 'Authentication and database connection required to post opportunities.'
+      );
     }
-    this.setLocal(`opps_${data.companyId}`, list);
-    this.emit(`opps_${data.companyId}`, list);
+
+    const finalRecord: RecruitmentOpportunity = {
+      ...(serverOpp || record),
+      id,
+      approvalStatus: 'pending',
+    };
+
+    const compList = this.mergeOpportunitiesList(
+      this.getLocal<RecruitmentOpportunity[]>(`opps_${targetCompanyId}`, []),
+      [finalRecord]
+    );
+    this.setLocal(`opps_${targetCompanyId}`, compList);
+    this.emit(`opps_${targetCompanyId}`, compList);
+
+    const allList = this.mergeOpportunitiesList(
+      this.getLocal<RecruitmentOpportunity[]>('all_opportunities', []),
+      [finalRecord]
+    );
+    this.setLocal('all_opportunities', allList);
+    this.emit('all_opportunities', allList);
 
     return finalRecord;
   }
 
-  public async reviewOpportunity(id: string, status: OpportunityApprovalStatus, adminNotes?: string): Promise<void> {
-    const all = await this.getOpportunities();
-    const target = all.find(o => o.id === id);
-    if (target) {
-      target.approvalStatus = status;
-      if (adminNotes) target.adminNotes = adminNotes;
-      target.updatedAt = new Date().toISOString();
-      this.setLocal('all_opportunities', all);
-      this.emit('all_opportunities', all);
-      if (target.companyId) {
-        const compList = this.getLocal<RecruitmentOpportunity[]>(`opps_${target.companyId}`, []);
-        const idx = compList.findIndex(o => o.id === id);
-        if (idx >= 0) compList[idx] = target;
-        this.setLocal(`opps_${target.companyId}`, compList);
-        this.emit(`opps_${target.companyId}`, compList);
+  public async reviewOpportunity(
+    id: string,
+    status: OpportunityApprovalStatus,
+    adminNotes?: string,
+    reviewerName?: string
+  ): Promise<RecruitmentOpportunity> {
+    if (!id || !['pending', 'approved', 'rejected'].includes(status)) {
+      throw new Error('Valid opportunity ID and moderation status are required.');
+    }
+
+    const adminUid = auth?.currentUser?.uid || '';
+    const resolvedReviewer =
+      reviewerName || auth?.currentUser?.displayName || auth?.currentUser?.email || 'VirIntern Admin';
+    const cleanNotes = adminNotes !== undefined ? String(adminNotes).trim().slice(0, 1000) : undefined;
+
+    let target: RecruitmentOpportunity | undefined = this.getLocal<RecruitmentOpportunity[]>(
+      'all_opportunities',
+      []
+    ).find((o) => o.id === id);
+
+    const fsAuthed = await canQueryFirestoreWithAuth();
+    if (!target && fsAuthed) {
+      try {
+        const snap = await withTimeout(getDoc(doc(db, 'opportunities', id)), 5000);
+        if (snap.exists()) {
+          target = { ...(snap.data() as RecruitmentOpportunity), id: snap.id };
+        }
+      } catch {}
+    }
+
+    if (!target) {
+      const all = await this.getOpportunities(undefined, false, true);
+      target = all.find((o) => o.id === id);
+    }
+
+    if (!target) {
+      throw new Error('Opportunity posting not found.');
+    }
+
+    const now = new Date().toISOString();
+    const updated: RecruitmentOpportunity = {
+      ...target,
+      id,
+      approvalStatus: status,
+      ...(cleanNotes ? { adminNotes: cleanNotes } : {}),
+      reviewedBy: resolvedReviewer.slice(0, 150),
+      ...(adminUid ? { reviewedByUid: adminUid.slice(0, 128) } : {}),
+      reviewedAt: now,
+      updatedAt: now,
+    };
+
+    let savedInFirestore = false;
+    let lastFsErr: any = null;
+    if (fsAuthed) {
+      try {
+        logDbDiagnostic('info', 'Write started', {
+          operation: 'reviewOpportunity',
+          path: `opportunities/${id}`,
+          uid: adminUid,
+          extra: { status },
+        });
+        await withTimeout(
+          updateDoc(
+            doc(db, 'opportunities', id),
+            cleanFirestoreData({
+              approvalStatus: status,
+              ...(cleanNotes !== undefined ? { adminNotes: cleanNotes || null } : {}),
+              reviewedBy: updated.reviewedBy,
+              reviewedByUid: updated.reviewedByUid,
+              reviewedAt: now,
+              updatedAt: now,
+            })
+          ),
+          6000
+        );
+        savedInFirestore = true;
+        logDbDiagnostic('info', 'Write acknowledged', {
+          operation: 'reviewOpportunity',
+          path: `opportunities/${id}`,
+          uid: adminUid,
+        });
+
+        if (adminUid) {
+          const logId = `audit_opp_${Date.now()}`;
+          await withTimeout(
+            setDoc(
+              doc(db, 'auditLogs', logId),
+              cleanFirestoreData({
+                id: logId,
+                adminId: adminUid,
+                adminEmail: auth?.currentUser?.email || '',
+                action: `ADMIN_OPPORTUNITY_${status.toUpperCase()}`,
+                targetType: 'OPPORTUNITY',
+                targetId: id,
+                reason: cleanNotes || `${updated.title} (${updated.companyName}) marked ${status}`,
+                timestamp: now,
+              })
+            ),
+            4000
+          ).catch(() => {});
+        }
+      } catch (fsErr: any) {
+        lastFsErr = fsErr;
+        const classified = classifyFirestoreError(fsErr);
+        logDbDiagnostic('error', 'Error', {
+          operation: 'reviewOpportunity',
+          path: `opportunities/${id}`,
+          uid: adminUid,
+          errorCode: classified.code,
+          errorMessage: classified.message,
+        });
       }
     }
+
+    let serverSaved: RecruitmentOpportunity | null = null;
     try {
       const headers = await this.getAuthHeaders();
-      await fetch(`/api/admin/opportunities/${id}/review`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ status, adminNotes })
-      });
+      const res = await fetchWithTimeout(
+        `/api/admin/opportunities/${encodeURIComponent(id)}/review`,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            status,
+            adminNotes: cleanNotes,
+            reviewerName: resolvedReviewer,
+            opportunitySnapshot: updated,
+          }),
+        },
+        5000
+      );
+      if (res.ok) {
+        const d = await res.json().catch(() => ({}));
+        if (d?.opportunity) serverSaved = d.opportunity as RecruitmentOpportunity;
+      }
     } catch {}
+
+    const fsClassified = lastFsErr ? classifyFirestoreError(lastFsErr) : null;
+    if (fsAuthed && !savedInFirestore) {
+      if (fsClassified?.code !== 'service-disabled' || !serverSaved) {
+        throw new Error(
+          `Unable to save opportunity moderation decision (${fsClassified?.code || 'unknown'}): ${
+            fsClassified?.message || 'Firestore write failed'
+          }`
+        );
+      }
+    }
+
+    if (!savedInFirestore && !serverSaved) {
+      throw new Error('Unable to update opportunity moderation status.');
+    }
+
+    const finalUpdated = serverSaved || updated;
+
+    const all = this.mergeOpportunitiesList(
+      this.getLocal<RecruitmentOpportunity[]>('all_opportunities', []),
+      [finalUpdated]
+    );
+    this.setLocal('all_opportunities', all);
+    this.emit('all_opportunities', all);
+
+    const approved = all.filter((o) => o.approvalStatus === 'approved');
+    this.setLocal('approved_opportunities', approved);
+    this.emit('approved_opportunities', approved);
+
+    if (finalUpdated.companyId) {
+      const compList = this.mergeOpportunitiesList(
+        this.getLocal<RecruitmentOpportunity[]>(`opps_${finalUpdated.companyId}`, []),
+        [finalUpdated]
+      );
+      this.setLocal(`opps_${finalUpdated.companyId}`, compList);
+      this.emit(`opps_${finalUpdated.companyId}`, compList);
+
+      await this.addNotification({
+        userId: finalUpdated.companyId,
+        title:
+          status === 'approved'
+            ? 'Job Opportunity Approved'
+            : status === 'rejected'
+            ? 'Job Opportunity Rejected'
+            : 'Job Opportunity Status Updated',
+        message:
+          status === 'approved'
+            ? `Your job posting "${finalUpdated.title}" is now approved and live for students.`
+            : status === 'rejected'
+            ? `Your job posting "${finalUpdated.title}" was not approved.${
+                cleanNotes ? ` Notes: ${cleanNotes}` : ''
+              }`
+            : `Your job posting "${finalUpdated.title}" status was updated to ${status}.`,
+        type: status === 'approved' ? 'submission_approved' : 'submission_rejected',
+      }).catch(() => {});
+    }
+
+    return finalUpdated;
   }
 
-  public subscribeOpportunities(callback: (opps: RecruitmentOpportunity[]) => void): () => void {
-    callback(this.getLocal<RecruitmentOpportunity[]>('all_opportunities', []));
-    this.getOpportunities().then(callback).catch(() => {});
-    return this.on('all_opportunities', callback);
+  public subscribeOpportunities(
+    callback: (opps: RecruitmentOpportunity[]) => void,
+    optionsOrOnError?:
+      | {
+          companyId?: string;
+          approvedOnly?: boolean;
+          forceAdmin?: boolean;
+          onError?: (err: Error) => void;
+        }
+      | ((err: Error) => void)
+  ): () => void {
+    this.ensureLiveEvents();
+    const opts =
+      typeof optionsOrOnError === 'function'
+        ? { onError: optionsOrOnError }
+        : optionsOrOnError || {};
+    const { companyId, approvedOnly = false, forceAdmin = false, onError } = opts;
+
+    const cacheKey = companyId
+      ? `opps_${companyId}`
+      : approvedOnly
+      ? 'approved_opportunities'
+      : 'all_opportunities';
+
+    const filterList = (list: RecruitmentOpportunity[]) =>
+      (list || []).filter((o) => {
+        if (companyId && o.companyId !== companyId) return false;
+        if (approvedOnly && o.approvalStatus !== 'approved') return false;
+        return true;
+      });
+
+    const cached = this.getLocal<RecruitmentOpportunity[]>(cacheKey, []);
+    if (cached.length > 0) {
+      callback(filterList(cached));
+    }
+
+    let disposed = false;
+    this.getOpportunities(companyId, approvedOnly, forceAdmin, (fsErr) => {
+      if (!disposed && onError) onError(fsErr);
+    })
+      .then((list) => {
+        if (!disposed) callback(list);
+      })
+      .catch((err) => {
+        if (!disposed && onError) onError(err);
+      });
+
+    const unsubAll = this.on('all_opportunities', (list) => {
+      if (!disposed) callback(filterList(list));
+    });
+    const unsubScoped =
+      cacheKey !== 'all_opportunities'
+        ? this.on(cacheKey, (list) => {
+            if (!disposed) callback(filterList(list));
+          })
+        : () => {};
+
+    const adminCaller =
+      forceAdmin || isAuthorizedAdmin(auth?.currentUser?.uid, auth?.currentUser?.email);
+    const sharedKey = approvedOnly
+      ? 'opportunities_approved'
+      : companyId
+      ? `opportunities_company:${companyId}`
+      : adminCaller
+      ? 'opportunities_all_admin'
+      : 'opportunities_approved';
+
+    const unsubFs = this.subscribeSharedFirestore(
+      sharedKey,
+      () => {
+        const isAdminNow =
+          forceAdmin || isAuthorizedAdmin(auth?.currentUser?.uid, auth?.currentUser?.email);
+        if (approvedOnly) {
+          return query(collection(db, 'opportunities'), where('approvalStatus', '==', 'approved'));
+        }
+        if (companyId) {
+          return query(collection(db, 'opportunities'), where('companyId', '==', companyId));
+        }
+        if (isAdminNow) {
+          return collection(db, 'opportunities');
+        }
+        return query(collection(db, 'opportunities'), where('approvalStatus', '==', 'approved'));
+      },
+      (snap) => {
+        if (disposed) return;
+        const fsOpps: RecruitmentOpportunity[] = [];
+        snap.forEach((d: any) => {
+          const item = d.data() as RecruitmentOpportunity;
+          if (item) {
+            fsOpps.push({ ...item, id: item.id || d.id });
+          }
+        });
+        const prevCached = this.getLocal<RecruitmentOpportunity[]>(cacheKey, []);
+        const merged = filterList(this.mergeOpportunitiesList(prevCached, fsOpps));
+        this.setLocal(cacheKey, merged);
+        if (!companyId && !approvedOnly) {
+          this.setLocal(
+            'approved_opportunities',
+            merged.filter((o) => o.approvalStatus === 'approved')
+          );
+        }
+        callback(merged);
+
+        if (adminCaller && fsOpps.length > 0) {
+          this.getAuthHeaders()
+            .then((headers) =>
+              fetch('/api/opportunities/sync', {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({ opportunities: fsOpps }),
+              })
+            )
+            .catch(() => {});
+        }
+      },
+      (err) => {
+        if (!disposed && onError) {
+          const classified = classifyFirestoreError(err);
+          onError(
+            new Error(
+              `Firestore opportunities listener (${classified.code}): ${classified.message}`
+            )
+          );
+        }
+      }
+    );
+
+    return () => {
+      disposed = true;
+      unsubAll();
+      unsubScoped();
+      unsubFs();
+    };
   }
 
   // =========================================================================
