@@ -179,31 +179,38 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
           {/* Role selector on register */}
           {mode === 'register' && (
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={() => setRole('student')}
-                className={`flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl border text-xs font-semibold transition-all cursor-pointer ${
-                  role === 'student'
-                    ? 'border-[#0A66C2] bg-[#EEF3F8] text-[#0A66C2]'
-                    : 'border-[#E0DFDC] text-[#666666] hover:bg-slate-50'
-                }`}
-              >
-                <GraduationCap className="w-4 h-4" />
-                Intern / Student
-              </button>
-              <button
-                type="button"
-                onClick={() => setRole('company')}
-                className={`flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl border text-xs font-semibold transition-all cursor-pointer ${
-                  role === 'company'
-                    ? 'border-[#0A66C2] bg-[#EEF3F8] text-[#0A66C2]'
-                    : 'border-[#E0DFDC] text-[#666666] hover:bg-slate-50'
-                }`}
-              >
-                <Building2 className="w-4 h-4" />
-                Company / Recruiter
-              </button>
+            <div className="space-y-2">
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setRole('student')}
+                  className={`flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl border text-xs font-semibold transition-all cursor-pointer ${
+                    role === 'student'
+                      ? 'border-[#0A66C2] bg-[#EEF3F8] text-[#0A66C2]'
+                      : 'border-[#E0DFDC] text-[#666666] hover:bg-slate-50'
+                  }`}
+                >
+                  <GraduationCap className="w-4 h-4" />
+                  Intern / Student
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRole('company')}
+                  className={`flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl border text-xs font-semibold transition-all cursor-pointer ${
+                    role === 'company'
+                      ? 'border-[#0A66C2] bg-[#EEF3F8] text-[#0A66C2]'
+                      : 'border-[#E0DFDC] text-[#666666] hover:bg-slate-50'
+                  }`}
+                >
+                  <Building2 className="w-4 h-4" />
+                  Company / Recruiter
+                </button>
+              </div>
+              {role === 'company' && (
+                <p className="text-[11px] text-[#0A66C2] bg-[#EEF3F8] border border-blue-200 rounded-xl px-3 py-2">
+                  Company accounts require administrator verification. After creating your account, submit your company details to unlock talent discovery and job postings.
+                </p>
+              )}
             </div>
           )}
 
@@ -259,7 +266,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             {mode === 'register' && (
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Full Name
+                  {role === 'company' ? 'Representative / Contact Name' : 'Full Name'}
                 </label>
                 <div className="relative">
                   <User className="w-4 h-4 text-slate-400 absolute left-3 top-3" />
@@ -268,7 +275,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     required
                     value={name}
                     onChange={(e) => setName(e.target.value)}
-                    placeholder="Enter your full legal name"
+                    placeholder={
+                      role === 'company'
+                        ? 'Your full name (company representative)'
+                        : 'Enter your full legal name'
+                    }
                     className="w-full pl-9 pr-3 py-2.5 rounded-xl border border-[#E0DFDC] text-sm focus:outline-none focus:border-[#0A66C2]"
                   />
                 </div>

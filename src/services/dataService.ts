@@ -1129,6 +1129,18 @@ class DataService {
         window.dispatchEvent(new CustomEvent('virintern_user_updated', { detail: payload }));
       });
 
+      es.addEventListener('company_updated', (evt) => {
+        const payload = parsePayload(evt as MessageEvent) as CompanyProfile | null;
+        if (payload?.id) {
+          this.setLocal(`company_${payload.id}`, payload);
+          const curAll = this.getLocal<CompanyProfile[]>('all_companies', []);
+          const merged = this.mergeCompaniesList(curAll, [payload]);
+          this.setLocal('all_companies', merged);
+          this.emitLocal(`company_${payload.id}`, payload);
+          this.emitLocal('all_companies', merged);
+        }
+      });
+
       es.addEventListener('paid_products_updated', () => {
         this.getPaidProducts(true).catch(() => {});
         this.emitLocal('paid_products_refresh', Date.now());
@@ -5191,122 +5203,620 @@ class DataService {
   // COMPANY PORTAL & TALENT DISCOVERY METHODS
   // ==========================================
 
-  public async getCompanies(): Promise<CompanyProfile[]> {
+  private mergeCompaniesList(
+    existing: CompanyProfile[],
+    incoming: CompanyProfile[]
+  ): CompanyProfile[] {
+    const map = new Map<string, CompanyProfile>();
+    for (const item of existing) {
+      if (item?.id) map.set(item.id, item);
+    }
+    for (const item of incoming) {
+      if (!item?.id) continue;
+      const prev = map.get(item.id);
+      if (!prev) {
+        map.set(item.id, item);
+        continue;
+      }
+      const prevTime = Date.parse(prev.updatedAt || prev.submittedAt || prev.createdAt || '') || 0;
+      const itemTime = Date.parse(item.updatedAt || item.submittedAt || item.createdAt || '') || 0;
+      map.set(item.id, itemTime >= prevTime ? { ...prev, ...item } : { ...item, ...prev });
+    }
+    return Array.from(map.values()).sort(
+      (a, b) =>
+        (Date.parse(b.submittedAt || b.createdAt || '') || 0) -
+        (Date.parse(a.submittedAt || a.createdAt || '') || 0)
+    );
+  }
+
+  public async getCompanies(
+    forceAdmin = false,
+    onFirestoreError?: (err: Error) => void
+  ): Promise<CompanyProfile[]> {
+    let merged = this.getLocal<CompanyProfile[]>('all_companies', []);
+
     try {
-      const res = await fetch('/api/companies');
+      const headers = await this.getAuthHeaders();
+      const res = await fetchWithTimeout('/api/companies', { headers }, 4000);
       if (res.ok) {
         const data = await res.json();
-        if (data.companies) {
-          this.setLocal('all_companies', data.companies);
-          return data.companies;
+        if (Array.isArray(data?.companies)) {
+          merged = this.mergeCompaniesList(merged, data.companies as CompanyProfile[]);
         }
       }
     } catch {}
-    return this.getLocal<CompanyProfile[]>('all_companies', []);
+
+    try {
+      if (await canQueryFirestoreWithAuth()) {
+        const adminCaller =
+          forceAdmin || isAuthorizedAdmin(auth?.currentUser?.uid, auth?.currentUser?.email);
+        const fsQuery = adminCaller
+          ? collection(db, 'companies')
+          : auth?.currentUser?.uid
+          ? query(collection(db, 'companies'), where('userId', '==', auth.currentUser.uid))
+          : null;
+        if (fsQuery) {
+          const snap = await withTimeout(getDocs(fsQuery), 6000);
+          const fsCompanies: CompanyProfile[] = [];
+          snap.forEach((d) => {
+            const c = d.data() as CompanyProfile;
+            if (c) fsCompanies.push({ ...c, id: c.id || d.id });
+          });
+          merged = this.mergeCompaniesList(merged, fsCompanies);
+        }
+      }
+    } catch (err: any) {
+      const classified = classifyFirestoreError(err);
+      if (classified.code !== 'client-timeout') {
+        console.warn('[COMPANY] Firestore getCompanies note:', classified);
+      }
+      if (onFirestoreError && classified.code !== 'service-disabled') {
+        onFirestoreError(
+          new Error(`Firestore companies read (${classified.code}): ${classified.message}`)
+        );
+      }
+    }
+
+    this.setLocal('all_companies', merged);
+    return merged;
   }
 
   public async getCompany(id: string): Promise<CompanyProfile | null> {
-    const cached = this.getLocal<CompanyProfile | null>(`company_${id}`, null);
+    if (!id) return null;
+    let resolved: CompanyProfile | null = this.getLocal<CompanyProfile | null>(`company_${id}`, null);
+
     try {
-      const res = await fetch(`/api/companies/${id}`);
-      if (res.ok) {
-        const data = await res.json();
-        if (data.company) {
-          this.setLocal(`company_${id}`, data.company);
-          return data.company;
+      if (await canQueryFirestoreWithAuth()) {
+        const snap = await withTimeout(getDoc(doc(db, 'companies', id)), 5000);
+        if (snap.exists()) {
+          const fsComp = { ...(snap.data() as CompanyProfile), id: snap.id };
+          const prevTime = Date.parse(resolved?.updatedAt || '') || 0;
+          const fsTime = Date.parse(fsComp.updatedAt || '') || 0;
+          if (!resolved || fsTime >= prevTime) {
+            resolved = fsComp;
+          }
         }
       }
     } catch {}
-    if (cached) return cached;
-    const all = await this.getCompanies();
-    return all.find(c => c.id === id || c.userId === id) || null;
-  }
-
-  public async saveCompany(company: CompanyProfile): Promise<CompanyProfile> {
-    this.setLocal(`company_${company.id}`, company);
-    const all = await this.getCompanies();
-    const idx = all.findIndex(c => c.id === company.id);
-    if (idx >= 0) all[idx] = company;
-    else all.push(company);
-    this.setLocal('all_companies', all);
-    this.emit('all_companies', all);
-    this.emit(`company_${company.id}`, company);
 
     try {
-      const res = await fetch('/api/companies/register', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(company)
-      });
+      const headers = await this.getAuthHeaders();
+      const res = await fetchWithTimeout(`/api/companies/${encodeURIComponent(id)}`, { headers }, 4000);
       if (res.ok) {
         const data = await res.json();
-        if (data.company) return data.company;
+        if (data?.company) {
+          const srvComp = data.company as CompanyProfile;
+          const prevTime = Date.parse(resolved?.updatedAt || '') || 0;
+          const srvTime = Date.parse(srvComp.updatedAt || '') || 0;
+          if (!resolved || srvTime >= prevTime) {
+            resolved = srvComp;
+          }
+        }
       }
     } catch {}
-    return company;
+
+    if (resolved) {
+      this.setLocal(`company_${id}`, resolved);
+      return resolved;
+    }
+    return null;
+  }
+
+  public subscribeCompany(
+    id: string,
+    callback: (company: CompanyProfile | null) => void,
+    onError?: (err: Error) => void
+  ): () => void {
+    this.ensureLiveEvents();
+    const cached = this.getLocal<CompanyProfile | null>(`company_${id}`, null);
+    if (cached) callback(cached);
+
+    let disposed = false;
+    this.getCompany(id)
+      .then((c) => {
+        if (!disposed) callback(c);
+      })
+      .catch((e) => {
+        if (!disposed && onError) onError(e);
+      });
+
+    const unsubLocal = this.on(`company_${id}`, (c) => {
+      if (!disposed) callback(c);
+    });
+
+    let unsubFs: (() => void) | null = null;
+    canQueryFirestoreWithAuth()
+      .then((ready) => {
+        if (disposed || !ready) return;
+        unsubFs = onSnapshot(
+          doc(db, 'companies', id),
+          (snap) => {
+            if (disposed) return;
+            if (snap.exists()) {
+              const fsComp = { ...(snap.data() as CompanyProfile), id: snap.id };
+              this.setLocal(`company_${id}`, fsComp);
+              callback(fsComp);
+            } else {
+              callback(null);
+            }
+          },
+          (err) => {
+            if (!disposed && onError) {
+              const classified = classifyFirestoreError(err);
+              onError(
+                new Error(`Firestore company read (${classified.code}): ${classified.message}`)
+              );
+            }
+          }
+        );
+      })
+      .catch(() => {});
+
+    return () => {
+      disposed = true;
+      unsubLocal();
+      if (unsubFs) unsubFs();
+    };
+  }
+
+  public async saveCompany(
+    company: Omit<CompanyProfile, 'verificationStatus' | 'talentDiscoveryEnabled'> & {
+      verificationStatus?: CompanyVerificationStatus;
+      talentDiscoveryEnabled?: boolean;
+    }
+  ): Promise<CompanyProfile> {
+    const uid = auth?.currentUser?.uid || company.userId;
+    if (!uid) {
+      throw new Error('You must be signed in to register a company profile.');
+    }
+
+    const existing = await this.getCompany(uid);
+    if (
+      existing &&
+      (existing.verificationStatus === 'pending' ||
+        existing.verificationStatus === 'pending_verification')
+    ) {
+      throw new Error(
+        'Your company verification request is already pending administrator review.'
+      );
+    }
+    if (existing && existing.verificationStatus === 'approved') {
+      throw new Error('Your company is already verified and approved.');
+    }
+
+    const now = new Date().toISOString();
+
+    const payload: CompanyProfile = {
+      id: uid,
+      userId: uid,
+      name: String(company.name || '').trim().slice(0, 200),
+      officialEmail: String(company.officialEmail || auth?.currentUser?.email || '')
+        .trim()
+        .toLowerCase()
+        .slice(0, 254),
+      contactPerson: String(company.contactPerson || '').trim().slice(0, 150),
+      contactPhone: company.contactPhone ? String(company.contactPhone).trim().slice(0, 32) : '',
+      designation: String(company.designation || '').trim().slice(0, 120),
+      website: String(company.website || '').trim().slice(0, 512),
+      industry: String(company.industry || 'Software & Technology').trim().slice(0, 120),
+      location: company.location ? String(company.location).trim().slice(0, 160) : '',
+      registrationNumber: company.registrationNumber
+        ? String(company.registrationNumber).trim().slice(0, 128)
+        : '',
+      companySize: company.companySize ? String(company.companySize).trim().slice(0, 64) : '',
+      description: String(company.description || '').trim().slice(0, 4000),
+      hiringRequirements: Array.isArray(company.hiringRequirements)
+        ? company.hiringRequirements.slice(0, 30)
+        : [],
+      preferredSkills: Array.isArray(company.preferredSkills)
+        ? company.preferredSkills.slice(0, 30)
+        : [],
+      ...(company.logoUrl ? { logoUrl: String(company.logoUrl).slice(0, 2048) } : {}),
+      ...(company.verificationDocumentUrl
+        ? { verificationDocumentUrl: String(company.verificationDocumentUrl).trim().slice(0, 2048) }
+        : {}),
+      verificationStatus: 'pending',
+      talentDiscoveryEnabled: false,
+      submittedAt: now,
+      createdAt: existing?.createdAt || company.createdAt || now,
+      updatedAt: now,
+    };
+
+    if (!payload.name || !payload.officialEmail) {
+      throw new Error('Company name and official email are required.');
+    }
+
+    let savedInFirestore = false;
+    let lastFsError: any = null;
+
+    if (await canQueryFirestoreWithAuth()) {
+      try {
+        const compRef = doc(db, 'companies', uid);
+        const existingFsSnap = await withTimeout(getDoc(compRef), 4000).catch(() => null);
+        const isFsResubmission = Boolean(
+          existingFsSnap?.exists() && existingFsSnap.data()?.verificationStatus === 'rejected'
+        );
+        if (isFsResubmission) {
+          // Resubmitting after rejection modifies only owner-allowed fields under firestore.rules
+          await withTimeout(
+            updateDoc(
+              compRef,
+              cleanFirestoreData({
+                name: payload.name,
+                officialEmail: payload.officialEmail,
+                contactPerson: payload.contactPerson,
+                contactPhone: payload.contactPhone,
+                designation: payload.designation,
+                website: payload.website,
+                industry: payload.industry,
+                location: payload.location,
+                registrationNumber: payload.registrationNumber,
+                companySize: payload.companySize,
+                description: payload.description,
+                hiringRequirements: payload.hiringRequirements,
+                preferredSkills: payload.preferredSkills,
+                ...(payload.verificationDocumentUrl
+                  ? { verificationDocumentUrl: payload.verificationDocumentUrl }
+                  : {}),
+                verificationStatus: 'pending',
+                talentDiscoveryEnabled: false,
+                submittedAt: now,
+                updatedAt: now,
+              })
+            ),
+            6000
+          );
+        } else {
+          // Fresh registration document creation (must omit admin-only fields for firestore.rules)
+          await withTimeout(setDoc(compRef, cleanFirestoreData(payload)), 6000);
+        }
+        savedInFirestore = true;
+
+        // Associate companyId on user doc cleanly
+        await withTimeout(
+          updateDoc(doc(db, 'users', uid), {
+            companyId: uid,
+            updatedAt: now,
+          }),
+          4000
+        ).catch(() => {});
+      } catch (fsErr) {
+        lastFsError = fsErr;
+        const classified = classifyFirestoreError(fsErr);
+        console.error('[COMPANY] Firestore company save error:', {
+          path: `companies/${uid}`,
+          code: classified.code,
+          message: classified.message,
+        });
+      }
+    }
+
+    let serverSaved: CompanyProfile | null = null;
+    try {
+      const headers = await this.getAuthHeaders();
+      const res = await fetchWithTimeout(
+        '/api/companies/register',
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payload),
+        },
+        5000
+      );
+      if (res.ok) {
+        const data = await res.json().catch(() => ({}));
+        if (data?.company) serverSaved = data.company as CompanyProfile;
+      }
+    } catch {}
+
+    if (!savedInFirestore && !serverSaved) {
+      const classified = classifyFirestoreError(lastFsError);
+      throw new Error(
+        `Could not submit company verification (${classified.code}): ${classified.message}`
+      );
+    }
+
+    const finalRecord = serverSaved || payload;
+    this.setLocal(`company_${uid}`, finalRecord);
+    const all = this.mergeCompaniesList(
+      this.getLocal<CompanyProfile[]>('all_companies', []),
+      [finalRecord]
+    );
+    this.setLocal('all_companies', all);
+    this.emit('all_companies', all);
+    this.emit(`company_${uid}`, finalRecord);
+    return finalRecord;
   }
 
   public async updateCompany(id: string, updates: Partial<CompanyProfile>): Promise<CompanyProfile> {
     const existing = await this.getCompany(id);
+    const safeUpdates = { ...updates };
+    delete (safeUpdates as any).verificationStatus;
+    delete (safeUpdates as any).talentDiscoveryEnabled;
+    delete (safeUpdates as any).rejectionReason;
+    delete (safeUpdates as any).verificationNotes;
+    delete (safeUpdates as any).reviewedBy;
+    delete (safeUpdates as any).reviewedByUid;
+    delete (safeUpdates as any).reviewedAt;
+
+    const now = new Date().toISOString();
     const updated: CompanyProfile = {
-      ...(existing || {} as CompanyProfile),
-      ...updates,
+      ...(existing || ({} as CompanyProfile)),
+      ...safeUpdates,
       id,
-      updatedAt: new Date().toISOString()
+      updatedAt: now,
     };
+
+    if (await canQueryFirestoreWithAuth()) {
+      await withTimeout(
+        updateDoc(doc(db, 'companies', id), cleanFirestoreData({ ...safeUpdates, updatedAt: now })),
+        5000
+      );
+    }
+
+    try {
+      const headers = await this.getAuthHeaders();
+      await fetchWithTimeout(
+        `/api/companies/${encodeURIComponent(id)}`,
+        {
+          method: 'PUT',
+          headers,
+          body: JSON.stringify(safeUpdates),
+        },
+        4000
+      );
+    } catch {}
+
     this.setLocal(`company_${id}`, updated);
-    const all = await this.getCompanies();
-    const idx = all.findIndex(c => c.id === id);
-    if (idx >= 0) all[idx] = updated;
-    else all.push(updated);
+    const all = this.mergeCompaniesList(
+      this.getLocal<CompanyProfile[]>('all_companies', []),
+      [updated]
+    );
     this.setLocal('all_companies', all);
     this.emit('all_companies', all);
     this.emit(`company_${id}`, updated);
-
-    try {
-      await fetch(`/api/companies/${id}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(updates)
-      });
-    } catch {}
     return updated;
   }
 
   public async verifyCompany(
     companyId: string,
     status: CompanyVerificationStatus,
-    notes?: string,
-    reviewerName = 'VirIntern Super Admin'
-  ): Promise<void> {
-    const all = await this.getCompanies();
-    const target = all.find(c => c.id === companyId);
-    if (target) {
-      target.verificationStatus = status;
-      target.talentDiscoveryEnabled = status === 'approved';
-      if (notes) target.verificationNotes = notes;
-      target.reviewedBy = reviewerName;
-      target.reviewedAt = new Date().toISOString();
-      target.updatedAt = new Date().toISOString();
-      this.setLocal(`company_${companyId}`, target);
-      this.setLocal('all_companies', all);
-      this.emit('all_companies', all);
-      this.emit(`company_${companyId}`, target);
+    notesOrRejectionReason?: string,
+    reviewerName?: string
+  ): Promise<CompanyProfile> {
+    const adminUid = auth?.currentUser?.uid || '';
+    const resolvedReviewer =
+      reviewerName || auth?.currentUser?.displayName || auth?.currentUser?.email || 'VirIntern Admin';
+    const cleanReason = String(notesOrRejectionReason || '').trim().slice(0, 1000);
+    if (status === 'rejected' && !cleanReason) {
+      throw new Error('Please provide a rejection reason before rejecting a company.');
     }
 
+    const existing = await this.getCompany(companyId);
+    const allCached = this.getLocal<CompanyProfile[]>('all_companies', []);
+    const target = existing || allCached.find((c) => c.id === companyId);
+    if (!target) {
+      throw new Error('Company registration record not found.');
+    }
+
+    const now = new Date().toISOString();
+    const updated: CompanyProfile = {
+      ...target,
+      id: target.id || companyId,
+      userId: target.userId || companyId,
+      name: String(target.name || 'Company').slice(0, 200),
+      officialEmail: String(target.officialEmail || '').slice(0, 254),
+      createdAt: target.createdAt || target.submittedAt || now,
+      verificationStatus: status,
+      talentDiscoveryEnabled: status === 'approved',
+      ...(status === 'rejected'
+        ? { rejectionReason: cleanReason, verificationNotes: cleanReason }
+        : cleanReason
+        ? { verificationNotes: cleanReason }
+        : {}),
+      reviewedBy: resolvedReviewer.slice(0, 150),
+      reviewedByUid: adminUid ? adminUid.slice(0, 128) : undefined,
+      reviewedAt: now,
+      updatedAt: now,
+    };
+    if (status === 'approved') {
+      delete updated.rejectionReason;
+    }
+
+    let savedInFirestore = false;
+    let lastErr: any = null;
+    if (await canQueryFirestoreWithAuth()) {
+      try {
+        const compRef = doc(db, 'companies', companyId);
+        // Clean full document write ensures old rejectionReason is cleared on approval while passing isValidCompany
+        await withTimeout(setDoc(compRef, cleanFirestoreData(updated)), 6000);
+        savedInFirestore = true;
+
+        if (adminUid) {
+          const logId = `audit_comp_${Date.now()}`;
+          await withTimeout(
+            setDoc(
+              doc(db, 'auditLogs', logId),
+              cleanFirestoreData({
+                id: logId,
+                adminId: adminUid,
+                adminEmail: auth?.currentUser?.email || '',
+                action: `ADMIN_COMPANY_${status.toUpperCase()}`,
+                targetType: 'COMPANY',
+                targetId: companyId,
+                reason: cleanReason || `${updated.name} marked ${status}`,
+                timestamp: now,
+              })
+            ),
+            4000
+          ).catch(() => {});
+        }
+      } catch (fsErr) {
+        lastErr = fsErr;
+        const classified = classifyFirestoreError(fsErr);
+        console.error('[COMPANY] Firestore verifyCompany error:', classified);
+      }
+    }
+
+    let savedViaServer = false;
     try {
-      await fetch(`/api/admin/companies/${companyId}/verify`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status, verificationNotes: notes, reviewerName })
-      });
+      const headers = await this.getAuthHeaders();
+      const res = await fetchWithTimeout(
+        `/api/admin/companies/${encodeURIComponent(companyId)}/verify`,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            status,
+            rejectionReason: status === 'rejected' ? cleanReason : undefined,
+            verificationNotes: cleanReason || undefined,
+            reviewerName: resolvedReviewer,
+            companySnapshot: updated,
+          }),
+        },
+        5000
+      );
+      if (res.ok) savedViaServer = true;
     } catch {}
+
+    if (!savedInFirestore && !savedViaServer) {
+      const classified = classifyFirestoreError(lastErr);
+      throw new Error(
+        `Unable to save company verification decision (${classified.code}): ${classified.message}`
+      );
+    }
+
+    this.setLocal(`company_${companyId}`, updated);
+    const nextAll = this.mergeCompaniesList(allCached, [updated]);
+    this.setLocal('all_companies', nextAll);
+    this.emit('all_companies', nextAll);
+    this.emit(`company_${companyId}`, updated);
+
+    // Notify company account in real time
+    if (updated.userId) {
+      await this.addNotification({
+        userId: updated.userId,
+        title:
+          status === 'approved'
+            ? 'Company Verification Approved'
+            : status === 'rejected'
+            ? 'Company Verification Update Required'
+            : `Company Status Updated: ${status}`,
+        message:
+          status === 'approved'
+            ? `${updated.name} has been verified! You now have full access to Talent Discovery, Shortlists, and Job Postings.`
+            : status === 'rejected'
+            ? `Your company verification for ${updated.name} was not approved. Reason: ${cleanReason}`
+            : `Your company verification status is now ${status}.`,
+        type: status === 'approved' ? 'submission_approved' : 'submission_rejected',
+      }).catch(() => {});
+    }
+
+    return updated;
   }
 
-  public subscribeCompanies(callback: (companies: CompanyProfile[]) => void): () => void {
-    callback(this.getLocal<CompanyProfile[]>('all_companies', []));
-    this.getCompanies().then(callback).catch(() => {});
-    return this.on('all_companies', callback);
+  public subscribeCompanies(
+    callback: (companies: CompanyProfile[], meta?: { fromFirestore?: boolean }) => void,
+    onError?: (err: Error) => void,
+    forceAdmin = false
+  ): () => void {
+    this.ensureLiveEvents();
+    const initial = this.getLocal<CompanyProfile[]>('all_companies', []);
+    if (initial.length > 0) {
+      callback(initial, { fromFirestore: false });
+    }
+
+    let disposed = false;
+    this.getCompanies(forceAdmin, (fsErr) => {
+      if (!disposed && onError) onError(fsErr);
+    })
+      .then((list) => {
+        if (!disposed) callback(list, { fromFirestore: false });
+      })
+      .catch((err) => {
+        if (!disposed && onError) onError(err);
+      });
+
+    const unsubLocal = this.on('all_companies', (list) => {
+      if (!disposed) callback(list, { fromFirestore: false });
+    });
+
+    let unsubFs: (() => void) | null = null;
+    canQueryFirestoreWithAuth()
+      .then((ready) => {
+        if (disposed || !ready) return;
+        const adminCaller =
+          forceAdmin || isAuthorizedAdmin(auth?.currentUser?.uid, auth?.currentUser?.email);
+        const fsQuery = adminCaller
+          ? collection(db, 'companies')
+          : auth?.currentUser?.uid
+          ? query(collection(db, 'companies'), where('userId', '==', auth.currentUser.uid))
+          : null;
+        if (!fsQuery) return;
+
+        unsubFs = onSnapshot(
+          fsQuery,
+          (snap) => {
+            if (disposed) return;
+            const fsCompanies: CompanyProfile[] = [];
+            snap.forEach((d) => {
+              const c = d.data() as CompanyProfile;
+              if (c) fsCompanies.push({ ...c, id: c.id || d.id });
+            });
+            const cached = this.getLocal<CompanyProfile[]>('all_companies', []);
+            const merged = this.mergeCompaniesList(cached, fsCompanies);
+            this.setLocal('all_companies', merged);
+            callback(merged, { fromFirestore: true });
+
+            if (adminCaller && fsCompanies.length > 0) {
+              this.getAuthHeaders()
+                .then((headers) =>
+                  fetch('/api/companies/sync', {
+                    method: 'POST',
+                    headers,
+                    body: JSON.stringify({ companies: fsCompanies }),
+                  })
+                )
+                .catch(() => {});
+            }
+          },
+          (err) => {
+            if (!disposed && onError) {
+              const classified = classifyFirestoreError(err);
+              onError(
+                new Error(`Firestore companies listener (${classified.code}): ${classified.message}`)
+              );
+            }
+          }
+        );
+      })
+      .catch(() => {});
+
+    return () => {
+      disposed = true;
+      unsubLocal();
+      if (unsubFs) unsubFs();
+    };
   }
 
   // Candidates & Talent Discovery
@@ -5426,6 +5936,30 @@ class DataService {
       createdAt: now,
       updatedAt: now
     };
+
+    try {
+      const headers = await this.getAuthHeaders();
+      const res = await fetchWithTimeout(
+        '/api/shortlists',
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(record)
+        },
+        5000
+      );
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        if (res.status === 401 || res.status === 403) {
+          throw new Error(errData.error || 'Company verification approval is required before shortlisting candidates.');
+        }
+      }
+    } catch (err: any) {
+      if (err?.message?.includes('approval') || err?.message?.includes('Authentication')) {
+        throw err;
+      }
+    }
+
     const list = await this.getShortlists(item.companyId);
     const existingIdx = list.findIndex(s => s.id === id);
     if (existingIdx >= 0) list[existingIdx] = record;
@@ -5441,13 +5975,6 @@ class DataService {
       type: 'reward'
     });
 
-    try {
-      await fetch('/api/shortlists', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(record)
-      });
-    } catch {}
     return record;
   }
 
@@ -5466,9 +5993,10 @@ class DataService {
       }
     }
     try {
+      const headers = await this.getAuthHeaders();
       await fetch(`/api/shortlists/${id}`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify(updates)
       });
     } catch {}
@@ -5482,7 +6010,8 @@ class DataService {
       this.emit(`shortlists_${companyId}`, filtered);
     }
     try {
-      await fetch(`/api/shortlists/${id}`, { method: 'DELETE' });
+      const headers = await this.getAuthHeaders();
+      await fetch(`/api/shortlists/${id}`, { method: 'DELETE', headers });
     } catch {}
   }
 
@@ -5522,23 +6051,43 @@ class DataService {
       createdAt: now,
       updatedAt: now
     };
+
+    let serverOpp: RecruitmentOpportunity | null = null;
+    try {
+      const headers = await this.getAuthHeaders();
+      const res = await fetchWithTimeout(
+        '/api/opportunities',
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(record)
+        },
+        5000
+      );
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        if (res.status === 401 || res.status === 403) {
+          throw new Error(errData.error || 'Company verification approval is required before posting opportunities.');
+        }
+      } else {
+        const d = await res.json();
+        if (d.opportunity) serverOpp = d.opportunity;
+      }
+    } catch (err: any) {
+      if (err?.message?.includes('approval') || err?.message?.includes('Authentication')) {
+        throw err;
+      }
+    }
+
+    const finalRecord = serverOpp || record;
     const list = await this.getOpportunities(data.companyId);
-    list.unshift(record);
+    if (!list.some((o) => o.id === finalRecord.id)) {
+      list.unshift(finalRecord);
+    }
     this.setLocal(`opps_${data.companyId}`, list);
     this.emit(`opps_${data.companyId}`, list);
 
-    try {
-      const res = await fetch('/api/opportunities', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(record)
-      });
-      if (res.ok) {
-        const d = await res.json();
-        if (d.opportunity) return d.opportunity;
-      }
-    } catch {}
-    return record;
+    return finalRecord;
   }
 
   public async reviewOpportunity(id: string, status: OpportunityApprovalStatus, adminNotes?: string): Promise<void> {
@@ -5559,9 +6108,10 @@ class DataService {
       }
     }
     try {
+      const headers = await this.getAuthHeaders();
       await fetch(`/api/admin/opportunities/${id}/review`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({ status, adminNotes })
       });
     } catch {}

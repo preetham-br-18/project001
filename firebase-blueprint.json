@@ -255,6 +255,41 @@
         "verifiedAt": { "type": "string", "maxLength": 64 }
       },
       "required": ["id", "orderId", "userId", "productId", "productName", "originalPrice", "sellingPriceAtPurchase", "finalAmount", "status", "accessStatus"]
+    },
+    "CompanyProfile": {
+      "title": "CompanyProfile",
+      "description": "Corporate partner organization registration and verification status record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 200 },
+        "officialEmail": { "type": "string", "format": "email", "maxLength": 254 },
+        "contactPerson": { "type": "string", "maxLength": 150 },
+        "contactPhone": { "type": "string", "maxLength": 32 },
+        "designation": { "type": "string", "maxLength": 120 },
+        "website": { "type": "string", "maxLength": 512 },
+        "industry": { "type": "string", "maxLength": 120 },
+        "location": { "type": "string", "maxLength": 160 },
+        "registrationNumber": { "type": "string", "maxLength": 128 },
+        "companySize": { "type": "string", "maxLength": 64 },
+        "description": { "type": "string", "maxLength": 4000 },
+        "hiringRequirements": { "type": "array" },
+        "preferredSkills": { "type": "array" },
+        "logoUrl": { "type": "string", "maxLength": 2048 },
+        "verificationDocumentUrl": { "type": "string", "maxLength": 2048 },
+        "verificationStatus": { "type": "string", "enum": ["pending", "pending_verification", "approved", "rejected", "suspended"] },
+        "rejectionReason": { "type": "string", "maxLength": 1000 },
+        "verificationNotes": { "type": "string", "maxLength": 1000 },
+        "reviewedBy": { "type": "string", "maxLength": 150 },
+        "reviewedByUid": { "type": "string", "maxLength": 128 },
+        "reviewedAt": { "type": "string", "maxLength": 64 },
+        "talentDiscoveryEnabled": { "type": "boolean" },
+        "submittedAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "userId", "name", "officialEmail", "verificationStatus", "talentDiscoveryEnabled", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -309,6 +344,10 @@
     "/purchases/{purchaseId}": {
       "schema": { "$ref": "#/entities/PurchaseRecord" },
       "description": "Student purchase transactions and entitlement records"
+    },
+    "/companies/{companyId}": {
+      "schema": { "$ref": "#/entities/CompanyProfile" },
+      "description": "Registered corporate partner profiles and admin verification queue"
     }
   }
 }

@@ -531,7 +531,7 @@ export interface StudentSubmission {
   status: 'pending_review' | 'evaluated' | 'passed' | 'revision_required' | 'rejected';
 }
 
-export type CompanyVerificationStatus = 'pending_verification' | 'approved' | 'rejected' | 'suspended';
+export type CompanyVerificationStatus = 'pending' | 'pending_verification' | 'approved' | 'rejected' | 'suspended';
 
 export interface CompanyProfile {
   id: string; // companyId / uid
@@ -539,19 +539,26 @@ export interface CompanyProfile {
   name: string;
   officialEmail: string;
   contactPerson: string;
+  contactPhone?: string;
   designation: string;
   website: string;
   industry: string;
+  location?: string;
+  registrationNumber?: string;
+  companySize?: string;
   description: string;
   hiringRequirements: string[];
   preferredSkills: string[];
   logoUrl?: string;
   verificationDocumentUrl?: string;
   verificationStatus: CompanyVerificationStatus;
+  rejectionReason?: string;
   verificationNotes?: string;
   reviewedBy?: string;
+  reviewedByUid?: string;
   reviewedAt?: string;
   talentDiscoveryEnabled: boolean;
+  submittedAt?: string;
   createdAt: string;
   updatedAt: string;
 }

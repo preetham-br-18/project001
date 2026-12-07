@@ -771,4 +771,139 @@ describe('VirIntern Production Firestore Security Rules', () => {
       })
     );
   });
+
+  // =========================================================================
+  // 6. COMPANY REGISTRATION & ADMIN VERIFICATION SECURITY
+  // =========================================================================
+  it('allows pending company registration and blocks self-approval or admin field tampering', async () => {
+    const COMPANY_UID = 'company_acme_uid_1';
+    const OTHER_COMPANY_UID = 'company_other_uid_2';
+    const companyDb = testEnv.authenticatedContext(COMPANY_UID, { email: 'hr@acme.test', email_verified: true }).firestore();
+    const otherDb = testEnv.authenticatedContext(OTHER_COMPANY_UID, { email: 'hr@other.test', email_verified: true }).firestore();
+    const admDb = adminDb();
+
+    // Company cannot self-create with approved status or talentDiscoveryEnabled: true
+    await assertFails(
+      setDoc(doc(companyDb, 'companies', COMPANY_UID), {
+        id: COMPANY_UID,
+        userId: COMPANY_UID,
+        name: 'Acme Corp',
+        officialEmail: 'hr@acme.test',
+        verificationStatus: 'approved',
+        talentDiscoveryEnabled: true,
+        createdAt: NOW_ISO,
+        updatedAt: NOW_ISO,
+      })
+    );
+
+    // Company cannot create under another ID (prevents duplicate records per account)
+    await assertFails(
+      setDoc(doc(companyDb, 'companies', 'duplicate_company_id'), {
+        id: 'duplicate_company_id',
+        userId: COMPANY_UID,
+        name: 'Acme Duplicate',
+        officialEmail: 'hr@acme.test',
+        verificationStatus: 'pending',
+        talentDiscoveryEnabled: false,
+        createdAt: NOW_ISO,
+        updatedAt: NOW_ISO,
+      })
+    );
+
+    // Valid company registration with verificationStatus: 'pending' succeeds
+    await assertSucceeds(
+      setDoc(doc(companyDb, 'companies', COMPANY_UID), {
+        id: COMPANY_UID,
+        userId: COMPANY_UID,
+        name: 'Acme Corp',
+        officialEmail: 'hr@acme.test',
+        contactPerson: 'Jordan Lee',
+        contactPhone: '+91 9876543210',
+        designation: 'Talent Lead',
+        industry: 'Software & Technology',
+        location: 'Bengaluru, India',
+        registrationNumber: 'CIN-U72900KA2024',
+        description: 'Engineering internships and full-time roles.',
+        verificationStatus: 'pending',
+        talentDiscoveryEnabled: false,
+        submittedAt: NOW_ISO,
+        createdAt: NOW_ISO,
+        updatedAt: NOW_ISO,
+      })
+    );
+
+    // Pending company cannot read another pending company
+    await assertFails(getDoc(doc(otherDb, 'companies', COMPANY_UID)));
+
+    // Pending company cannot self-approve via update or post opportunities
+    await assertFails(
+      updateDoc(doc(companyDb, 'companies', COMPANY_UID), {
+        verificationStatus: 'approved',
+        talentDiscoveryEnabled: true,
+      })
+    );
+    await assertFails(
+      setDoc(doc(companyDb, 'opportunities', 'opp_unverified_1'), {
+        id: 'opp_unverified_1',
+        companyId: COMPANY_UID,
+        companyName: 'Acme Corp',
+        title: 'Bypass Intern',
+        approvalStatus: 'pending',
+      })
+    );
+
+    // Admin can reject with rejectionReason
+    await assertSucceeds(
+      updateDoc(doc(admDb, 'companies', COMPANY_UID), {
+        verificationStatus: 'rejected',
+        talentDiscoveryEnabled: false,
+        rejectionReason: 'Incomplete CIN registration proof',
+        reviewedBy: 'Admin User',
+        reviewedByUid: ADMIN_UID,
+        reviewedAt: NOW_ISO,
+        updatedAt: NOW_ISO,
+      })
+    );
+
+    // Company cannot modify rejectionReason directly
+    await assertFails(
+      updateDoc(doc(companyDb, 'companies', COMPANY_UID), {
+        rejectionReason: 'Cleared by self',
+      })
+    );
+
+    // Rejected company can resubmit -> pending (never approved)
+    await assertSucceeds(
+      updateDoc(doc(companyDb, 'companies', COMPANY_UID), {
+        registrationNumber: 'CIN-U72900KA2024PTC123456',
+        verificationStatus: 'pending',
+        talentDiscoveryEnabled: false,
+        submittedAt: NOW_ISO,
+        updatedAt: NOW_ISO,
+      })
+    );
+
+    // Admin approves company
+    await assertSucceeds(
+      updateDoc(doc(admDb, 'companies', COMPANY_UID), {
+        verificationStatus: 'approved',
+        talentDiscoveryEnabled: true,
+        reviewedBy: 'Admin User',
+        reviewedByUid: ADMIN_UID,
+        reviewedAt: NOW_ISO,
+        updatedAt: NOW_ISO,
+      })
+    );
+
+    // Approved company can now post pending opportunities (not self-approved)
+    await assertSucceeds(
+      setDoc(doc(companyDb, 'opportunities', 'opp_verified_1'), {
+        id: 'opp_verified_1',
+        companyId: COMPANY_UID,
+        companyName: 'Acme Corp',
+        title: 'Software Intern',
+        approvalStatus: 'pending',
+      })
+    );
+  });
 });

@@ -12,10 +12,14 @@ import {
   Globe,
   ExternalLink,
   Flag,
+  Eye,
+  Clock,
+  X,
 } from 'lucide-react';
 import {
   AuditLogRecord,
   CompanyProfile,
+  CompanyVerificationStatus,
   DomainItem,
   RecruitmentOpportunity,
   TaskSubmission,
@@ -53,6 +57,16 @@ export const AdminPortal: React.FC = () => {
 
   const [syncingQueue, setSyncingQueue] = useState(false);
 
+  // Company verification queue state
+  const [companiesLoading, setCompaniesLoading] = useState(true);
+  const [companyQueueError, setCompanyQueueError] = useState<string | null>(null);
+  const [companyFilter, setCompanyFilter] = useState<'all' | 'pending' | 'approved' | 'rejected'>('all');
+  const [selectedCompanyDetail, setSelectedCompanyDetail] = useState<CompanyProfile | null>(null);
+  const [rejectTargetCompany, setRejectTargetCompany] = useState<CompanyProfile | null>(null);
+  const [rejectionReasonInput, setRejectionReasonInput] = useState('');
+  const [verifyingCompanyId, setVerifyingCompanyId] = useState<string | null>(null);
+  const [syncingCompanies, setSyncingCompanies] = useState(false);
+
   useEffect(() => {
     if (loading || !user || !isAdmin) return;
 
@@ -69,10 +83,24 @@ export const AdminPortal: React.FC = () => {
     window.addEventListener('virintern_submissions_load_error', onLoadErr);
     window.addEventListener('virintern_submissions_loaded', onLoaded);
 
+    setCompaniesLoading(true);
     const unsubSubs = dataService.subscribeSubmissions(undefined, setSubmissions);
     const unsubUsers = dataService.subscribeAllUsers(setUsers);
     const unsubDoms = dataService.subscribeDomains(setDomains);
-    const unsubComps = dataService.subscribeCompanies(setCompanies);
+    const unsubComps = dataService.subscribeCompanies(
+      (list, meta) => {
+        setCompanies(list);
+        setCompaniesLoading(false);
+        if (meta?.fromFirestore) {
+          setCompanyQueueError(null);
+        }
+      },
+      (err) => {
+        setCompanyQueueError(err?.message || 'Unable to load company verification queue.');
+        setCompaniesLoading(false);
+      },
+      isAdmin
+    );
     const unsubOpps = dataService.subscribeOpportunities(setOpportunities);
     const unsubAudit = dataService.subscribeAuditLogs(setAuditLogs);
 
@@ -167,9 +195,77 @@ export const AdminPortal: React.FC = () => {
     );
   };
 
+  const handleVerifyCompanyAction = async (
+    company: CompanyProfile,
+    status: CompanyVerificationStatus,
+    reason?: string
+  ) => {
+    setVerifyingCompanyId(company.id);
+    setActionMsg('');
+    setCompanyQueueError(null);
+    try {
+      const updated = await dataService.verifyCompany(
+        company.id,
+        status,
+        reason,
+        user?.name || user?.email || 'VirIntern Admin'
+      );
+      setActionMsg(
+        `Company "${updated.name}" marked as ${status.toUpperCase()}.${
+          status === 'approved' ? ' Recruiter portal tools are now unlocked.' : ''
+        }`
+      );
+      if (selectedCompanyDetail?.id === updated.id) {
+        setSelectedCompanyDetail(updated);
+      }
+      setRejectTargetCompany(null);
+      setRejectionReasonInput('');
+    } catch (err: any) {
+      setCompanyQueueError(err?.message || 'Could not update company verification status.');
+    } finally {
+      setVerifyingCompanyId(null);
+    }
+  };
+
   const pendingCount = submissions.filter(
     (s) => s.status === 'submitted' || s.status === 'pending_review' || s.status === 'under_review'
   ).length;
+  const pendingCompaniesCount = companies.filter(
+    (c) => c.verificationStatus === 'pending' || c.verificationStatus === 'pending_verification'
+  ).length;
+  const approvedCompaniesCount = companies.filter(
+    (c) => c.verificationStatus === 'approved'
+  ).length;
+  const rejectedCompaniesCount = companies.filter(
+    (c) => c.verificationStatus === 'rejected' || c.verificationStatus === 'suspended'
+  ).length;
+
+  const filteredCompanies = companies
+    .filter((c) => {
+      if (companyFilter === 'pending') {
+        return c.verificationStatus === 'pending' || c.verificationStatus === 'pending_verification';
+      }
+      if (companyFilter === 'approved') return c.verificationStatus === 'approved';
+      if (companyFilter === 'rejected') {
+        return c.verificationStatus === 'rejected' || c.verificationStatus === 'suspended';
+      }
+      return true;
+    })
+    .sort((a, b) => {
+      const aPending =
+        a.verificationStatus === 'pending' || a.verificationStatus === 'pending_verification'
+          ? 0
+          : 1;
+      const bPending =
+        b.verificationStatus === 'pending' || b.verificationStatus === 'pending_verification'
+          ? 0
+          : 1;
+      if (aPending !== bPending) return aPending - bPending;
+      return (
+        (Date.parse(b.submittedAt || b.createdAt || '') || 0) -
+        (Date.parse(a.submittedAt || a.createdAt || '') || 0)
+      );
+    });
 
   if (!loading && (!user || !isAdmin)) {
     return (
@@ -214,7 +310,12 @@ export const AdminPortal: React.FC = () => {
               ['queue', `Verification Queue (${submissions.length})`],
               ['roster', `Student Roster (${users.length})`],
               ['domains', `Domains (${domains.length})`],
-              ['companies', `Companies (${companies.length})`],
+              [
+                'companies',
+                pendingCompaniesCount > 0
+                  ? `Companies (${companies.length}) • ${pendingCompaniesCount} Pending`
+                  : `Companies (${companies.length})`,
+              ],
               ['monetization', 'Pricing & Monetization'],
               ['audit', `Audit Logs (${auditLogs.length})`],
             ] as [AdminSubTab, string][]
@@ -226,6 +327,8 @@ export const AdminPortal: React.FC = () => {
               className={`px-3.5 py-2 rounded-full text-xs font-semibold transition-colors cursor-pointer ${
                 subTab === id
                   ? 'bg-[#0A66C2] text-white'
+                  : id === 'companies' && pendingCompaniesCount > 0
+                  ? 'bg-amber-100 text-amber-900 hover:bg-amber-200'
                   : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
               }`}
             >
@@ -614,45 +717,197 @@ export const AdminPortal: React.FC = () => {
       {subTab === 'companies' && (
         <div className="space-y-6">
           <div className="bg-white rounded-2xl border border-[#E0DFDC] p-5 space-y-4">
-            <h2 className="font-bold text-base text-[#191919] flex items-center gap-2">
-              <Building2 className="w-5 h-5 text-[#0A66C2]" /> Registered Corporate Partners
-            </h2>
-            {companies.length === 0 ? (
-              <p className="text-xs text-slate-500">No corporate partner registrations yet.</p>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="font-bold text-base text-[#191919] flex items-center gap-2">
+                  <Building2 className="w-5 h-5 text-[#0A66C2]" />
+                  Company Verification Queue
+                </h2>
+                <p className="text-xs text-[#666666] mt-0.5">
+                  {pendingCompaniesCount} pending review • {approvedCompaniesCount} approved •{' '}
+                  {rejectedCompaniesCount} rejected/suspended
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex flex-wrap gap-1.5">
+                  {(
+                    [
+                      ['all', `All (${companies.length})`],
+                      ['pending', `Pending (${pendingCompaniesCount})`],
+                      ['approved', `Approved (${approvedCompaniesCount})`],
+                      ['rejected', `Rejected (${rejectedCompaniesCount})`],
+                    ] as const
+                  ).map(([filterKey, filterLabel]) => (
+                    <button
+                      key={filterKey}
+                      type="button"
+                      onClick={() => setCompanyFilter(filterKey)}
+                      className={`px-3 py-1.5 rounded-full text-xs font-semibold cursor-pointer ${
+                        companyFilter === filterKey
+                          ? 'bg-slate-900 text-white'
+                          : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                      }`}
+                    >
+                      {filterLabel}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  disabled={syncingCompanies}
+                  onClick={async () => {
+                    setSyncingCompanies(true);
+                    setCompanyQueueError(null);
+                    try {
+                      const fresh = await dataService.getCompanies(isAdmin, (fsErr) => {
+                        setCompanyQueueError(fsErr.message);
+                      });
+                      setCompanies(fresh);
+                    } catch (err: any) {
+                      setCompanyQueueError(err?.message || 'Unable to refresh company registrations.');
+                    } finally {
+                      setSyncingCompanies(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full border border-[#E0DFDC] text-xs font-semibold text-[#191919] hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${syncingCompanies ? 'animate-spin' : ''}`} />
+                  {syncingCompanies ? 'Syncing...' : 'Sync Live'}
+                </button>
+              </div>
+            </div>
+
+            {companyQueueError && (
+              <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800 flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                <span>{companyQueueError}</span>
+              </div>
+            )}
+
+            {companiesLoading && companies.length === 0 ? (
+              <div className="py-10 text-center text-xs text-slate-500">
+                Loading company verification requests...
+              </div>
+            ) : filteredCompanies.length === 0 ? (
+              <div className="py-10 text-center text-xs text-slate-500 border border-dashed border-[#E0DFDC] rounded-xl">
+                {companies.length === 0
+                  ? 'No corporate partner registrations submitted yet.'
+                  : 'No companies match the selected verification status filter.'}
+              </div>
             ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                {companies.map((c) => (
-                  <div
-                    key={c.id}
-                    className="rounded-xl border border-[#E0DFDC] p-4 space-y-2 text-xs"
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="font-bold text-sm text-[#191919]">{c.name}</span>
-                      <span className="px-2 py-0.5 rounded-full bg-slate-100 font-semibold uppercase text-[10px]">
-                        {c.verificationStatus}
-                      </span>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {filteredCompanies.map((c) => {
+                  const isPending =
+                    c.verificationStatus === 'pending' ||
+                    c.verificationStatus === 'pending_verification';
+                  const isApproved = c.verificationStatus === 'approved';
+                  const isBusy = verifyingCompanyId === c.id;
+
+                  return (
+                    <div
+                      key={c.id}
+                      className={`rounded-xl border p-4 space-y-3 text-xs ${
+                        isPending
+                          ? 'border-amber-300 bg-amber-50/30'
+                          : isApproved
+                          ? 'border-emerald-200 bg-white'
+                          : 'border-red-200 bg-red-50/20'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <span className="font-bold text-sm text-[#191919]">{c.name}</span>
+                          <p className="text-[#666666] mt-0.5">
+                            {c.industry}
+                            {c.location ? ` • ${c.location}` : ''}
+                          </p>
+                        </div>
+                        <span
+                          className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full font-bold uppercase text-[10px] shrink-0 ${
+                            isApproved
+                              ? 'bg-emerald-100 text-[#057642]'
+                              : isPending
+                              ? 'bg-amber-100 text-amber-800'
+                              : 'bg-red-100 text-red-700'
+                          }`}
+                        >
+                          {isApproved ? (
+                            <CheckCircle2 className="w-3 h-3" />
+                          ) : isPending ? (
+                            <Clock className="w-3 h-3" />
+                          ) : (
+                            <XCircle className="w-3 h-3" />
+                          )}
+                          {c.verificationStatus.replace('_', ' ')}
+                        </span>
+                      </div>
+
+                      <div className="space-y-1 text-[#444444] bg-white/80 rounded-lg border border-[#E0DFDC] p-2.5">
+                        <p>
+                          <strong>Official Email:</strong> {c.officialEmail}
+                        </p>
+                        <p>
+                          <strong>Contact:</strong> {c.contactPerson || '—'}
+                          {c.designation ? ` (${c.designation})` : ''}
+                          {c.contactPhone ? ` • ${c.contactPhone}` : ''}
+                        </p>
+                        <p>
+                          <strong>Reg. Number:</strong> {c.registrationNumber || 'Not provided'}
+                          {c.companySize ? ` • Size: ${c.companySize}` : ''}
+                        </p>
+                        <p>
+                          <strong>Submitted:</strong>{' '}
+                          {new Date(c.submittedAt || c.createdAt).toLocaleString()}
+                        </p>
+                      </div>
+
+                      {c.description && (
+                        <p className="text-[#666666] line-clamp-2">{c.description}</p>
+                      )}
+
+                      {(c.rejectionReason || c.verificationNotes) && (
+                        <div className="p-2 rounded-lg bg-slate-100 text-slate-700 text-[11px]">
+                          <strong>Admin Note:</strong> {c.rejectionReason || c.verificationNotes}
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => setSelectedCompanyDetail(c)}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full border border-[#E0DFDC] bg-white hover:bg-slate-50 text-[#191919] font-semibold cursor-pointer"
+                        >
+                          <Eye className="w-3.5 h-3.5" /> View Details
+                        </button>
+                        {!isApproved && (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleVerifyCompanyAction(c, 'approved')}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-[#057642] hover:bg-[#045c34] disabled:opacity-50 text-white font-semibold cursor-pointer"
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            {isBusy ? 'Saving...' : 'Approve Partner'}
+                          </button>
+                        )}
+                        {c.verificationStatus !== 'rejected' && (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => {
+                              setRejectTargetCompany(c);
+                              setRejectionReasonInput(c.rejectionReason || '');
+                            }}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white font-semibold cursor-pointer"
+                          >
+                            <XCircle className="w-3.5 h-3.5" />
+                            Reject
+                          </button>
+                        )}
+                      </div>
                     </div>
-                    <p className="text-[#666666]">
-                      {c.industry} • {c.officialEmail}
-                    </p>
-                    <div className="flex gap-2 pt-1">
-                      <button
-                        type="button"
-                        onClick={() => dataService.verifyCompany(c.id, 'approved')}
-                        className="px-3 py-1 rounded-full bg-[#057642] text-white font-semibold cursor-pointer"
-                      >
-                        Approve Partner
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => dataService.verifyCompany(c.id, 'rejected')}
-                        className="px-3 py-1 rounded-full bg-red-600 text-white font-semibold cursor-pointer"
-                      >
-                        Reject
-                      </button>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
@@ -699,6 +954,219 @@ export const AdminPortal: React.FC = () => {
                 ))}
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Company Full Details Modal */}
+      {selectedCompanyDetail && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-[#E0DFDC] shadow-2xl w-full max-w-xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-[#E0DFDC] flex items-center justify-between bg-slate-50">
+              <div>
+                <h3 className="font-bold text-base text-[#191919]">
+                  {selectedCompanyDetail.name}
+                </h3>
+                <p className="text-xs text-[#666666]">
+                  Company UID: <code>{selectedCompanyDetail.id}</code>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedCompanyDetail(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/60 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="p-6 space-y-4 text-xs max-h-[75vh] overflow-y-auto">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-slate-50 border border-[#E0DFDC] rounded-xl p-4">
+                <div>
+                  <span className="text-slate-500 block">Verification Status</span>
+                  <strong className="uppercase text-[#191919]">
+                    {selectedCompanyDetail.verificationStatus.replace('_', ' ')}
+                  </strong>
+                </div>
+                <div>
+                  <span className="text-slate-500 block">Official Email</span>
+                  <strong className="text-[#191919]">{selectedCompanyDetail.officialEmail}</strong>
+                </div>
+                <div>
+                  <span className="text-slate-500 block">Industry</span>
+                  <strong className="text-[#191919]">{selectedCompanyDetail.industry}</strong>
+                </div>
+                <div>
+                  <span className="text-slate-500 block">Location</span>
+                  <strong className="text-[#191919]">
+                    {selectedCompanyDetail.location || 'Not provided'}
+                  </strong>
+                </div>
+                <div>
+                  <span className="text-slate-500 block">Registration / CIN / GSTIN</span>
+                  <strong className="text-[#191919]">
+                    {selectedCompanyDetail.registrationNumber || 'Not provided'}
+                  </strong>
+                </div>
+                <div>
+                  <span className="text-slate-500 block">Company Size</span>
+                  <strong className="text-[#191919]">
+                    {selectedCompanyDetail.companySize || 'Not specified'}
+                  </strong>
+                </div>
+                <div>
+                  <span className="text-slate-500 block">Contact Person</span>
+                  <strong className="text-[#191919]">
+                    {selectedCompanyDetail.contactPerson} ({selectedCompanyDetail.designation})
+                  </strong>
+                </div>
+                <div>
+                  <span className="text-slate-500 block">Contact Phone</span>
+                  <strong className="text-[#191919]">
+                    {selectedCompanyDetail.contactPhone || 'Not provided'}
+                  </strong>
+                </div>
+              </div>
+
+              {selectedCompanyDetail.website && (
+                <div>
+                  <span className="text-slate-500 block mb-1">Website</span>
+                  <a
+                    href={selectedCompanyDetail.website}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-[#0A66C2] hover:underline inline-flex items-center gap-1 break-all"
+                  >
+                    {selectedCompanyDetail.website} <ExternalLink className="w-3 h-3" />
+                  </a>
+                </div>
+              )}
+
+              {selectedCompanyDetail.verificationDocumentUrl && (
+                <div>
+                  <span className="text-slate-500 block mb-1">Supporting Document / LinkedIn</span>
+                  <a
+                    href={selectedCompanyDetail.verificationDocumentUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-[#0A66C2] hover:underline inline-flex items-center gap-1 break-all"
+                  >
+                    {selectedCompanyDetail.verificationDocumentUrl}{' '}
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                </div>
+              )}
+
+              <div>
+                <span className="text-slate-500 block mb-1">Company Overview & Hiring Goals</span>
+                <p className="text-[#191919] bg-slate-50 border border-[#E0DFDC] rounded-xl p-3">
+                  {selectedCompanyDetail.description || 'No description provided.'}
+                </p>
+              </div>
+
+              {(selectedCompanyDetail.rejectionReason || selectedCompanyDetail.verificationNotes) && (
+                <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-950">
+                  <strong>Latest Review Note:</strong>{' '}
+                  {selectedCompanyDetail.rejectionReason || selectedCompanyDetail.verificationNotes}
+                </div>
+              )}
+
+              <div className="flex flex-wrap justify-end gap-2 pt-2 border-t border-[#E0DFDC]">
+                {selectedCompanyDetail.verificationStatus !== 'approved' && (
+                  <button
+                    type="button"
+                    disabled={verifyingCompanyId === selectedCompanyDetail.id}
+                    onClick={() => handleVerifyCompanyAction(selectedCompanyDetail, 'approved')}
+                    className="px-4 py-2 rounded-full bg-[#057642] text-white font-semibold cursor-pointer disabled:opacity-50"
+                  >
+                    Approve Company
+                  </button>
+                )}
+                {selectedCompanyDetail.verificationStatus !== 'rejected' && (
+                  <button
+                    type="button"
+                    disabled={verifyingCompanyId === selectedCompanyDetail.id}
+                    onClick={() => {
+                      const target = selectedCompanyDetail;
+                      setSelectedCompanyDetail(null);
+                      setRejectTargetCompany(target);
+                      setRejectionReasonInput(target.rejectionReason || '');
+                    }}
+                    className="px-4 py-2 rounded-full bg-red-600 text-white font-semibold cursor-pointer disabled:opacity-50"
+                  >
+                    Reject with Reason
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Company Rejection Reason Modal */}
+      {rejectTargetCompany && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-[#E0DFDC] shadow-2xl w-full max-w-md overflow-hidden">
+            <div className="px-6 py-4 border-b border-[#E0DFDC] flex items-center justify-between bg-red-50">
+              <h3 className="font-bold text-sm text-red-900">
+                Reject Verification: {rejectTargetCompany.name}
+              </h3>
+              <button
+                type="button"
+                onClick={() => {
+                  setRejectTargetCompany(null);
+                  setRejectionReasonInput('');
+                }}
+                className="p-1 rounded-lg text-red-700 hover:bg-red-100 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!rejectionReasonInput.trim()) return;
+                handleVerifyCompanyAction(
+                  rejectTargetCompany,
+                  'rejected',
+                  rejectionReasonInput.trim()
+                );
+              }}
+              className="p-6 space-y-4 text-xs"
+            >
+              <p className="text-[#666666]">
+                Provide a clear rejection reason so the company representative knows what to correct
+                and resubmit.
+              </p>
+              <textarea
+                rows={3}
+                required
+                value={rejectionReasonInput}
+                onChange={(e) => setRejectionReasonInput(e.target.value)}
+                placeholder="e.g. Official work domain email does not match company website, or registration number could not be verified."
+                className="w-full px-3 py-2.5 rounded-xl border border-[#E0DFDC]"
+              />
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRejectTargetCompany(null);
+                    setRejectionReasonInput('');
+                  }}
+                  className="px-4 py-2 rounded-full border border-[#E0DFDC] font-semibold text-slate-700 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={!rejectionReasonInput.trim() || verifyingCompanyId === rejectTargetCompany.id}
+                  className="px-4 py-2 rounded-full bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white font-semibold cursor-pointer"
+                >
+                  {verifyingCompanyId === rejectTargetCompany.id
+                    ? 'Rejecting...'
+                    : 'Confirm Rejection'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

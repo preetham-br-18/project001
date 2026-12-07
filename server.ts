@@ -248,19 +248,26 @@ interface CompanyStoreItem {
   name: string;
   officialEmail: string;
   contactPerson: string;
+  contactPhone?: string;
   designation: string;
   website: string;
   industry: string;
+  location?: string;
+  registrationNumber?: string;
+  companySize?: string;
   description: string;
   hiringRequirements: string[];
   preferredSkills: string[];
   logoUrl?: string;
   verificationDocumentUrl?: string;
-  verificationStatus: 'pending_verification' | 'approved' | 'rejected' | 'suspended';
+  verificationStatus: 'pending' | 'pending_verification' | 'approved' | 'rejected' | 'suspended';
+  rejectionReason?: string;
   verificationNotes?: string;
   reviewedBy?: string;
+  reviewedByUid?: string;
   reviewedAt?: string;
   talentDiscoveryEnabled: boolean;
+  submittedAt?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -2559,57 +2566,139 @@ app.post('/api/admin/users/:uid/toggle-paid', async (req, res) => {
 });
 
 // 11. Company Portal Endpoints
-app.get('/api/companies', (_req, res) => {
+app.get('/api/companies', async (req, res) => {
   try {
-    const list = Array.from(companiesStore.values());
+    const authUser = await verifyFirebaseAuthRequest(req);
+    const isAdminCaller = Boolean(authUser && isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified));
+    let list = Array.from(companiesStore.values());
+    if (!isAdminCaller) {
+      list = list.filter(
+        (c) =>
+          c.verificationStatus === 'approved' ||
+          (authUser && (c.userId === authUser.uid || c.id === authUser.uid))
+      );
+    }
+    list.sort(
+      (a, b) =>
+        Date.parse(b.submittedAt || b.createdAt || '') -
+        Date.parse(a.submittedAt || a.createdAt || '')
+    );
     return res.json({ success: true, companies: list });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
   }
 });
 
-app.get('/api/companies/:id', (req, res) => {
+app.get('/api/companies/:id', async (req, res) => {
   try {
     const id = String(req.params.id);
+    const authUser = await verifyFirebaseAuthRequest(req);
     const company = companiesStore.get(id);
-    return res.json({ success: true, company: company || null });
+    if (!company) {
+      return res.json({ success: true, company: null });
+    }
+    const isAdminCaller = Boolean(authUser && isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified));
+    const isOwner = Boolean(authUser && (company.userId === authUser.uid || company.id === authUser.uid));
+    if (!isAdminCaller && !isOwner && company.verificationStatus !== 'approved') {
+      return res.status(403).json({ error: 'Access denied to unverified company profile.' });
+    }
+    return res.json({ success: true, company });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
   }
 });
 
-app.post('/api/companies/register', (req, res) => {
+app.post('/api/companies/sync', async (req, res) => {
   try {
-    const data = req.body;
-    if (!data || !data.userId || !data.name || !data.officialEmail) {
-      return res.status(400).json({ error: 'userId, company name, and officialEmail are required' });
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
+      return res.status(403).json({ error: 'Authorized administrator access required.' });
     }
-    const id = String(data.id || data.userId);
+    const incoming = Array.isArray(req.body?.companies) ? req.body.companies : [];
+    let syncedCount = 0;
+    for (const raw of incoming) {
+      if (!raw || (!raw.id && !raw.userId)) continue;
+      const id = String(raw.id || raw.userId);
+      const existing = companiesStore.get(id);
+      const rawTime = Date.parse(raw.updatedAt || raw.createdAt || '') || 0;
+      const existingTime = existing ? Date.parse(existing.updatedAt || existing.createdAt || '') || 0 : -1;
+      if (!existing || rawTime > existingTime) {
+        companiesStore.set(id, {
+          ...(existing || {}),
+          ...raw,
+          id,
+          userId: String(raw.userId || existing?.userId || id),
+          talentDiscoveryEnabled: raw.verificationStatus === 'approved',
+        });
+        syncedCount++;
+      }
+    }
+    if (syncedCount > 0) {
+      saveJsonFile('companies.json', Object.fromEntries(companiesStore));
+    }
+    return res.json({ success: true, syncedCount, total: companiesStore.size });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/companies/register', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser) {
+      return res.status(401).json({ error: 'Sign in required to submit a company verification request.' });
+    }
+    const data = req.body;
+    if (!data || !data.name || !(data.officialEmail || authUser.email)) {
+      return res.status(400).json({ error: 'Company name and official email are required.' });
+    }
+    const id = authUser.uid;
+    const existing = companiesStore.get(id);
+    if (existing && (existing.verificationStatus === 'pending' || existing.verificationStatus === 'pending_verification')) {
+      return res.status(409).json({
+        error: 'A company verification request for this account is already pending admin review.',
+        company: existing,
+      });
+    }
+    if (existing && existing.verificationStatus === 'approved') {
+      return res.status(409).json({
+        error: 'Your company is already verified and approved.',
+        company: existing,
+      });
+    }
+
     const now = new Date().toISOString();
     const newCompany: CompanyStoreItem = {
+      ...(existing || {}),
       id,
-      userId: String(data.userId),
+      userId: authUser.uid,
       name: String(data.name).trim(),
-      officialEmail: String(data.officialEmail).trim().toLowerCase(),
-      contactPerson: String(data.contactPerson || '').trim(),
+      officialEmail: String(data.officialEmail || authUser.email).trim().toLowerCase(),
+      contactPerson: String(data.contactPerson || authUser.displayName || '').trim(),
+      contactPhone: data.contactPhone ? String(data.contactPhone).trim() : existing?.contactPhone,
       designation: String(data.designation || '').trim(),
       website: String(data.website || '').trim(),
       industry: String(data.industry || 'Technology').trim(),
+      location: data.location ? String(data.location).trim() : existing?.location,
+      registrationNumber: data.registrationNumber ? String(data.registrationNumber).trim() : existing?.registrationNumber,
+      companySize: data.companySize ? String(data.companySize).trim() : existing?.companySize,
       description: String(data.description || '').trim(),
       hiringRequirements: Array.isArray(data.hiringRequirements) ? data.hiringRequirements : [],
       preferredSkills: Array.isArray(data.preferredSkills) ? data.preferredSkills : [],
-      logoUrl: data.logoUrl || undefined,
-      verificationDocumentUrl: data.verificationDocumentUrl || undefined,
-      verificationStatus: 'pending_verification',
+      logoUrl: data.logoUrl || existing?.logoUrl || undefined,
+      verificationDocumentUrl: data.verificationDocumentUrl || existing?.verificationDocumentUrl || undefined,
+      verificationStatus: 'pending',
+      rejectionReason: undefined,
       talentDiscoveryEnabled: false,
-      createdAt: now,
+      submittedAt: now,
+      createdAt: existing?.createdAt || now,
       updatedAt: now,
     };
     companiesStore.set(id, newCompany);
     saveJsonFile('companies.json', Object.fromEntries(companiesStore));
 
     // Update user profile to company role
-    const user = usersStore.get(newCompany.userId);
+    const user = usersStore.get(authUser.uid);
     if (user) {
       user.role = 'company';
       user.companyId = id;
@@ -2626,21 +2715,39 @@ app.post('/api/companies/register', (req, res) => {
   }
 });
 
-app.put('/api/companies/:id', (req, res) => {
+app.put('/api/companies/:id', async (req, res) => {
   try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser) {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
     const id = String(req.params.id);
     const existing = companiesStore.get(id);
     if (!existing) {
       return res.status(404).json({ error: 'Company not found' });
     }
-    const updates = req.body;
-    delete updates.verificationStatus;
-    delete updates.talentDiscoveryEnabled;
+    const isAdminCaller = isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified);
+    if (!isAdminCaller && existing.userId !== authUser.uid) {
+      return res.status(403).json({ error: 'Unauthorized company profile update.' });
+    }
+    const updates = { ...(req.body || {}) };
+    if (!isAdminCaller) {
+      delete updates.verificationStatus;
+      delete updates.talentDiscoveryEnabled;
+      delete updates.rejectionReason;
+      delete updates.verificationNotes;
+      delete updates.reviewedBy;
+      delete updates.reviewedByUid;
+      delete updates.reviewedAt;
+      delete updates.userId;
+      delete updates.id;
+    }
 
     const updated: CompanyStoreItem = {
       ...existing,
       ...updates,
       id,
+      userId: existing.userId,
       updatedAt: new Date().toISOString(),
     };
     companiesStore.set(id, updated);
@@ -2652,26 +2759,65 @@ app.put('/api/companies/:id', (req, res) => {
   }
 });
 
-app.post('/api/admin/companies/:id/verify', (req, res) => {
+app.post('/api/admin/companies/:id/verify', async (req, res) => {
   try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
+      return res.status(403).json({ error: 'Authorized administrator access required.' });
+    }
     const id = String(req.params.id);
-    const { status, verificationNotes, reviewerName } = req.body;
-    const company = companiesStore.get(id);
+    const { status, rejectionReason, verificationNotes, reviewerName, companySnapshot } = req.body || {};
+    if (!['pending', 'pending_verification', 'approved', 'rejected', 'suspended'].includes(status)) {
+      return res.status(400).json({ error: 'Invalid verification status' });
+    }
+    let company = companiesStore.get(id);
+    if (!company && companySnapshot && typeof companySnapshot === 'object') {
+      company = {
+        ...companySnapshot,
+        id,
+        userId: String(companySnapshot.userId || id),
+      } as CompanyStoreItem;
+    }
     if (!company) {
       return res.status(404).json({ error: 'Company not found' });
     }
-    if (!['pending_verification', 'approved', 'rejected', 'suspended'].includes(status)) {
-      return res.status(400).json({ error: 'Invalid verification status' });
+
+    const cleanReason = String(rejectionReason || verificationNotes || '').trim();
+    if (status === 'rejected' && !cleanReason) {
+      return res.status(400).json({ error: 'Please provide a rejection reason before rejecting a company.' });
     }
+
+    const now = new Date().toISOString();
     company.verificationStatus = status;
     company.talentDiscoveryEnabled = status === 'approved';
-    if (verificationNotes) company.verificationNotes = verificationNotes;
-    if (reviewerName) company.reviewedBy = reviewerName;
-    company.reviewedAt = new Date().toISOString();
-    company.updatedAt = new Date().toISOString();
+    if (status === 'rejected') {
+      company.rejectionReason = cleanReason;
+      company.verificationNotes = cleanReason;
+    } else if (status === 'approved') {
+      company.rejectionReason = undefined;
+      if (verificationNotes) company.verificationNotes = String(verificationNotes).trim();
+    } else if (verificationNotes) {
+      company.verificationNotes = String(verificationNotes).trim();
+    }
+    company.reviewedBy = String(reviewerName || authUser.displayName || authUser.email || 'VirIntern Admin');
+    company.reviewedByUid = authUser.uid;
+    company.reviewedAt = now;
+    company.updatedAt = now;
 
     companiesStore.set(id, company);
     saveJsonFile('companies.json', Object.fromEntries(companiesStore));
+
+    auditLogsStore.unshift({
+      id: `audit_${Date.now()}`,
+      adminId: authUser.uid,
+      action: `ADMIN_COMPANY_${String(status).toUpperCase()}`,
+      targetType: 'COMPANY' as any,
+      targetId: id,
+      reason: cleanReason || `${company.name} marked ${status}`,
+      timestamp: now,
+    });
+    saveJsonFile('audit_logs.json', auditLogsStore.slice(0, 500));
+
     broadcastEvent('company_updated', company);
     return res.json({ success: true, company });
   } catch (err: any) {
@@ -2791,11 +2937,20 @@ app.get('/api/shortlists', (req, res) => {
   }
 });
 
-app.post('/api/shortlists', (req, res) => {
+app.post('/api/shortlists', async (req, res) => {
   try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser) return res.status(401).json({ error: 'Authentication required.' });
+    const isAdminCaller = isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified);
     const data = req.body;
     if (!data.companyId || !data.studentId) {
       return res.status(400).json({ error: 'companyId and studentId are required' });
+    }
+    if (!isAdminCaller) {
+      const comp = companiesStore.get(authUser.uid);
+      if (String(data.companyId) !== authUser.uid || !comp || comp.verificationStatus !== 'approved') {
+        return res.status(403).json({ error: 'Company verification approval is required before shortlisting candidates.' });
+      }
     }
     const id = data.id || `shortlist_${data.companyId}_${data.studentId}`;
     const now = new Date().toISOString();
@@ -2874,11 +3029,20 @@ app.get('/api/opportunities', (req, res) => {
   }
 });
 
-app.post('/api/opportunities', (req, res) => {
+app.post('/api/opportunities', async (req, res) => {
   try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser) return res.status(401).json({ error: 'Authentication required.' });
+    const isAdminCaller = isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified);
     const data = req.body;
     if (!data.companyId || !data.title || !data.description) {
       return res.status(400).json({ error: 'companyId, title, and description are required' });
+    }
+    if (!isAdminCaller) {
+      const comp = companiesStore.get(authUser.uid);
+      if (String(data.companyId) !== authUser.uid || !comp || comp.verificationStatus !== 'approved') {
+        return res.status(403).json({ error: 'Company verification approval is required before posting opportunities.' });
+      }
     }
     const id = `opp_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
     const now = new Date().toISOString();

@@ -350,6 +350,61 @@ service cloud.firestore {
         (!('verifiedAt' in data) || (data.verifiedAt is string && data.verifiedAt.size() <= 64));
     }
 
+    function isApprovedCompany(uid) {
+      return exists(/databases/$(database)/documents/companies/$(uid)) &&
+        get(/databases/$(database)/documents/companies/$(uid)).data.verificationStatus == 'approved';
+    }
+
+    function isValidCompany(data, companyId) {
+      return data.keys().hasAll([
+          'id', 'userId', 'name', 'officialEmail',
+          'verificationStatus', 'talentDiscoveryEnabled', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'userId', 'name', 'officialEmail', 'contactPerson', 'contactPhone',
+          'designation', 'website', 'industry', 'location', 'registrationNumber',
+          'companySize', 'description', 'hiringRequirements', 'preferredSkills',
+          'logoUrl', 'verificationDocumentUrl', 'verificationStatus',
+          'rejectionReason', 'verificationNotes', 'reviewedBy', 'reviewedByUid',
+          'reviewedAt', 'talentDiscoveryEnabled', 'submittedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == companyId && data.id.size() <= 128 &&
+        data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 200 &&
+        data.officialEmail is string && data.officialEmail.size() >= 3 && data.officialEmail.size() <= 254 &&
+        data.verificationStatus is string && data.verificationStatus in ['pending', 'pending_verification', 'approved', 'rejected', 'suspended'] &&
+        data.talentDiscoveryEnabled is bool &&
+        data.createdAt is string && data.createdAt.size() <= 64 &&
+        data.updatedAt is string && data.updatedAt.size() <= 64 &&
+        (!('contactPerson' in data) || (data.contactPerson is string && data.contactPerson.size() <= 150)) &&
+        (!('contactPhone' in data) || (data.contactPhone is string && data.contactPhone.size() <= 32)) &&
+        (!('designation' in data) || (data.designation is string && data.designation.size() <= 120)) &&
+        (!('website' in data) || (data.website is string && data.website.size() <= 512)) &&
+        (!('industry' in data) || (data.industry is string && data.industry.size() <= 120)) &&
+        (!('location' in data) || (data.location is string && data.location.size() <= 160)) &&
+        (!('registrationNumber' in data) || (data.registrationNumber is string && data.registrationNumber.size() <= 128)) &&
+        (!('companySize' in data) || (data.companySize is string && data.companySize.size() <= 64)) &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 4000)) &&
+        (!('hiringRequirements' in data) || (
+          data.hiringRequirements is list &&
+          data.hiringRequirements.size() <= 30 &&
+          (data.hiringRequirements.size() == 0 || data.hiringRequirements[0] is string)
+        )) &&
+        (!('preferredSkills' in data) || (
+          data.preferredSkills is list &&
+          data.preferredSkills.size() <= 30 &&
+          (data.preferredSkills.size() == 0 || data.preferredSkills[0] is string)
+        )) &&
+        (!('logoUrl' in data) || (data.logoUrl is string && data.logoUrl.size() <= 2048)) &&
+        (!('verificationDocumentUrl' in data) || (data.verificationDocumentUrl is string && data.verificationDocumentUrl.size() <= 2048)) &&
+        (!('rejectionReason' in data) || (data.rejectionReason is string && data.rejectionReason.size() <= 1000)) &&
+        (!('verificationNotes' in data) || (data.verificationNotes is string && data.verificationNotes.size() <= 1000)) &&
+        (!('reviewedBy' in data) || (data.reviewedBy is string && data.reviewedBy.size() <= 150)) &&
+        (!('reviewedByUid' in data) || (data.reviewedByUid is string && data.reviewedByUid.size() <= 128)) &&
+        (!('reviewedAt' in data) || (data.reviewedAt is string && data.reviewedAt.size() <= 64)) &&
+        (!('submittedAt' in data) || (data.submittedAt is string && data.submittedAt.size() <= 64));
+    }
+
     // =========================================================================
     // ADMIN ALLOWLIST COLLECTION
     // =========================================================================
@@ -706,12 +761,60 @@ service cloud.firestore {
     match /companies/{companyId} {
       allow get: if isAuthenticated() && isValidId(companyId) && (
         isAdmin() ||
-        (resource != null && (resource.data.ownerUid == request.auth.uid || resource.data.verificationStatus == 'approved')) ||
-        (resource == null && companyId == request.auth.uid)
+        companyId == request.auth.uid ||
+        (resource != null && (resource.data.userId == request.auth.uid || resource.data.verificationStatus == 'approved'))
       );
-      allow list: if isAuthenticated() && (isAdmin() || resource.data.ownerUid == request.auth.uid || resource.data.verificationStatus == 'approved');
-      allow create: if isAuthenticated() && isValidId(companyId) && (isAdmin() || incoming().ownerUid == request.auth.uid);
-      allow update: if isAuthenticated() && isValidId(companyId) && (isAdmin() || existing().ownerUid == request.auth.uid);
+      allow list: if isAuthenticated() && (
+        isAdmin() ||
+        resource.data.userId == request.auth.uid ||
+        resource.data.verificationStatus == 'approved'
+      );
+      allow create: if isAuthenticated() && isValidId(companyId) && isValidCompany(incoming(), companyId) && (
+        isAdmin() ||
+        (
+          companyId == request.auth.uid &&
+          incoming().userId == request.auth.uid &&
+          incoming().verificationStatus in ['pending', 'pending_verification'] &&
+          incoming().talentDiscoveryEnabled == false &&
+          !('reviewedBy' in incoming()) &&
+          !('reviewedByUid' in incoming()) &&
+          !('reviewedAt' in incoming()) &&
+          !('rejectionReason' in incoming()) &&
+          !('verificationNotes' in incoming())
+        )
+      );
+      allow update: if isAuthenticated() && isValidId(companyId) && isValidCompany(incoming(), companyId) && (
+        isAdmin() ||
+        (
+          existing().userId == request.auth.uid &&
+          incoming().userId == existing().userId &&
+          incoming().id == existing().id &&
+          (
+            (
+              incoming().verificationStatus == existing().verificationStatus &&
+              incoming().talentDiscoveryEnabled == existing().talentDiscoveryEnabled &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'name', 'officialEmail', 'contactPerson', 'contactPhone', 'designation',
+                'website', 'industry', 'location', 'registrationNumber', 'companySize',
+                'description', 'hiringRequirements', 'preferredSkills', 'logoUrl',
+                'verificationDocumentUrl', 'updatedAt'
+              ])
+            ) ||
+            (
+              existing().verificationStatus == 'rejected' &&
+              incoming().verificationStatus in ['pending', 'pending_verification'] &&
+              incoming().talentDiscoveryEnabled == false &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'name', 'officialEmail', 'contactPerson', 'contactPhone', 'designation',
+                'website', 'industry', 'location', 'registrationNumber', 'companySize',
+                'description', 'hiringRequirements', 'preferredSkills', 'logoUrl',
+                'verificationDocumentUrl', 'verificationStatus', 'talentDiscoveryEnabled',
+                'submittedAt', 'updatedAt'
+              ])
+            )
+          )
+        )
+      );
       allow delete: if isAdmin() && isValidId(companyId);
     }
 
@@ -721,7 +824,23 @@ service cloud.firestore {
         (resource != null && (resource.data.approvalStatus == 'approved' || resource.data.companyId == request.auth.uid))
       );
       allow list: if isAuthenticated() && (isAdmin() || resource.data.approvalStatus == 'approved' || resource.data.companyId == request.auth.uid);
-      allow create, update: if isAuthenticated() && isValidId(opportunityId) && (isAdmin() || incoming().companyId == request.auth.uid);
+      allow create: if isAuthenticated() && isValidId(opportunityId) && (
+        isAdmin() ||
+        (
+          incoming().companyId == request.auth.uid &&
+          isApprovedCompany(request.auth.uid) &&
+          incoming().approvalStatus == 'pending'
+        )
+      );
+      allow update: if isAuthenticated() && isValidId(opportunityId) && (
+        isAdmin() ||
+        (
+          existing().companyId == request.auth.uid &&
+          incoming().companyId == existing().companyId &&
+          isApprovedCompany(request.auth.uid) &&
+          incoming().approvalStatus == existing().approvalStatus
+        )
+      );
       allow delete: if isAdmin() && isValidId(opportunityId);
     }
 
@@ -731,7 +850,14 @@ service cloud.firestore {
         (resource != null && (resource.data.companyId == request.auth.uid || resource.data.studentId == request.auth.uid))
       );
       allow list: if isAuthenticated() && (isAdmin() || resource.data.companyId == request.auth.uid || resource.data.studentId == request.auth.uid);
-      allow create, update, delete: if isAuthenticated() && isValidId(shortlistId) && (isAdmin() || incoming().companyId == request.auth.uid);
+      allow create, update: if isAuthenticated() && isValidId(shortlistId) && (
+        isAdmin() ||
+        (incoming().companyId == request.auth.uid && isApprovedCompany(request.auth.uid))
+      );
+      allow delete: if isAuthenticated() && isValidId(shortlistId) && (
+        isAdmin() ||
+        (existing().companyId == request.auth.uid && isApprovedCompany(request.auth.uid))
+      );
     }
 
     // =========================================================================
