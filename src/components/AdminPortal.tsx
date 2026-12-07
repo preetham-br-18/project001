@@ -69,8 +69,10 @@ export const AdminPortal: React.FC = () => {
 
   useEffect(() => {
     if (loading || !user || !isAdmin) return;
+    let active = true;
 
     const onLoadErr = (e: any) => {
+      if (!active) return;
       const detail = e?.detail;
       const opText = detail?.operation ? ` [${detail.operation}]` : '';
       setQueueError(
@@ -79,16 +81,25 @@ export const AdminPortal: React.FC = () => {
         }`
       );
     };
-    const onLoaded = () => setQueueError(null);
+    const onLoaded = () => {
+      if (active) setQueueError(null);
+    };
     window.addEventListener('virintern_submissions_load_error', onLoadErr);
     window.addEventListener('virintern_submissions_loaded', onLoaded);
 
     setCompaniesLoading(true);
-    const unsubSubs = dataService.subscribeSubmissions(undefined, setSubmissions);
-    const unsubUsers = dataService.subscribeAllUsers(setUsers);
-    const unsubDoms = dataService.subscribeDomains(setDomains);
+    const unsubSubs = dataService.subscribeSubmissions(undefined, (list) => {
+      if (active) setSubmissions(list);
+    });
+    const unsubUsers = dataService.subscribeAllUsers((list) => {
+      if (active) setUsers(list);
+    });
+    const unsubDoms = dataService.subscribeDomains((list) => {
+      if (active) setDomains(list);
+    });
     const unsubComps = dataService.subscribeCompanies(
       (list, meta) => {
+        if (!active) return;
         setCompanies(list);
         setCompaniesLoading(false);
         if (meta?.fromFirestore) {
@@ -96,15 +107,21 @@ export const AdminPortal: React.FC = () => {
         }
       },
       (err) => {
+        if (!active) return;
         setCompanyQueueError(err?.message || 'Unable to load company verification queue.');
         setCompaniesLoading(false);
       },
       isAdmin
     );
-    const unsubOpps = dataService.subscribeOpportunities(setOpportunities);
-    const unsubAudit = dataService.subscribeAuditLogs(setAuditLogs);
+    const unsubOpps = dataService.subscribeOpportunities((list) => {
+      if (active) setOpportunities(list);
+    });
+    const unsubAudit = dataService.subscribeAuditLogs((list) => {
+      if (active) setAuditLogs(list);
+    });
 
     return () => {
+      active = false;
       window.removeEventListener('virintern_submissions_load_error', onLoadErr);
       window.removeEventListener('virintern_submissions_loaded', onLoaded);
       unsubSubs();

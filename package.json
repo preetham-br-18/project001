@@ -15,7 +15,7 @@
     "@vitejs/plugin-react": "^4.3.4",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
-    "firebase": "^11.0.0",
+    "firebase": "^13.4.0",
     "lucide-react": "^0.475.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",

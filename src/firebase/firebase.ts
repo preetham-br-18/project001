@@ -1,7 +1,8 @@
-import { initializeApp, getApps, getApp } from 'firebase/app';
+import { initializeApp, getApps, getApp, FirebaseApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider, Auth } from 'firebase/auth';
 import {
   initializeFirestore,
+  getFirestore,
   memoryLocalCache,
   setLogLevel,
   doc,
@@ -21,20 +22,68 @@ try {
   // Ignore
 }
 
-const app = !getApps().length ? initializeApp(firebaseConfig) : getApp();
+interface VirInternFirebaseSingletons {
+  app?: FirebaseApp;
+  auth?: Auth | null;
+  db?: Firestore;
+  configKey?: string;
+  connectionTestStarted?: boolean;
+}
+
+const GLOBAL_KEY = '__virinternFirebaseSingletons';
+const globalScope = globalThis as typeof globalThis & {
+  [GLOBAL_KEY]?: VirInternFirebaseSingletons;
+};
+const singletons: VirInternFirebaseSingletons =
+  globalScope[GLOBAL_KEY] || (globalScope[GLOBAL_KEY] = {});
+
+const runtimeConfigKey = `${firebaseConfig.projectId}:${firestoreDatabaseId || '(default)'}`;
+
+function getOrCreateFirebaseApp(): FirebaseApp {
+  if (singletons.app && singletons.configKey === runtimeConfigKey) {
+    return singletons.app;
+  }
+  const existingApps = getApps();
+  const resolvedApp = existingApps.length > 0 ? getApp() : initializeApp(firebaseConfig);
+  singletons.app = resolvedApp;
+  singletons.configKey = runtimeConfigKey;
+  return resolvedApp;
+}
+
+function getOrCreateFirestore(firebaseApp: FirebaseApp): Firestore {
+  if (singletons.db && singletons.configKey === runtimeConfigKey) {
+    return singletons.db;
+  }
+  try {
+    const instance = initializeFirestore(
+      firebaseApp,
+      {
+        experimentalAutoDetectLongPolling: true,
+        localCache: memoryLocalCache(),
+      },
+      firestoreDatabaseId
+    );
+    singletons.db = instance;
+    return instance;
+  } catch {
+    // If Firestore was already initialized on this app instance (e.g. module re-evaluation), reuse it
+    const existing = firestoreDatabaseId
+      ? getFirestore(firebaseApp, firestoreDatabaseId)
+      : getFirestore(firebaseApp);
+    singletons.db = existing;
+    return existing;
+  }
+}
+
+const app = getOrCreateFirebaseApp();
 
 // Initialize a single Firebase Auth instance when Web SDK credentials are present
-export const auth: Auth | null = isFirebaseConfigured ? getAuth(app) : null;
+export const auth: Auth | null = isFirebaseConfigured
+  ? singletons.auth ?? (singletons.auth = getAuth(app))
+  : null;
 
 // Initialize a single Firestore instance with auto-detected long polling + memoryLocalCache
-export const db: Firestore = initializeFirestore(
-  app,
-  {
-    experimentalAutoDetectLongPolling: true,
-    localCache: memoryLocalCache()
-  },
-  firestoreDatabaseId
-);
+export const db: Firestore = getOrCreateFirestore(app);
 
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({
@@ -172,7 +221,8 @@ async function testConnection() {
     // Connectivity or rules fallbacks are handled cleanly by dataService operations
   }
 }
-if (typeof window !== 'undefined') {
+if (typeof window !== 'undefined' && !singletons.connectionTestStarted) {
+  singletons.connectionTestStarted = true;
   testConnection();
 }
 

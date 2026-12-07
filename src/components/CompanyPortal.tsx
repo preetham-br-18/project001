@@ -73,54 +73,70 @@ export const CompanyPortal: React.FC = () => {
     setContactPerson((prev) => prev || user.name || '');
   }, [user?.email, user?.name]);
 
+  const stableCompanyId = user?.companyId || user?.uid || '';
+
   // Real-time subscription to the company's verification document
   useEffect(() => {
-    if (!user?.uid) return;
+    if (!stableCompanyId) {
+      setCompany(null);
+      setLoadingCompany(false);
+      return;
+    }
+    let active = true;
     setLoadingCompany(true);
     setCompanyError(null);
-    const companyId = user.companyId || user.uid;
 
     const unsubComp = dataService.subscribeCompany(
-      companyId,
+      stableCompanyId,
       (comp) => {
+        if (!active) return;
         setCompany(comp);
         setLoadingCompany(false);
       },
       (err) => {
+        if (!active) return;
         setCompanyError(err?.message || 'Unable to load company verification status.');
         setLoadingCompany(false);
       }
     );
 
     return () => {
+      active = false;
       unsubComp();
     };
-  }, [user?.uid, user?.companyId]);
+  }, [stableCompanyId]);
 
   const isApprovedCompany = company?.verificationStatus === 'approved';
+  const resolvedApprovedCompanyId = company?.id || stableCompanyId;
 
   // Strictly gate candidate discovery, shortlists, and opportunities behind approved status
   useEffect(() => {
-    if (!user?.uid || !company || !isApprovedCompany) {
+    if (!user?.uid || !company || !isApprovedCompany || !resolvedApprovedCompanyId) {
       setCandidates([]);
       setShortlists([]);
       setOpportunities([]);
       return;
     }
 
-    const companyId = company.id || user.companyId || user.uid;
-    const unsubCand = dataService.subscribeCandidates(setCandidates);
-    const unsubShort = dataService.subscribeShortlists(companyId, setShortlists);
+    let active = true;
+    const companyId = resolvedApprovedCompanyId;
+    const unsubCand = dataService.subscribeCandidates((list) => {
+      if (active) setCandidates(list);
+    });
+    const unsubShort = dataService.subscribeShortlists(companyId, (list) => {
+      if (active) setShortlists(list);
+    });
     const unsubOpp = dataService.subscribeOpportunities((all) => {
-      setOpportunities(all.filter((o) => o.companyId === companyId));
+      if (active) setOpportunities(all.filter((o) => o.companyId === companyId));
     });
 
     return () => {
+      active = false;
       unsubCand();
       unsubShort();
       unsubOpp();
     };
-  }, [user?.uid, user?.companyId, company?.id, isApprovedCompany]);
+  }, [user?.uid, resolvedApprovedCompanyId, isApprovedCompany]);
 
   const beginResubmission = (existing: CompanyProfile) => {
     setCompName(existing.name || '');

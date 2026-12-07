@@ -117,6 +117,7 @@ export type ClassifiedDbErrorCode =
   | 'network-error'
   | 'client-timeout'
   | 'already-approved'
+  | 'internal-assertion'
   | 'unknown';
 
 export function classifyFirestoreError(err: any): {
@@ -127,6 +128,15 @@ export function classifyFirestoreError(err: any): {
   const rawMsg = String(err?.message || err || 'Unknown database error');
   const lowerMsg = rawMsg.toLowerCase();
 
+  if (
+    lowerMsg.includes('internal assertion failed') ||
+    lowerMsg.includes('unexpected state (id:')
+  ) {
+    return {
+      code: 'internal-assertion',
+      message: `Firestore SDK internal state assertion (${rawMsg}). Please refresh and retry.`,
+    };
+  }
   if (rawCode === 'already-approved') {
     return { code: 'already-approved', message: rawMsg };
   }
@@ -967,12 +977,30 @@ const INTERVIEW_QUESTIONS_SEED: InterviewQuestionItem[] = [
   }
 ];
 
+type SharedFsSubscriber = {
+  onNext: (snap: any) => void;
+  onError?: (err: any) => void;
+};
+
+type SharedFsEntry = {
+  key: string;
+  subscribers: Set<SharedFsSubscriber>;
+  unsubFs: (() => void) | null;
+  pendingCleanupTimer: ReturnType<typeof setTimeout> | null;
+  starting: boolean;
+  lastSnap: any;
+  hasLastSnap: boolean;
+  generation: number;
+};
+
 class DataService {
   private localPrefix = 'virintern_data_';
   private eventBus = new Map<string, Set<(data: any) => void>>();
   private broadcastChannel: BroadcastChannel | null = null;
   private sseSource: EventSource | null = null;
   private sseActive = false;
+  private sharedFsListeners = new Map<string, SharedFsEntry>();
+  private inFlightCompanySaves = new Map<string, Promise<CompanyProfile>>();
 
   constructor() {
     this.purgeLegacyTestCaches();
@@ -1202,10 +1230,173 @@ class DataService {
     };
   }
 
+  // Ref-counted shared Firestore listener registry to avoid duplicate Watch targets and StrictMode teardown races
+  private disposeAllSharedFirestoreListeners(): void {
+    for (const [key, entry] of this.sharedFsListeners.entries()) {
+      entry.generation += 1;
+      if (entry.pendingCleanupTimer) {
+        clearTimeout(entry.pendingCleanupTimer);
+        entry.pendingCleanupTimer = null;
+      }
+      if (entry.unsubFs) {
+        try {
+          entry.unsubFs();
+        } catch {}
+        entry.unsubFs = null;
+      }
+      entry.subscribers.clear();
+      entry.hasLastSnap = false;
+      entry.lastSnap = null;
+      this.sharedFsListeners.delete(key);
+    }
+  }
+
+  private subscribeSharedFirestore<TSnap = any>(
+    key: string,
+    createTarget: () => any,
+    onNext: (snap: TSnap) => void,
+    onError?: (err: any) => void,
+    options?: { requireAvailabilityCheck?: boolean }
+  ): () => void {
+    let entry = this.sharedFsListeners.get(key);
+    if (!entry) {
+      entry = {
+        key,
+        subscribers: new Set<SharedFsSubscriber>(),
+        unsubFs: null,
+        pendingCleanupTimer: null,
+        starting: false,
+        lastSnap: null,
+        hasLastSnap: false,
+        generation: 0,
+      };
+      this.sharedFsListeners.set(key, entry);
+    }
+
+    if (entry.pendingCleanupTimer) {
+      clearTimeout(entry.pendingCleanupTimer);
+      entry.pendingCleanupTimer = null;
+    }
+
+    const subscriber: SharedFsSubscriber = { onNext, onError };
+    entry.subscribers.add(subscriber);
+
+    let removed = false;
+
+    if (entry.hasLastSnap) {
+      Promise.resolve().then(() => {
+        if (!removed && entry?.subscribers.has(subscriber)) {
+          try {
+            subscriber.onNext(entry.lastSnap);
+          } catch {}
+        }
+      });
+    }
+
+    if (!entry.unsubFs && !entry.starting) {
+      entry.starting = true;
+      const startGen = entry.generation;
+
+      (async () => {
+        try {
+          const authReady = await canQueryFirestoreWithAuth();
+          if (!authReady) return;
+          if (options?.requireAvailabilityCheck) {
+            const availability = await checkFirestoreServiceAvailability();
+            if (!availability.available) return;
+          }
+
+          if (
+            this.sharedFsListeners.get(key) !== entry ||
+            entry.generation !== startGen ||
+            entry.subscribers.size === 0 ||
+            entry.unsubFs
+          ) {
+            return;
+          }
+
+          const target = createTarget();
+          if (!target) return;
+
+          const handleSnapshot = (snap: any) => {
+            if (this.sharedFsListeners.get(key) !== entry || entry.generation !== startGen) {
+              return;
+            }
+            entry.lastSnap = snap;
+            entry.hasLastSnap = true;
+            for (const sub of Array.from(entry.subscribers)) {
+              try {
+                sub.onNext(snap);
+              } catch (cbErr) {
+                console.warn(`[FS] Listener callback warning (${key}):`, cbErr);
+              }
+            }
+          };
+
+          const handleError = (err: any) => {
+            if (this.sharedFsListeners.get(key) !== entry || entry.generation !== startGen) {
+              return;
+            }
+            for (const sub of Array.from(entry.subscribers)) {
+              try {
+                sub.onError?.(err);
+              } catch {}
+            }
+          };
+
+          entry.unsubFs = onSnapshot(target, handleSnapshot, handleError);
+        } catch (err) {
+          for (const sub of Array.from(entry.subscribers)) {
+            try {
+              sub.onError?.(err);
+            } catch {}
+          }
+        } finally {
+          if (this.sharedFsListeners.get(key) === entry) {
+            entry.starting = false;
+            if (entry.subscribers.size === 0 && !entry.unsubFs && !entry.pendingCleanupTimer) {
+              this.sharedFsListeners.delete(key);
+            }
+          }
+        }
+      })();
+    }
+
+    return () => {
+      if (removed) return;
+      removed = true;
+      const currentEntry = this.sharedFsListeners.get(key);
+      if (!currentEntry) return;
+      currentEntry.subscribers.delete(subscriber);
+
+      if (currentEntry.subscribers.size === 0 && !currentEntry.pendingCleanupTimer) {
+        const cleanupGen = currentEntry.generation;
+        currentEntry.pendingCleanupTimer = setTimeout(() => {
+          const latest = this.sharedFsListeners.get(key);
+          if (!latest || latest !== currentEntry || latest.generation !== cleanupGen) return;
+          latest.pendingCleanupTimer = null;
+          if (latest.subscribers.size > 0) return;
+
+          latest.generation += 1;
+          if (latest.unsubFs) {
+            try {
+              latest.unsubFs();
+            } catch {}
+            latest.unsubFs = null;
+          }
+          latest.hasLastSnap = false;
+          latest.lastSnap = null;
+          this.sharedFsListeners.delete(key);
+        }, 150);
+      }
+    };
+  }
+
   // In-memory persistent cache to guarantee zero data loss and prevent localStorage quota drops
   private memoryStore = new Map<string, any>();
 
   public clearSession(): void {
+    this.disposeAllSharedFirestoreListeners();
     // Clear user-specific keys while preserving global configuration
     const preservePrefixes = ['domains', 'projects', 'package', 'package_benefits', 'system_settings'];
     for (const key of Array.from(this.memoryStore.keys())) {
@@ -1406,34 +1597,31 @@ class DataService {
   public subscribeDomains(callback: (domains: DomainItem[]) => void): () => void {
     callback(this.getLocal<DomainItem[]>('domains', DEFAULT_DOMAINS));
 
+    let disposed = false;
     const unsubLocal = this.on('domains', (data) => {
-      callback(data);
+      if (!disposed) callback(data);
     });
 
-    let disposed = false;
-    let unsubFirestore: (() => void) | null = null;
-    canQueryFirestoreWithAuth()
-      .then((ready) => {
-        if (disposed || !ready) return;
-        try {
-          unsubFirestore = onSnapshot(collection(db, 'domains'), (snap) => {
-            if (!disposed && !snap.empty) {
-              const list: DomainItem[] = [];
-              snap.forEach(d => list.push(d.data() as DomainItem));
-              this.setLocal('domains', list);
-              callback(list);
-            }
-          }, (err) => {
-            console.warn('Firestore domains subscription fallback:', err.message);
-          });
-        } catch {}
-      })
-      .catch(() => {});
+    const unsubFirestore = this.subscribeSharedFirestore(
+      'domains_all',
+      () => collection(db, 'domains'),
+      (snap) => {
+        if (!disposed && !snap.empty) {
+          const list: DomainItem[] = [];
+          snap.forEach((d: any) => list.push(d.data() as DomainItem));
+          this.setLocal('domains', list);
+          callback(list);
+        }
+      },
+      (err) => {
+        console.warn('Firestore domains subscription fallback:', err?.message || err);
+      }
+    );
 
     return () => {
       disposed = true;
       unsubLocal();
-      if (unsubFirestore) unsubFirestore();
+      unsubFirestore();
     };
   }
 
@@ -1512,34 +1700,31 @@ class DataService {
     };
     callback(getFiltered());
 
+    let disposed = false;
     const unsubLocal = this.on('projects', () => {
-      callback(getFiltered());
+      if (!disposed) callback(getFiltered());
     });
 
-    let disposed = false;
-    let unsubFirestore: (() => void) | null = null;
-    canQueryFirestoreWithAuth()
-      .then((ready) => {
-        if (disposed || !ready) return;
-        try {
-          unsubFirestore = onSnapshot(collection(db, 'projects'), (snap) => {
-            if (!disposed && !snap.empty && (!domainId || !userId)) {
-              const list: ProjectTask[] = [];
-              snap.forEach(d => list.push(d.data() as ProjectTask));
-              this.setLocal('projects', list);
-              callback(domainId ? list.filter(p => p.domainId === domainId && p.isActive) : list);
-            }
-          }, (err) => {
-            console.warn('Firestore projects subscription fallback:', err.message);
-          });
-        } catch {}
-      })
-      .catch(() => {});
+    const unsubFirestore = this.subscribeSharedFirestore(
+      'projects_all',
+      () => collection(db, 'projects'),
+      (snap) => {
+        if (!disposed && !snap.empty && (!domainId || !userId)) {
+          const list: ProjectTask[] = [];
+          snap.forEach((d: any) => list.push(d.data() as ProjectTask));
+          this.setLocal('projects', list);
+          callback(domainId ? list.filter(p => p.domainId === domainId && p.isActive) : list);
+        }
+      },
+      (err) => {
+        console.warn('Firestore projects subscription fallback:', err?.message || err);
+      }
+    );
 
     return () => {
       disposed = true;
       unsubLocal();
-      if (unsubFirestore) unsubFirestore();
+      unsubFirestore();
     };
   }
 
@@ -1572,33 +1757,30 @@ class DataService {
   public subscribePackageConfig(callback: (pkg: PackageConfig) => void): () => void {
     callback(this.getLocal<PackageConfig>('package', DEFAULT_PACKAGE));
 
+    let disposed = false;
     const unsubLocal = this.on('package', (data) => {
-      callback(data);
+      if (!disposed) callback(data);
     });
 
-    let disposed = false;
-    let unsubFirestore: (() => void) | null = null;
-    canQueryFirestoreWithAuth()
-      .then((ready) => {
-        if (disposed || !ready) return;
-        try {
-          unsubFirestore = onSnapshot(doc(db, 'packages', DEFAULT_PACKAGE.id), (snap) => {
-            if (!disposed && snap.exists()) {
-              const fresh = snap.data() as PackageConfig;
-              this.setLocal('package', fresh);
-              callback(fresh);
-            }
-          }, (err) => {
-            console.warn('Firestore package subscription fallback:', err.message);
-          });
-        } catch {}
-      })
-      .catch(() => {});
+    const unsubFirestore = this.subscribeSharedFirestore(
+      `package_${DEFAULT_PACKAGE.id}`,
+      () => doc(db, 'packages', DEFAULT_PACKAGE.id),
+      (snap) => {
+        if (!disposed && snap.exists()) {
+          const fresh = snap.data() as PackageConfig;
+          this.setLocal('package', fresh);
+          callback(fresh);
+        }
+      },
+      (err) => {
+        console.warn('Firestore package subscription fallback:', err?.message || err);
+      }
+    );
 
     return () => {
       disposed = true;
       unsubLocal();
-      if (unsubFirestore) unsubFirestore();
+      unsubFirestore();
     };
   }
 
@@ -1634,35 +1816,32 @@ class DataService {
 
     callback(getFiltered());
 
+    let disposed = false;
     const unsubLocal = this.on('package_benefits', () => {
-      callback(getFiltered());
+      if (!disposed) callback(getFiltered());
     });
 
-    let disposed = false;
-    let unsubFirestore: (() => void) | null = null;
-    canQueryFirestoreWithAuth()
-      .then((ready) => {
-        if (disposed || !ready) return;
-        try {
-          unsubFirestore = onSnapshot(collection(db, 'packageBenefits'), (snap) => {
-            if (!disposed && !snap.empty) {
-              const fetched: PackageBenefit[] = [];
-              snap.forEach(d => fetched.push(d.data() as PackageBenefit));
-              fetched.sort((a, b) => a.order - b.order);
-              this.setLocal('package_benefits', fetched);
-              callback(onlyActive ? fetched.filter(b => b.isActive) : fetched);
-            }
-          }, (err) => {
-            console.warn('Firestore package benefits subscription fallback:', err.message);
-          });
-        } catch {}
-      })
-      .catch(() => {});
+    const unsubFirestore = this.subscribeSharedFirestore(
+      'package_benefits_all',
+      () => collection(db, 'packageBenefits'),
+      (snap) => {
+        if (!disposed && !snap.empty) {
+          const fetched: PackageBenefit[] = [];
+          snap.forEach((d: any) => fetched.push(d.data() as PackageBenefit));
+          fetched.sort((a, b) => a.order - b.order);
+          this.setLocal('package_benefits', fetched);
+          callback(onlyActive ? fetched.filter(b => b.isActive) : fetched);
+        }
+      },
+      (err) => {
+        console.warn('Firestore package benefits subscription fallback:', err?.message || err);
+      }
+    );
 
     return () => {
       disposed = true;
       unsubLocal();
-      if (unsubFirestore) unsubFirestore();
+      unsubFirestore();
     };
   }
 
@@ -1938,38 +2117,38 @@ class DataService {
       window.addEventListener('storage', handleStorage);
     }
 
-    let unsubFirestore: (() => void) | null = null;
-    try {
-      const intRef = safeDoc('internships', userId);
-      if (intRef) {
-        unsubFirestore = onSnapshot(intRef, (snap) => {
-          if (snap.exists()) {
-            const fresh = snap.data() as InternshipRecord;
-            const current = this.getLocal<InternshipRecord | null>(`internship_${userId}`, null);
-            const merged = this.mergeInternship(current, fresh);
-            this.setLocal(`internship_${userId}`, merged);
-            if (merged.domainId) {
-              this.setLocal(`internship_${userId}_${merged.domainId}`, merged);
-            }
-            callback(merged);
-          } else {
-            const stillLocal = this.getLocal<InternshipRecord | null>(`internship_${userId}`, null);
-            if (stillLocal) callback(stillLocal);
+    let disposed = false;
+    const unsubFirestore = this.subscribeSharedFirestore(
+      `internship_doc:${userId}`,
+      () => safeDoc('internships', userId),
+      (snap) => {
+        if (disposed) return;
+        if (snap.exists()) {
+          const fresh = snap.data() as InternshipRecord;
+          const current = this.getLocal<InternshipRecord | null>(`internship_${userId}`, null);
+          const merged = this.mergeInternship(current, fresh);
+          this.setLocal(`internship_${userId}`, merged);
+          if (merged.domainId) {
+            this.setLocal(`internship_${userId}_${merged.domainId}`, merged);
           }
-        }, (err) => {
-          console.warn('Firestore internship subscription fallback:', err.message);
-        });
+          callback(merged);
+        } else {
+          const stillLocal = this.getLocal<InternshipRecord | null>(`internship_${userId}`, null);
+          if (stillLocal) callback(stillLocal);
+        }
+      },
+      (err) => {
+        console.warn('Firestore internship subscription fallback:', err?.message || err);
       }
-    } catch (e) {
-      // offline/fallback
-    }
+    );
 
     return () => {
+      disposed = true;
       unsubLocal();
       if (typeof window !== 'undefined') {
         window.removeEventListener('storage', handleStorage);
       }
-      if (unsubFirestore) unsubFirestore();
+      unsubFirestore();
     };
   }
 
@@ -2836,14 +3015,16 @@ class DataService {
     };
     refresh();
 
-    let unsubFirestore: (() => void) | null = null;
-    try {
-      const ref = collection(db, 'evaluations');
-      const q = userId ? query(ref, where('userId', '==', userId)) : ref;
-      unsubFirestore = onSnapshot(q, () => {
+    const unsubFirestore = this.subscribeSharedFirestore(
+      userId ? `evaluations_user:${userId}` : 'evaluations_all',
+      () => {
+        const ref = collection(db, 'evaluations');
+        return userId ? query(ref, where('userId', '==', userId)) : ref;
+      },
+      () => {
         if (!disposed) refresh();
-      }, () => {});
-    } catch {}
+      }
+    );
 
     const unsubVer = this.on('submission_verified', refresh);
     const unsubUpd = this.on('submission_updated', refresh);
@@ -2851,7 +3032,7 @@ class DataService {
       disposed = true;
       unsubVer();
       unsubUpd();
-      if (unsubFirestore) unsubFirestore();
+      unsubFirestore();
     };
   }
 
@@ -3095,17 +3276,13 @@ class DataService {
 
     refresh();
 
-    let unsubFsLb: (() => void) | null = null;
-    canQueryFirestoreWithAuth()
-      .then((ready) => {
-        if (disposed || !ready) return;
-        try {
-          unsubFsLb = onSnapshot(collection(db, 'leaderboard'), () => {
-            if (!disposed) refresh();
-          }, () => {});
-        } catch {}
-      })
-      .catch(() => {});
+    const unsubFsLb = this.subscribeSharedFirestore(
+      'leaderboard_all',
+      () => collection(db, 'leaderboard'),
+      () => {
+        if (!disposed) refresh();
+      }
+    );
 
     const unsubLb = this.on('leaderboard_updated', refresh);
     const unsubVer = this.on('submission_verified', refresh);
@@ -3124,7 +3301,7 @@ class DataService {
       disposed = true;
       if (refreshTimer) clearTimeout(refreshTimer);
       clearInterval(pollInterval);
-      if (unsubFsLb) unsubFsLb();
+      unsubFsLb();
       unsubLb();
       unsubVer();
       unsubSub();
@@ -3302,17 +3479,15 @@ class DataService {
     };
     refresh();
 
-    let unsubFirestore: (() => void) | null = null;
-    checkFirestoreServiceAvailability()
-      .then((availability) => {
-        if (disposed || !availability.available) return;
-        try {
-          unsubFirestore = onSnapshot(collection(db, 'auditLogs'), () => {
-            if (!disposed) refresh();
-          }, () => {});
-        } catch {}
-      })
-      .catch(() => {});
+    const unsubFirestore = this.subscribeSharedFirestore(
+      'audit_logs_all',
+      () => collection(db, 'auditLogs'),
+      () => {
+        if (!disposed) refresh();
+      },
+      undefined,
+      { requireAvailabilityCheck: true }
+    );
 
     const unsubEvent = this.on('audit_logs', (logs) => {
       if (!disposed && Array.isArray(logs)) callback(logs);
@@ -3321,7 +3496,7 @@ class DataService {
     return () => {
       disposed = true;
       unsubEvent();
-      if (unsubFirestore) unsubFirestore();
+      unsubFirestore();
     };
   }
 
@@ -3349,54 +3524,49 @@ class DataService {
 
     syncAll();
 
-    // Real-time Firestore listener when Cloud Firestore API is available
-    let unsubFirestore: (() => void) | null = null;
-    checkFirestoreServiceAvailability()
-      .then((availability) => {
-        if (disposed || !availability.available) return;
-        try {
-          const subCollection = collection(db, 'submissions');
-          const q = userId ? query(subCollection, where('userId', '==', userId)) : subCollection;
-          unsubFirestore = onSnapshot(
-            q,
-            (snap) => {
-              if (disposed) return;
-              const fsSubs: TaskSubmission[] = [];
-              snap.forEach((d) => fsSubs.push(this.normalizeSubmission(d.data(), d.id)));
-              if (!userId && typeof window !== 'undefined') {
-                window.dispatchEvent(new CustomEvent('virintern_submissions_loaded'));
-              }
-              lastFirestoreSubs = fsSubs;
-              const localSubs = getFiltered();
-              const merged = this.mergeSubmissionsList(localSubs, fsSubs);
-              const channelKey = userId ? `submissions_${userId}` : 'submissions';
-              this.setLocal(channelKey, merged);
-              callback(merged);
-            },
-            (err) => {
-              const classified = classifyFirestoreError(err);
-              console.warn(
-                'Firestore submissions listener fallback:',
-                classified.code,
-                classified.message
-              );
-              if (!userId && typeof window !== 'undefined' && classified.code !== 'service-disabled') {
-                window.dispatchEvent(
-                  new CustomEvent('virintern_submissions_load_error', {
-                    detail: {
-                      operation: 'onSnapshot',
-                      path: 'submissions',
-                      code: classified.code,
-                      message: classified.message,
-                    },
-                  })
-                );
-              }
-            }
+    // Shared real-time Firestore listener when Cloud Firestore API is available
+    const unsubFirestore = this.subscribeSharedFirestore(
+      userId ? `submissions_user:${userId}` : 'submissions_all',
+      () => {
+        const subCollection = collection(db, 'submissions');
+        return userId ? query(subCollection, where('userId', '==', userId)) : subCollection;
+      },
+      (snap) => {
+        if (disposed) return;
+        const fsSubs: TaskSubmission[] = [];
+        snap.forEach((d: any) => fsSubs.push(this.normalizeSubmission(d.data(), d.id)));
+        if (!userId && typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('virintern_submissions_loaded'));
+        }
+        lastFirestoreSubs = fsSubs;
+        const localSubs = getFiltered();
+        const merged = this.mergeSubmissionsList(localSubs, fsSubs);
+        const channelKey = userId ? `submissions_${userId}` : 'submissions';
+        this.setLocal(channelKey, merged);
+        callback(merged);
+      },
+      (err) => {
+        const classified = classifyFirestoreError(err);
+        console.warn(
+          'Firestore submissions listener fallback:',
+          classified.code,
+          classified.message
+        );
+        if (!userId && typeof window !== 'undefined' && classified.code !== 'service-disabled') {
+          window.dispatchEvent(
+            new CustomEvent('virintern_submissions_load_error', {
+              detail: {
+                operation: 'onSnapshot',
+                path: 'submissions',
+                code: classified.code,
+                message: classified.message,
+              },
+            })
           );
-        } catch {}
-      })
-      .catch(() => {});
+        }
+      },
+      { requireAvailabilityCheck: true }
+    );
 
     const channel = userId ? `submissions_${userId}` : 'submissions';
     const unsubLocal = this.on(channel, (data) => {
@@ -3436,7 +3606,7 @@ class DataService {
     return () => {
       disposed = true;
       clearInterval(pollInterval);
-      if (unsubFirestore) unsubFirestore();
+      unsubFirestore();
       unsubLocal();
       unsubCreated();
       unsubUpdated();
@@ -3474,28 +3644,28 @@ class DataService {
   }
 
   public subscribeSettings(callback: (settings: SystemSettings) => void): () => void {
-    const unsubEvent = this.on('system_settings', callback);
-    this.getSettings().then(callback);
     let disposed = false;
-    let unsubFirestore: (() => void) | undefined;
-    canQueryFirestoreWithAuth()
-      .then((ready) => {
-        if (disposed || !ready) return;
-        try {
-          unsubFirestore = onSnapshot(doc(db, 'settings', 'global'), (snap) => {
-            if (!disposed && snap.exists()) {
-              const remote = snap.data() as SystemSettings;
-              this.setLocal('system_settings', remote);
-              callback(remote);
-            }
-          }, () => {});
-        } catch {}
-      })
-      .catch(() => {});
+    const unsubEvent = this.on('system_settings', (val) => {
+      if (!disposed) callback(val);
+    });
+    this.getSettings().then((val) => {
+      if (!disposed) callback(val);
+    });
+    const unsubFirestore = this.subscribeSharedFirestore(
+      'settings_global',
+      () => doc(db, 'settings', 'global'),
+      (snap) => {
+        if (!disposed && snap.exists()) {
+          const remote = snap.data() as SystemSettings;
+          this.setLocal('system_settings', remote);
+          callback(remote);
+        }
+      }
+    );
     return () => {
       disposed = true;
       unsubEvent();
-      if (unsubFirestore) unsubFirestore();
+      unsubFirestore();
     };
   }
 
@@ -4305,18 +4475,19 @@ class DataService {
     };
     callback(getFiltered());
 
+    let disposed = false;
     const unsubLocal = this.on(`notifications_${userId}`, (data) => {
-      callback(data);
+      if (!disposed) callback(data);
     });
 
-    let unsubFirestore: (() => void) | null = null;
-    try {
-      const notifsRef = collection(db, 'notifications');
-      const q = query(notifsRef, where('userId', '==', userId));
-      unsubFirestore = onSnapshot(q, (snap) => {
+    const unsubFirestore = this.subscribeSharedFirestore(
+      `notifications_user:${userId}`,
+      () => query(collection(db, 'notifications'), where('userId', '==', userId)),
+      (snap) => {
+        if (disposed) return;
         if (!snap.empty) {
           const list: AppNotification[] = [];
-          snap.forEach(d => list.push(d.data() as AppNotification));
+          snap.forEach((d: any) => list.push(d.data() as AppNotification));
           const localList = this.getLocal<AppNotification[]>('notifications', []);
           const mergedMap = new Map<string, AppNotification>();
           localList.filter(n => n.userId === userId).forEach(n => mergedMap.set(n.id, n));
@@ -4324,22 +4495,21 @@ class DataService {
           const merged = Array.from(mergedMap.values()).sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
           callback(merged);
         } else {
-          // If Firestore is empty, do not blow away local notifications!
           const localList = getFiltered();
           if (localList.length > 0) {
             callback(localList);
           }
         }
-      }, (err) => {
-        console.warn('Firestore notifications subscription fallback:', err.message);
-      });
-    } catch (e) {
-      // fallback
-    }
+      },
+      (err) => {
+        console.warn('Firestore notifications subscription fallback:', err?.message || err);
+      }
+    );
 
     return () => {
+      disposed = true;
       unsubLocal();
-      if (unsubFirestore) unsubFirestore();
+      unsubFirestore();
     };
   }
 
@@ -4499,31 +4669,31 @@ class DataService {
     const cached = this.getLocal<UserProfile | null>(`user_${uid}`, null);
     if (cached) callback(cached);
 
+    let disposed = false;
     const unsubLocal = this.on(`user_${uid}`, (data) => {
-      callback(data);
+      if (!disposed) callback(data);
     });
 
-    let unsubFirestore: (() => void) | null = null;
-    try {
-      const userRef = safeDoc('users', uid);
-      if (userRef) {
-        unsubFirestore = onSnapshot(userRef, (snap) => {
-          if (snap.exists()) {
-            const fresh = snap.data() as UserProfile;
-            this.setLocal(`user_${uid}`, fresh);
-            callback(fresh);
-          }
-        }, (err) => {
-          console.warn('Firestore user profile subscription fallback:', err.message);
-        });
+    const unsubFirestore = this.subscribeSharedFirestore(
+      `user_doc:${uid}`,
+      () => safeDoc('users', uid),
+      (snap) => {
+        if (disposed) return;
+        if (snap.exists()) {
+          const fresh = snap.data() as UserProfile;
+          this.setLocal(`user_${uid}`, fresh);
+          callback(fresh);
+        }
+      },
+      (err) => {
+        console.warn('Firestore user profile subscription fallback:', err?.message || err);
       }
-    } catch (e) {
-      // fallback
-    }
+    );
 
     return () => {
+      disposed = true;
       unsubLocal();
-      if (unsubFirestore) unsubFirestore();
+      unsubFirestore();
     };
   }
 
@@ -4539,13 +4709,14 @@ class DataService {
     };
     syncUsers();
 
-    // Live Firestore listener on users collection so new intern signups appear instantly in Admin Portal
-    let unsubFirestore: (() => void) | null = null;
-    try {
-      unsubFirestore = onSnapshot(collection(db, 'users'), (snap) => {
+    // Shared real-time Firestore listener on users collection for Admin Portal
+    const unsubFirestore = this.subscribeSharedFirestore(
+      'users_all',
+      () => collection(db, 'users'),
+      (snap) => {
         if (disposed) return;
         const fsUsers: UserProfile[] = [];
-        snap.forEach(d => {
+        snap.forEach((d: any) => {
           const data = d.data() as UserProfile;
           if (data) fsUsers.push({ ...data, uid: data.uid || d.id });
         });
@@ -4561,8 +4732,8 @@ class DataService {
             body: JSON.stringify({ users: fsUsers })
           }).catch(() => {});
         }
-      }, () => {});
-    } catch {}
+      }
+    );
 
     const unsubLocal = this.on('all_users', (data) => {
       if (!disposed) callback(data);
@@ -4573,7 +4744,7 @@ class DataService {
     return () => {
       disposed = true;
       clearInterval(pollInterval);
-      if (unsubFirestore) unsubFirestore();
+      unsubFirestore();
       unsubLocal();
       unsubUserUpdated();
     };
@@ -4798,40 +4969,36 @@ class DataService {
   ): () => void {
     if (!uid || typeof uid !== 'string' || !uid.trim()) return () => {};
 
-    let unsubFirestore: (() => void) | null = null;
-    try {
-      const ref = safeDoc('adminUsers', uid);
-      if (ref) {
-        unsubFirestore = onSnapshot(
-          ref,
-          (snap) => {
-            if (!snap.exists()) {
-              callback(null);
-              return;
-            }
-            const data = snap.data() as AdminUserRecord;
-            callback({
-              ...data,
-              uid: data.uid || snap.id,
-              active: data.active === true || data.status === 'active',
-              status: data.status || (data.active ? 'active' : 'inactive'),
-              permissions:
-                Array.isArray(data.permissions) && data.permissions.length > 0
-                  ? data.permissions
-                  : FULL_ADMIN_PERMISSIONS,
-            });
-          },
-          () => {
-            callback(null);
-          }
-        );
+    let disposed = false;
+    const unsubFirestore = this.subscribeSharedFirestore(
+      `admin_user:${uid}`,
+      () => safeDoc('adminUsers', uid),
+      (snap) => {
+        if (disposed) return;
+        if (!snap.exists()) {
+          callback(null);
+          return;
+        }
+        const data = snap.data() as AdminUserRecord;
+        callback({
+          ...data,
+          uid: data.uid || snap.id,
+          active: data.active === true || data.status === 'active',
+          status: data.status || (data.active ? 'active' : 'inactive'),
+          permissions:
+            Array.isArray(data.permissions) && data.permissions.length > 0
+              ? data.permissions
+              : FULL_ADMIN_PERMISSIONS,
+        });
+      },
+      () => {
+        if (!disposed) callback(null);
       }
-    } catch {
-      callback(null);
-    }
+    );
 
     return () => {
-      if (unsubFirestore) unsubFirestore();
+      disposed = true;
+      unsubFirestore();
     };
   }
 
@@ -4901,32 +5068,36 @@ class DataService {
     };
     callback(getFiltered());
 
+    let disposed = false;
     const channel = studentId ? `assignments_${studentId}` : 'task_assignments';
     const unsubLocal = this.on(channel, (data) => {
-      callback(data);
+      if (!disposed) callback(data);
     });
 
-    let unsubFirestore: (() => void) | null = null;
-    try {
-      const ref = collection(db, 'assignments');
-      const q = studentId ? query(ref, where('studentId', '==', studentId)) : ref;
-      unsubFirestore = onSnapshot(q, (snap) => {
+    const unsubFirestore = this.subscribeSharedFirestore(
+      studentId ? `assignments_user:${studentId}` : 'assignments_all',
+      () => {
+        const ref = collection(db, 'assignments');
+        return studentId ? query(ref, where('studentId', '==', studentId)) : ref;
+      },
+      (snap) => {
+        if (disposed) return;
         const list: TaskAssignment[] = [];
-        snap.forEach(d => list.push(d.data() as TaskAssignment));
+        snap.forEach((d: any) => list.push(d.data() as TaskAssignment));
         if (list.length > 0) {
           if (!studentId) this.setLocal('task_assignments', list);
           callback(list);
         }
-      }, (err) => {
-        console.warn('Firestore assignments subscription fallback:', err.message);
-      });
-    } catch {
-      // fallback
-    }
+      },
+      (err) => {
+        console.warn('Firestore assignments subscription fallback:', err?.message || err);
+      }
+    );
 
     return () => {
+      disposed = true;
       unsubLocal();
-      if (unsubFirestore) unsubFirestore();
+      unsubFirestore();
     };
   }
 
@@ -5168,24 +5339,20 @@ class DataService {
       window.addEventListener('virintern_internship_updated', handleWindowEvent);
     }
 
-    let unsubFsLb: (() => void) | null = null;
-    canQueryFirestoreWithAuth()
-      .then((ready) => {
-        if (disposed || !ready) return;
-        try {
-          unsubFsLb = onSnapshot(collection(db, 'leaderboard'), () => {
-            if (!disposed) refresh();
-          }, () => {});
-        } catch {}
-      })
-      .catch(() => {});
+    const unsubFsLb = this.subscribeSharedFirestore(
+      'leaderboard_all',
+      () => collection(db, 'leaderboard'),
+      () => {
+        if (!disposed) refresh();
+      }
+    );
 
     const pollInterval = setInterval(refresh, 4000);
 
     return () => {
       disposed = true;
       clearInterval(pollInterval);
-      if (unsubFsLb) unsubFsLb();
+      unsubFsLb();
       unsubLb();
       unsubVer();
       unsubSub();
@@ -5281,15 +5448,25 @@ class DataService {
     return merged;
   }
 
-  public async getCompany(id: string): Promise<CompanyProfile | null> {
-    if (!id) return null;
+  private async _getCompanyWithFsStatus(id: string): Promise<{
+    company: CompanyProfile | null;
+    existsInFirestore: boolean;
+    firestoreStatus?: CompanyVerificationStatus;
+  }> {
+    if (!id) {
+      return { company: null, existsInFirestore: false };
+    }
     let resolved: CompanyProfile | null = this.getLocal<CompanyProfile | null>(`company_${id}`, null);
+    let existsInFirestore = false;
+    let firestoreStatus: CompanyVerificationStatus | undefined;
 
     try {
       if (await canQueryFirestoreWithAuth()) {
         const snap = await withTimeout(getDoc(doc(db, 'companies', id)), 5000);
         if (snap.exists()) {
+          existsInFirestore = true;
           const fsComp = { ...(snap.data() as CompanyProfile), id: snap.id };
+          firestoreStatus = fsComp.verificationStatus;
           const prevTime = Date.parse(resolved?.updatedAt || '') || 0;
           const fsTime = Date.parse(fsComp.updatedAt || '') || 0;
           if (!resolved || fsTime >= prevTime) {
@@ -5317,9 +5494,13 @@ class DataService {
 
     if (resolved) {
       this.setLocal(`company_${id}`, resolved);
-      return resolved;
     }
-    return null;
+    return { company: resolved, existsInFirestore, firestoreStatus };
+  }
+
+  public async getCompany(id: string): Promise<CompanyProfile | null> {
+    const res = await this._getCompanyWithFsStatus(id);
+    return res.company;
   }
 
   public subscribeCompany(
@@ -5328,6 +5509,11 @@ class DataService {
     onError?: (err: Error) => void
   ): () => void {
     this.ensureLiveEvents();
+    if (!id || typeof id !== 'string' || !id.trim()) {
+      callback(null);
+      return () => {};
+    }
+
     const cached = this.getLocal<CompanyProfile | null>(`company_${id}`, null);
     if (cached) callback(cached);
 
@@ -5344,38 +5530,33 @@ class DataService {
       if (!disposed) callback(c);
     });
 
-    let unsubFs: (() => void) | null = null;
-    canQueryFirestoreWithAuth()
-      .then((ready) => {
-        if (disposed || !ready) return;
-        unsubFs = onSnapshot(
-          doc(db, 'companies', id),
-          (snap) => {
-            if (disposed) return;
-            if (snap.exists()) {
-              const fsComp = { ...(snap.data() as CompanyProfile), id: snap.id };
-              this.setLocal(`company_${id}`, fsComp);
-              callback(fsComp);
-            } else {
-              callback(null);
-            }
-          },
-          (err) => {
-            if (!disposed && onError) {
-              const classified = classifyFirestoreError(err);
-              onError(
-                new Error(`Firestore company read (${classified.code}): ${classified.message}`)
-              );
-            }
-          }
-        );
-      })
-      .catch(() => {});
+    const unsubFs = this.subscribeSharedFirestore(
+      `company_doc:${id}`,
+      () => doc(db, 'companies', id),
+      (snap) => {
+        if (disposed) return;
+        if (snap.exists()) {
+          const fsComp = { ...(snap.data() as CompanyProfile), id: snap.id };
+          this.setLocal(`company_${id}`, fsComp);
+          callback(fsComp);
+        } else {
+          callback(null);
+        }
+      },
+      (err) => {
+        if (!disposed && onError) {
+          const classified = classifyFirestoreError(err);
+          onError(
+            new Error(`Firestore company read (${classified.code}): ${classified.message}`)
+          );
+        }
+      }
+    );
 
     return () => {
       disposed = true;
       unsubLocal();
-      if (unsubFs) unsubFs();
+      unsubFs();
     };
   }
 
@@ -5390,162 +5571,180 @@ class DataService {
       throw new Error('You must be signed in to register a company profile.');
     }
 
-    const existing = await this.getCompany(uid);
-    if (
-      existing &&
-      (existing.verificationStatus === 'pending' ||
-        existing.verificationStatus === 'pending_verification')
-    ) {
-      throw new Error(
-        'Your company verification request is already pending administrator review.'
-      );
-    }
-    if (existing && existing.verificationStatus === 'approved') {
-      throw new Error('Your company is already verified and approved.');
+    const inFlight = this.inFlightCompanySaves.get(uid);
+    if (inFlight) {
+      return inFlight;
     }
 
-    const now = new Date().toISOString();
-
-    const payload: CompanyProfile = {
-      id: uid,
-      userId: uid,
-      name: String(company.name || '').trim().slice(0, 200),
-      officialEmail: String(company.officialEmail || auth?.currentUser?.email || '')
-        .trim()
-        .toLowerCase()
-        .slice(0, 254),
-      contactPerson: String(company.contactPerson || '').trim().slice(0, 150),
-      contactPhone: company.contactPhone ? String(company.contactPhone).trim().slice(0, 32) : '',
-      designation: String(company.designation || '').trim().slice(0, 120),
-      website: String(company.website || '').trim().slice(0, 512),
-      industry: String(company.industry || 'Software & Technology').trim().slice(0, 120),
-      location: company.location ? String(company.location).trim().slice(0, 160) : '',
-      registrationNumber: company.registrationNumber
-        ? String(company.registrationNumber).trim().slice(0, 128)
-        : '',
-      companySize: company.companySize ? String(company.companySize).trim().slice(0, 64) : '',
-      description: String(company.description || '').trim().slice(0, 4000),
-      hiringRequirements: Array.isArray(company.hiringRequirements)
-        ? company.hiringRequirements.slice(0, 30)
-        : [],
-      preferredSkills: Array.isArray(company.preferredSkills)
-        ? company.preferredSkills.slice(0, 30)
-        : [],
-      ...(company.logoUrl ? { logoUrl: String(company.logoUrl).slice(0, 2048) } : {}),
-      ...(company.verificationDocumentUrl
-        ? { verificationDocumentUrl: String(company.verificationDocumentUrl).trim().slice(0, 2048) }
-        : {}),
-      verificationStatus: 'pending',
-      talentDiscoveryEnabled: false,
-      submittedAt: now,
-      createdAt: existing?.createdAt || company.createdAt || now,
-      updatedAt: now,
-    };
-
-    if (!payload.name || !payload.officialEmail) {
-      throw new Error('Company name and official email are required.');
-    }
-
-    let savedInFirestore = false;
-    let lastFsError: any = null;
-
-    if (await canQueryFirestoreWithAuth()) {
-      try {
-        const compRef = doc(db, 'companies', uid);
-        const existingFsSnap = await withTimeout(getDoc(compRef), 4000).catch(() => null);
-        const isFsResubmission = Boolean(
-          existingFsSnap?.exists() && existingFsSnap.data()?.verificationStatus === 'rejected'
+    const savePromise = (async (): Promise<CompanyProfile> => {
+      // Single lookup inspects both Firestore doc existence/status and backend store without double getDoc
+      const lookup = await this._getCompanyWithFsStatus(uid);
+      const existing = lookup.company;
+      if (
+        existing &&
+        (existing.verificationStatus === 'pending' ||
+          existing.verificationStatus === 'pending_verification')
+      ) {
+        throw new Error(
+          'Your company verification request is already pending administrator review.'
         );
-        if (isFsResubmission) {
-          // Resubmitting after rejection modifies only owner-allowed fields under firestore.rules
-          await withTimeout(
-            updateDoc(
-              compRef,
-              cleanFirestoreData({
-                name: payload.name,
-                officialEmail: payload.officialEmail,
-                contactPerson: payload.contactPerson,
-                contactPhone: payload.contactPhone,
-                designation: payload.designation,
-                website: payload.website,
-                industry: payload.industry,
-                location: payload.location,
-                registrationNumber: payload.registrationNumber,
-                companySize: payload.companySize,
-                description: payload.description,
-                hiringRequirements: payload.hiringRequirements,
-                preferredSkills: payload.preferredSkills,
-                ...(payload.verificationDocumentUrl
-                  ? { verificationDocumentUrl: payload.verificationDocumentUrl }
-                  : {}),
-                verificationStatus: 'pending',
-                talentDiscoveryEnabled: false,
-                submittedAt: now,
-                updatedAt: now,
-              })
-            ),
-            6000
+      }
+      if (existing && existing.verificationStatus === 'approved') {
+        throw new Error('Your company is already verified and approved.');
+      }
+
+      const now = new Date().toISOString();
+
+      const payload: CompanyProfile = {
+        id: uid,
+        userId: uid,
+        name: String(company.name || '').trim().slice(0, 200),
+        officialEmail: String(company.officialEmail || auth?.currentUser?.email || '')
+          .trim()
+          .toLowerCase()
+          .slice(0, 254),
+        contactPerson: String(company.contactPerson || '').trim().slice(0, 150),
+        contactPhone: company.contactPhone ? String(company.contactPhone).trim().slice(0, 32) : '',
+        designation: String(company.designation || '').trim().slice(0, 120),
+        website: String(company.website || '').trim().slice(0, 512),
+        industry: String(company.industry || 'Software & Technology').trim().slice(0, 120),
+        location: company.location ? String(company.location).trim().slice(0, 160) : '',
+        registrationNumber: company.registrationNumber
+          ? String(company.registrationNumber).trim().slice(0, 128)
+          : '',
+        companySize: company.companySize ? String(company.companySize).trim().slice(0, 64) : '',
+        description: String(company.description || '').trim().slice(0, 4000),
+        hiringRequirements: Array.isArray(company.hiringRequirements)
+          ? company.hiringRequirements.slice(0, 30)
+          : [],
+        preferredSkills: Array.isArray(company.preferredSkills)
+          ? company.preferredSkills.slice(0, 30)
+          : [],
+        ...(company.logoUrl ? { logoUrl: String(company.logoUrl).slice(0, 2048) } : {}),
+        ...(company.verificationDocumentUrl
+          ? { verificationDocumentUrl: String(company.verificationDocumentUrl).trim().slice(0, 2048) }
+          : {}),
+        verificationStatus: 'pending',
+        talentDiscoveryEnabled: false,
+        submittedAt: now,
+        createdAt: existing?.createdAt || company.createdAt || now,
+        updatedAt: now,
+      };
+
+      if (!payload.name || !payload.officialEmail) {
+        throw new Error('Company name and official email are required.');
+      }
+
+      let savedInFirestore = false;
+      let lastFsError: any = null;
+
+      if (await canQueryFirestoreWithAuth()) {
+        try {
+          const compRef = doc(db, 'companies', uid);
+          const isFsResubmission = Boolean(
+            lookup.existsInFirestore && lookup.firestoreStatus === 'rejected'
           );
-        } else {
-          // Fresh registration document creation (must omit admin-only fields for firestore.rules)
-          await withTimeout(setDoc(compRef, cleanFirestoreData(payload)), 6000);
+          if (isFsResubmission) {
+            // Resubmitting after rejection modifies only owner-allowed fields under firestore.rules
+            await withTimeout(
+              updateDoc(
+                compRef,
+                cleanFirestoreData({
+                  name: payload.name,
+                  officialEmail: payload.officialEmail,
+                  contactPerson: payload.contactPerson,
+                  contactPhone: payload.contactPhone,
+                  designation: payload.designation,
+                  website: payload.website,
+                  industry: payload.industry,
+                  location: payload.location,
+                  registrationNumber: payload.registrationNumber,
+                  companySize: payload.companySize,
+                  description: payload.description,
+                  hiringRequirements: payload.hiringRequirements,
+                  preferredSkills: payload.preferredSkills,
+                  ...(payload.verificationDocumentUrl
+                    ? { verificationDocumentUrl: payload.verificationDocumentUrl }
+                    : {}),
+                  verificationStatus: 'pending',
+                  talentDiscoveryEnabled: false,
+                  submittedAt: now,
+                  updatedAt: now,
+                })
+              ),
+              6000
+            );
+          } else {
+            // Fresh registration document creation (must omit admin-only fields for firestore.rules)
+            await withTimeout(setDoc(compRef, cleanFirestoreData(payload)), 6000);
+          }
+          savedInFirestore = true;
+
+          // Associate companyId on user doc only if not already set
+          const cachedUser = this.getLocal<UserProfile | null>(`user_${uid}`, null);
+          if (cachedUser?.companyId !== uid) {
+            await withTimeout(
+              updateDoc(doc(db, 'users', uid), {
+                companyId: uid,
+                updatedAt: now,
+              }),
+              4000
+            ).catch(() => {});
+          }
+        } catch (fsErr) {
+          lastFsError = fsErr;
+          const classified = classifyFirestoreError(fsErr);
+          console.error('[COMPANY] Firestore company save error:', {
+            path: `companies/${uid}`,
+            code: classified.code,
+            message: classified.message,
+          });
         }
-        savedInFirestore = true;
-
-        // Associate companyId on user doc cleanly
-        await withTimeout(
-          updateDoc(doc(db, 'users', uid), {
-            companyId: uid,
-            updatedAt: now,
-          }),
-          4000
-        ).catch(() => {});
-      } catch (fsErr) {
-        lastFsError = fsErr;
-        const classified = classifyFirestoreError(fsErr);
-        console.error('[COMPANY] Firestore company save error:', {
-          path: `companies/${uid}`,
-          code: classified.code,
-          message: classified.message,
-        });
       }
-    }
 
-    let serverSaved: CompanyProfile | null = null;
+      let serverSaved: CompanyProfile | null = null;
+      try {
+        const headers = await this.getAuthHeaders();
+        const res = await fetchWithTimeout(
+          '/api/companies/register',
+          {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(payload),
+          },
+          5000
+        );
+        if (res.ok) {
+          const data = await res.json().catch(() => ({}));
+          if (data?.company) serverSaved = data.company as CompanyProfile;
+        }
+      } catch {}
+
+      if (!savedInFirestore && !serverSaved) {
+        const classified = classifyFirestoreError(lastFsError);
+        throw new Error(
+          `Could not submit company verification (${classified.code}): ${classified.message}`
+        );
+      }
+
+      const finalRecord = serverSaved || payload;
+      this.setLocal(`company_${uid}`, finalRecord);
+      const all = this.mergeCompaniesList(
+        this.getLocal<CompanyProfile[]>('all_companies', []),
+        [finalRecord]
+      );
+      this.setLocal('all_companies', all);
+      this.emit('all_companies', all);
+      this.emit(`company_${uid}`, finalRecord);
+      return finalRecord;
+    })();
+
+    this.inFlightCompanySaves.set(uid, savePromise);
     try {
-      const headers = await this.getAuthHeaders();
-      const res = await fetchWithTimeout(
-        '/api/companies/register',
-        {
-          method: 'POST',
-          headers,
-          body: JSON.stringify(payload),
-        },
-        5000
-      );
-      if (res.ok) {
-        const data = await res.json().catch(() => ({}));
-        if (data?.company) serverSaved = data.company as CompanyProfile;
-      }
-    } catch {}
-
-    if (!savedInFirestore && !serverSaved) {
-      const classified = classifyFirestoreError(lastFsError);
-      throw new Error(
-        `Could not submit company verification (${classified.code}): ${classified.message}`
-      );
+      return await savePromise;
+    } finally {
+      this.inFlightCompanySaves.delete(uid);
     }
-
-    const finalRecord = serverSaved || payload;
-    this.setLocal(`company_${uid}`, finalRecord);
-    const all = this.mergeCompaniesList(
-      this.getLocal<CompanyProfile[]>('all_companies', []),
-      [finalRecord]
-    );
-    this.setLocal('all_companies', all);
-    this.emit('all_companies', all);
-    this.emit(`company_${uid}`, finalRecord);
-    return finalRecord;
   }
 
   public async updateCompany(id: string, updates: Partial<CompanyProfile>): Promise<CompanyProfile> {
@@ -5761,61 +5960,62 @@ class DataService {
       if (!disposed) callback(list, { fromFirestore: false });
     });
 
-    let unsubFs: (() => void) | null = null;
-    canQueryFirestoreWithAuth()
-      .then((ready) => {
-        if (disposed || !ready) return;
-        const adminCaller =
+    const adminCaller =
+      forceAdmin || isAuthorizedAdmin(auth?.currentUser?.uid, auth?.currentUser?.email);
+    const currentUid = auth?.currentUser?.uid || '';
+    const sharedKey = adminCaller
+      ? 'companies_all_admin'
+      : `companies_user:${currentUid || 'anonymous'}`;
+
+    const unsubFs = this.subscribeSharedFirestore(
+      sharedKey,
+      () => {
+        const isAdminNow =
           forceAdmin || isAuthorizedAdmin(auth?.currentUser?.uid, auth?.currentUser?.email);
-        const fsQuery = adminCaller
-          ? collection(db, 'companies')
-          : auth?.currentUser?.uid
-          ? query(collection(db, 'companies'), where('userId', '==', auth.currentUser.uid))
-          : null;
-        if (!fsQuery) return;
+        if (isAdminNow) return collection(db, 'companies');
+        if (auth?.currentUser?.uid) {
+          return query(collection(db, 'companies'), where('userId', '==', auth.currentUser.uid));
+        }
+        return null;
+      },
+      (snap) => {
+        if (disposed) return;
+        const fsCompanies: CompanyProfile[] = [];
+        snap.forEach((d: any) => {
+          const c = d.data() as CompanyProfile;
+          if (c) fsCompanies.push({ ...c, id: c.id || d.id });
+        });
+        const cached = this.getLocal<CompanyProfile[]>('all_companies', []);
+        const merged = this.mergeCompaniesList(cached, fsCompanies);
+        this.setLocal('all_companies', merged);
+        callback(merged, { fromFirestore: true });
 
-        unsubFs = onSnapshot(
-          fsQuery,
-          (snap) => {
-            if (disposed) return;
-            const fsCompanies: CompanyProfile[] = [];
-            snap.forEach((d) => {
-              const c = d.data() as CompanyProfile;
-              if (c) fsCompanies.push({ ...c, id: c.id || d.id });
-            });
-            const cached = this.getLocal<CompanyProfile[]>('all_companies', []);
-            const merged = this.mergeCompaniesList(cached, fsCompanies);
-            this.setLocal('all_companies', merged);
-            callback(merged, { fromFirestore: true });
-
-            if (adminCaller && fsCompanies.length > 0) {
-              this.getAuthHeaders()
-                .then((headers) =>
-                  fetch('/api/companies/sync', {
-                    method: 'POST',
-                    headers,
-                    body: JSON.stringify({ companies: fsCompanies }),
-                  })
-                )
-                .catch(() => {});
-            }
-          },
-          (err) => {
-            if (!disposed && onError) {
-              const classified = classifyFirestoreError(err);
-              onError(
-                new Error(`Firestore companies listener (${classified.code}): ${classified.message}`)
-              );
-            }
-          }
-        );
-      })
-      .catch(() => {});
+        if (adminCaller && fsCompanies.length > 0) {
+          this.getAuthHeaders()
+            .then((headers) =>
+              fetch('/api/companies/sync', {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({ companies: fsCompanies }),
+              })
+            )
+            .catch(() => {});
+        }
+      },
+      (err) => {
+        if (!disposed && onError) {
+          const classified = classifyFirestoreError(err);
+          onError(
+            new Error(`Firestore companies listener (${classified.code}): ${classified.message}`)
+          );
+        }
+      }
+    );
 
     return () => {
       disposed = true;
       unsubLocal();
-      if (unsubFs) unsubFs();
+      unsubFs();
     };
   }
 
@@ -6242,44 +6442,47 @@ class DataService {
     callback(filterList(this.getLocal<PaidProduct[]>('paid_products', [this.getDefaultSeedProduct()])));
     this.getPaidProducts(includeAll).then((list) => callback(list)).catch(() => {});
 
-    const unsubLocal = this.on('paid_products', (list) => callback(filterList(list)));
+    let disposed = false;
+    const unsubLocal = this.on('paid_products', (list) => {
+      if (!disposed) callback(filterList(list));
+    });
     const unsubRefresh = this.on('paid_products_refresh', () => {
-      this.getPaidProducts(includeAll).then(callback).catch(() => {});
+      this.getPaidProducts(includeAll).then((list) => {
+        if (!disposed) callback(list);
+      }).catch(() => {});
     });
 
-    let disposed = false;
-    let unsubFs: (() => void) | null = null;
-    canQueryFirestoreWithAuth()
-      .then((ready) => {
-        if (disposed || !ready) return;
-        const adminCaller = includeAll && isAuthorizedAdmin(auth.currentUser?.uid, auth.currentUser?.email);
-        const q = adminCaller
+    const adminCaller =
+      includeAll && isAuthorizedAdmin(auth?.currentUser?.uid, auth?.currentUser?.email);
+    const unsubFs = this.subscribeSharedFirestore(
+      adminCaller ? 'paid_products_all' : 'paid_products_public',
+      () =>
+        adminCaller
           ? collection(db, 'paidProducts')
-          : query(collection(db, 'paidProducts'), where('isActive', '==', true), where('isVisible', '==', true));
-        unsubFs = onSnapshot(
-          q,
-          (snap) => {
-            if (disposed || snap.empty) return;
-            const fsItems: PaidProduct[] = [];
-            snap.forEach((d) => fsItems.push(d.data() as PaidProduct));
-            const existing = this.getLocal<PaidProduct[]>('paid_products', []);
-            const map = new Map<string, PaidProduct>();
-            existing.forEach((p) => map.set(p.id, p));
-            fsItems.forEach((p) => map.set(p.id, p));
-            const merged = Array.from(map.values()).filter((p) => !p.isDeleted);
-            this.setLocal('paid_products', merged);
-            callback(filterList(merged));
-          },
-          () => {}
-        );
-      })
-      .catch(() => {});
+          : query(
+              collection(db, 'paidProducts'),
+              where('isActive', '==', true),
+              where('isVisible', '==', true)
+            ),
+      (snap) => {
+        if (disposed || snap.empty) return;
+        const fsItems: PaidProduct[] = [];
+        snap.forEach((d: any) => fsItems.push(d.data() as PaidProduct));
+        const existing = this.getLocal<PaidProduct[]>('paid_products', []);
+        const map = new Map<string, PaidProduct>();
+        existing.forEach((p) => map.set(p.id, p));
+        fsItems.forEach((p) => map.set(p.id, p));
+        const merged = Array.from(map.values()).filter((p) => !p.isDeleted);
+        this.setLocal('paid_products', merged);
+        callback(filterList(merged));
+      }
+    );
 
     return () => {
       disposed = true;
       unsubLocal();
       unsubRefresh();
-      if (unsubFs) unsubFs();
+      unsubFs();
     };
   }
 
@@ -6454,41 +6657,40 @@ class DataService {
     callback(filterList(this.getLocal<OfferCoupon[]>('offers_list', [])));
     this.getOffers(includeAll).then((list) => callback(filterList(list))).catch(() => {});
 
-    const unsubLocal = this.on('offers_list', (list) => callback(filterList(list)));
+    let disposed = false;
+    const unsubLocal = this.on('offers_list', (list) => {
+      if (!disposed) callback(filterList(list));
+    });
     const unsubRefresh = this.on('offers_refresh', () => {
-      this.getOffers(includeAll).then((list) => callback(filterList(list))).catch(() => {});
+      this.getOffers(includeAll).then((list) => {
+        if (!disposed) callback(filterList(list));
+      }).catch(() => {});
     });
 
-    let disposed = false;
-    let unsubFs: (() => void) | null = null;
-    canQueryFirestoreWithAuth()
-      .then((ready) => {
-        if (disposed || !ready) return;
-        const adminCaller = includeAll && isAuthorizedAdmin(auth.currentUser?.uid, auth.currentUser?.email);
-        const q = adminCaller
+    const adminCaller =
+      includeAll && isAuthorizedAdmin(auth?.currentUser?.uid, auth?.currentUser?.email);
+    const unsubFs = this.subscribeSharedFirestore(
+      adminCaller ? 'offers_all' : 'offers_active',
+      () =>
+        adminCaller
           ? collection(db, 'offers')
-          : query(collection(db, 'offers'), where('isActive', '==', true));
-        unsubFs = onSnapshot(
-          q,
-          (snap) => {
-            if (disposed) return;
-            const list: OfferCoupon[] = [];
-            snap.forEach((d) => list.push(d.data() as OfferCoupon));
-            if (list.length > 0) {
-              this.setLocal('offers_list', list);
-              callback(filterList(list));
-            }
-          },
-          () => {}
-        );
-      })
-      .catch(() => {});
+          : query(collection(db, 'offers'), where('isActive', '==', true)),
+      (snap) => {
+        if (disposed) return;
+        const list: OfferCoupon[] = [];
+        snap.forEach((d: any) => list.push(d.data() as OfferCoupon));
+        if (list.length > 0) {
+          this.setLocal('offers_list', list);
+          callback(filterList(list));
+        }
+      }
+    );
 
     return () => {
       disposed = true;
       unsubLocal();
       unsubRefresh();
-      if (unsubFs) unsubFs();
+      unsubFs();
     };
   }
 
@@ -6682,49 +6884,52 @@ class DataService {
     callback(this.getLocal<PurchaseRecord[]>(cacheKey, []));
     this.getPurchases(scope, uid).then(callback).catch(() => {});
 
-    const unsubLocal = this.on(cacheKey, callback);
+    let disposed = false;
+    const unsubLocal = this.on(cacheKey, (list) => {
+      if (!disposed) callback(list);
+    });
     const unsubRefresh = this.on('purchases_refresh', () => {
-      this.getPurchases(scope, uid).then(callback).catch(() => {});
+      this.getPurchases(scope, uid).then((list) => {
+        if (!disposed) callback(list);
+      }).catch(() => {});
     });
 
-    let disposed = false;
-    let unsubFs: (() => void) | null = null;
-    canQueryFirestoreWithAuth()
-      .then((ready) => {
-        if (disposed || !ready) return;
-        const adminCaller = scope === 'all' && isAuthorizedAdmin(auth.currentUser?.uid, auth.currentUser?.email);
-        const q = adminCaller
+    const adminCaller =
+      scope === 'all' && isAuthorizedAdmin(auth?.currentUser?.uid, auth?.currentUser?.email);
+    const targetUid = uid || auth?.currentUser?.uid || '';
+    const unsubFs = this.subscribeSharedFirestore(
+      adminCaller ? 'purchases_all' : `purchases_user:${targetUid}`,
+      () =>
+        adminCaller
           ? collection(db, 'purchases')
-          : query(collection(db, 'purchases'), where('userId', '==', uid || auth.currentUser?.uid || ''));
-        unsubFs = onSnapshot(
-          q,
-          (snap) => {
-            if (disposed) return;
-            const map = new Map<string, PurchaseRecord>();
-            this.getLocal<PurchaseRecord[]>(cacheKey, []).forEach((p) => map.set(p.id, p));
-            snap.forEach((d) => {
-              const p = d.data() as PurchaseRecord;
-              const prev = map.get(p.id);
-              if (!prev || Date.parse(p.updatedAt || '') >= Date.parse(prev.updatedAt || '')) {
-                map.set(p.id, p);
-              }
-            });
-            const list = Array.from(map.values()).sort(
-              (a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || '')
-            );
-            this.setLocal(cacheKey, list);
-            callback(list);
-          },
-          () => {}
+          : query(
+              collection(db, 'purchases'),
+              where('userId', '==', uid || auth?.currentUser?.uid || '')
+            ),
+      (snap) => {
+        if (disposed) return;
+        const map = new Map<string, PurchaseRecord>();
+        this.getLocal<PurchaseRecord[]>(cacheKey, []).forEach((p) => map.set(p.id, p));
+        snap.forEach((d: any) => {
+          const p = d.data() as PurchaseRecord;
+          const prev = map.get(p.id);
+          if (!prev || Date.parse(p.updatedAt || '') >= Date.parse(prev.updatedAt || '')) {
+            map.set(p.id, p);
+          }
+        });
+        const list = Array.from(map.values()).sort(
+          (a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || '')
         );
-      })
-      .catch(() => {});
+        this.setLocal(cacheKey, list);
+        callback(list);
+      }
+    );
 
     return () => {
       disposed = true;
       unsubLocal();
       unsubRefresh();
-      if (unsubFs) unsubFs();
+      unsubFs();
     };
   }
 
