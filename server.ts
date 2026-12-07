@@ -4,6 +4,13 @@ import path from 'path';
 import { GoogleGenAI, Type } from '@google/genai';
 import dotenv from 'dotenv';
 import fs from 'fs';
+import crypto from 'crypto';
+import {
+  determineCashfreeOrderOutcome,
+  getCashfreeConfig,
+  sanitizeCustomerPhone,
+  verifyCashfreeWebhookSignature,
+} from './src/utils/cashfreeUtils.ts';
 
 dotenv.config();
 
@@ -11,7 +18,14 @@ const app = express();
 const port = parseInt(process.env.PORT || '3000', 10);
 const isProduction = process.env.NODE_ENV === 'production';
 
-app.use(express.json({ limit: '50mb' }));
+app.use(
+  express.json({
+    limit: '50mb',
+    verify: (req: any, _res, buf) => {
+      req.rawBody = buf.toString('utf8');
+    },
+  })
+);
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
 // Initialize Gemini client server-side lazily when needed
@@ -303,6 +317,144 @@ const certificatesStore: Map<string, any> = new Map(
   Object.entries(loadJsonFile<Record<string, any>>('certificates.json', {}))
 );
 
+// Dynamic Pricing, Paid Content, Offers & Purchases stores
+interface ServerPaidProduct {
+  id: string;
+  name: string;
+  description: string;
+  fullDetails: string;
+  category: string;
+  thumbnailUrl?: string;
+  originalPrice: number;
+  sellingPrice: number;
+  discountPercentage: number;
+  discountAmount?: number;
+  features: string[];
+  accessDuration: string;
+  currency: string;
+  isActive: boolean;
+  isVisible: boolean;
+  isFeatured: boolean;
+  isPopular?: boolean;
+  isRecommended?: boolean;
+  badgeLabel?: string;
+  limitedTimeOffer?: boolean;
+  offerStartDate?: string;
+  offerExpiryDate?: string;
+  displayOrder: number;
+  isDeleted?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface ServerOfferCoupon {
+  id: string;
+  title: string;
+  description?: string;
+  discountType: 'percentage' | 'fixed';
+  discountValue: number;
+  couponCode: string;
+  minPurchaseAmount: number;
+  maxDiscountAmount?: number;
+  usageLimit?: number;
+  usedCount: number;
+  validFrom: string;
+  validTo: string;
+  applicableProductIds: string[];
+  isActive: boolean;
+  isDeleted?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface ServerPurchaseRecord {
+  id: string;
+  orderId: string;
+  cfOrderId?: string;
+  paymentSessionId?: string;
+  transactionId?: string;
+  paymentGateway: 'cashfree' | 'admin_grant' | 'none';
+  gatewaySignature?: string;
+  userId: string;
+  userName: string;
+  userEmail: string;
+  productId: string;
+  productName: string;
+  productCategory: string;
+  accessDuration: string;
+  originalPrice: number;
+  sellingPriceAtPurchase: number;
+  offerId?: string;
+  couponCode?: string;
+  offerTitle?: string;
+  offerDiscount: number;
+  finalAmount: number;
+  currency: string;
+  status: 'pending' | 'successful' | 'failed' | 'refunded';
+  accessStatus: 'none' | 'granted' | 'revoked';
+  failureReason?: string;
+  grantedByAdminId?: string;
+  grantedByAdminEmail?: string;
+  revokedReason?: string;
+  createdAt: string;
+  updatedAt: string;
+  verifiedAt?: string;
+}
+
+const DEFAULT_SERVER_PAID_PRODUCT: ServerPaidProduct = {
+  id: 'virintern-completion-package',
+  name: 'VirIntern Official Completion Package',
+  description: 'Boost your career with verified credentials, high-impact certificates, interview prep, and industry resume kit.',
+  fullDetails: 'Includes official Internship Completion Certificate, Certificate of Appreciation, VirIntern Verified Digital Badge, ATS Resume Builder Kit, 1000+ Interview Questions Bank, and Public Credential Verification URL.',
+  category: 'Career Kit',
+  originalPrice: 999,
+  sellingPrice: 99,
+  discountPercentage: 90,
+  discountAmount: 900,
+  features: [
+    'Official Internship Completion Certificate (Digital & High-Res PDF)',
+    'Certificate of Appreciation for outstanding project execution',
+    'VirIntern Verified Digital Badge with unique verifiable credential ID',
+    'Interactive Resume Builder Kit with ATS-friendly templates & copy',
+    '1000+ Interview Questions Bank with in-depth answers & explanations',
+    'Public Credential Verification URL & QR code for LinkedIn & Recruiters',
+    'Lifetime access to resource updates & future career materials',
+  ],
+  accessDuration: 'Lifetime',
+  currency: 'INR',
+  isActive: true,
+  isVisible: true,
+  isFeatured: true,
+  isPopular: true,
+  isRecommended: true,
+  badgeLabel: 'Most Popular',
+  limitedTimeOffer: false,
+  displayOrder: 1,
+  isDeleted: false,
+  createdAt: '2026-01-01T00:00:00.000Z',
+  updatedAt: new Date().toISOString(),
+};
+
+const paidProductsStore: Map<string, ServerPaidProduct> = new Map(
+  Object.entries(loadJsonFile<Record<string, ServerPaidProduct>>('paid_products.json', {}))
+);
+if (paidProductsStore.size === 0) {
+  paidProductsStore.set(DEFAULT_SERVER_PAID_PRODUCT.id, DEFAULT_SERVER_PAID_PRODUCT);
+  saveJsonFile('paid_products.json', Object.fromEntries(paidProductsStore));
+}
+
+const offersStore: Map<string, ServerOfferCoupon> = new Map(
+  Object.entries(loadJsonFile<Record<string, ServerOfferCoupon>>('offers.json', {}))
+);
+
+const purchasesStore: Map<string, ServerPurchaseRecord> = new Map(
+  Object.entries(loadJsonFile<Record<string, ServerPurchaseRecord>>('purchases.json', {}))
+);
+
+const processedCashfreeEventsStore: Set<string> = new Set(
+  loadJsonFile<string[]>('processed_cashfree_events.json', [])
+);
+
 // Live Server-Sent Events client set for zero-latency cross-portal reactive updates
 const sseClients: Set<express.Response> = new Set();
 
@@ -321,14 +473,130 @@ const ADMIN_UID = 'fEzJGHdgeASWWwE86wkUqhJ2Vs92';
 const ADMIN_UIDS = [ADMIN_UID, '5zMyE0jJrHM55OVfCYCShOOS1hx1'];
 const DEFAULT_ADMIN_EMAIL = 'preethamirl@gmail.com';
 const ADMIN_EMAILS = ['preethamirl@gmail.com', 'preethu1845@gmail.com'];
+const FIREBASE_WEB_API_KEY = process.env.VITE_FIREBASE_API_KEY || 'AIzaSyCCXAqn57Z7XIWkQi5Dh4sCCqQE6V7CLCM';
 
-function isServerAuthorizedAdmin(uid?: string | null, email?: string | null): boolean {
+function isServerAuthorizedAdmin(uid?: string | null, email?: string | null, emailVerified = true): boolean {
   if (uid && ADMIN_UIDS.includes(uid)) return true;
-  if (email) {
+  if (email && emailVerified) {
     const clean = email.toLowerCase().trim();
     if (ADMIN_EMAILS.some(e => e.toLowerCase() === clean)) return true;
   }
   return false;
+}
+
+interface VerifiedRequestUser {
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+  displayName?: string;
+}
+
+const verifiedTokenCache = new Map<string, { user: VerifiedRequestUser; expiresAt: number }>();
+
+async function verifyFirebaseAuthRequest(req: express.Request): Promise<VerifiedRequestUser | null> {
+  const authHeader = req.headers.authorization || '';
+  if (!authHeader.startsWith('Bearer ')) return null;
+  const idToken = authHeader.slice(7).trim();
+  if (!idToken) return null;
+
+  const tokenKey = crypto.createHash('sha256').update(idToken).digest('hex');
+  const cached = verifiedTokenCache.get(tokenKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.user;
+  }
+
+  try {
+    const resp = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(FIREBASE_WEB_API_KEY)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken }),
+      }
+    );
+    if (!resp.ok) return null;
+    const data: any = await resp.json();
+    const acct = Array.isArray(data?.users) ? data.users[0] : null;
+    if (!acct?.localId) return null;
+    const user: VerifiedRequestUser = {
+      uid: String(acct.localId),
+      email: String(acct.email || ''),
+      emailVerified: Boolean(acct.emailVerified),
+      displayName: acct.displayName ? String(acct.displayName) : undefined,
+    };
+    verifiedTokenCache.set(tokenKey, { user, expiresAt: Date.now() + 60_000 });
+    return user;
+  } catch {
+    return null;
+  }
+}
+
+function roundMoneyServer(val: number): number {
+  if (!Number.isFinite(val)) return 0;
+  return Math.max(0, Math.round(val * 100) / 100);
+}
+
+function isProductActiveForPurchaseServer(p: ServerPaidProduct, nowMs = Date.now()): boolean {
+  if (!p || p.isDeleted || !p.isActive || !p.isVisible) return false;
+  if (p.originalPrice < 0 || p.sellingPrice < 0 || p.sellingPrice > p.originalPrice) return false;
+  if (p.limitedTimeOffer || p.offerStartDate || p.offerExpiryDate) {
+    const startMs = p.offerStartDate ? Date.parse(p.offerStartDate) : NaN;
+    const endMs = p.offerExpiryDate ? Date.parse(p.offerExpiryDate) : NaN;
+    if (!Number.isNaN(startMs) && nowMs < startMs) return false;
+    if (!Number.isNaN(endMs) && nowMs > endMs) return false;
+  }
+  return true;
+}
+
+function evaluateCouponOnServer(
+  product: ServerPaidProduct,
+  couponCodeRaw?: string,
+  nowMs = Date.now()
+): { valid: boolean; reason?: string; offer?: ServerOfferCoupon; discountAmount: number; finalAmount: number } {
+  const basePrice = roundMoneyServer(product.sellingPrice);
+  const code = (couponCodeRaw || '').trim().toUpperCase();
+  if (!isProductActiveForPurchaseServer(product, nowMs)) {
+    return { valid: false, reason: 'Product is inactive or its offer window has expired.', discountAmount: 0, finalAmount: basePrice };
+  }
+  if (!code) {
+    return { valid: true, discountAmount: 0, finalAmount: basePrice };
+  }
+  const offer = Array.from(offersStore.values()).find(
+    (o) => !o.isDeleted && (o.couponCode || '').trim().toUpperCase() === code
+  );
+  if (!offer) {
+    return { valid: false, reason: `Coupon code "${code}" is invalid.`, discountAmount: 0, finalAmount: basePrice };
+  }
+  if (!offer.isActive) {
+    return { valid: false, reason: 'This offer is currently disabled.', discountAmount: 0, finalAmount: basePrice };
+  }
+  const startMs = offer.validFrom ? Date.parse(offer.validFrom) : NaN;
+  const endMs = offer.validTo ? Date.parse(offer.validTo) : NaN;
+  if (!Number.isNaN(startMs) && nowMs < startMs) {
+    return { valid: false, reason: 'This offer has not started yet.', discountAmount: 0, finalAmount: basePrice };
+  }
+  if (!Number.isNaN(endMs) && nowMs > endMs) {
+    return { valid: false, reason: 'This offer has expired.', discountAmount: 0, finalAmount: basePrice };
+  }
+  if (offer.usageLimit && offer.usageLimit > 0 && offer.usedCount >= offer.usageLimit) {
+    return { valid: false, reason: 'This coupon has reached its maximum usage limit.', discountAmount: 0, finalAmount: basePrice };
+  }
+  if (Array.isArray(offer.applicableProductIds) && offer.applicableProductIds.length > 0 && !offer.applicableProductIds.includes(product.id)) {
+    return { valid: false, reason: `Coupon "${code}" does not apply to this product.`, discountAmount: 0, finalAmount: basePrice };
+  }
+  if (basePrice < (offer.minPurchaseAmount || 0)) {
+    return { valid: false, reason: `Minimum purchase of ₹${offer.minPurchaseAmount} required for "${code}".`, discountAmount: 0, finalAmount: basePrice };
+  }
+
+  let discount = offer.discountType === 'percentage'
+    ? (basePrice * offer.discountValue) / 100
+    : offer.discountValue;
+  if (offer.maxDiscountAmount && offer.maxDiscountAmount > 0) {
+    discount = Math.min(discount, offer.maxDiscountAmount);
+  }
+  discount = roundMoneyServer(Math.min(basePrice, Math.max(0, discount)));
+  const finalAmount = roundMoneyServer(Math.max(0, basePrice - discount));
+  return { valid: true, offer, discountAmount: discount, finalAmount };
 }
 
 // Recalculate leaderboard & rankings strictly from verified real student evaluations:
@@ -2265,8 +2533,12 @@ app.post('/api/admin/users/:uid/toggle-suspend', (req, res) => {
   }
 });
 
-app.post('/api/admin/users/:uid/toggle-paid', (req, res) => {
+app.post('/api/admin/users/:uid/toggle-paid', async (req, res) => {
   try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
+      return res.status(403).json({ error: 'Authorized administrator access required.' });
+    }
     const uid = String(req.params.uid);
     const user = usersStore.get(uid);
     if (!user) {
@@ -2689,6 +2961,878 @@ app.post('/api/certificates', (req, res) => {
     certificatesStore.set(String(cert.certificateId), cert);
     saveJsonFile('certificates.json', Object.fromEntries(certificatesStore));
     return res.json({ success: true, certificate: cert });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// 16. Dynamic Pricing, Paid Products, Offers & Cashfree Payment Gateway Endpoints
+function getRequestOrigin(req: express.Request): string {
+  const originHeader = String(req.headers.origin || '').trim();
+  if (originHeader && /^https?:\/\//i.test(originHeader)) {
+    return originHeader.replace(/\/+$/, '');
+  }
+  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'http').split(',')[0].trim();
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || `localhost:${port}`).split(',')[0].trim();
+  return `${proto}://${host}`.replace(/\/+$/, '');
+}
+
+function finalizeVerifiedCashfreePurchase(
+  purchase: ServerPurchaseRecord,
+  details: { cfOrderId?: string; cfPaymentId?: string; gatewaySignature?: string }
+): boolean {
+  if (purchase.status === 'successful' && purchase.accessStatus === 'granted') {
+    return false;
+  }
+
+  const now = new Date().toISOString();
+  if (details.cfOrderId) purchase.cfOrderId = details.cfOrderId;
+  if (details.cfPaymentId) purchase.transactionId = details.cfPaymentId;
+  if (details.gatewaySignature) purchase.gatewaySignature = details.gatewaySignature;
+  purchase.failureReason = undefined;
+  purchase.status = 'successful';
+  purchase.accessStatus = 'granted';
+  purchase.verifiedAt = purchase.verifiedAt || now;
+  purchase.updatedAt = now;
+
+  purchasesStore.set(purchase.id, purchase);
+  saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
+
+  if (purchase.offerId) {
+    const offer = offersStore.get(purchase.offerId);
+    if (offer) {
+      offer.usedCount = (offer.usedCount || 0) + 1;
+      offer.updatedAt = now;
+      offersStore.set(offer.id, offer);
+      saveJsonFile('offers.json', Object.fromEntries(offersStore));
+      broadcastEvent('offers_updated', { offer });
+    }
+  }
+
+  const existingUser = usersStore.get(purchase.userId);
+  if (existingUser) {
+    existingUser.hasPaidPackage = true;
+    existingUser.paidPackageAt = existingUser.paidPackageAt || now;
+    existingUser.updatedAt = now;
+    usersStore.set(purchase.userId, existingUser);
+    saveJsonFile('users.json', Object.fromEntries(usersStore));
+    broadcastEvent('user_updated', existingUser);
+  }
+
+  broadcastEvent('purchases_updated', { purchase });
+  return true;
+}
+
+app.get('/api/payments/gateway-status', (_req, res) => {
+  const cf = getCashfreeConfig();
+  return res.json({
+    gateway: 'cashfree',
+    configured: cf.configured,
+    env: cf.env,
+    mode: cf.mode,
+  });
+});
+
+app.get('/api/paid-products', async (req, res) => {
+  try {
+    const includeAll = req.query.includeAll === 'true';
+    let isAdminCaller = false;
+    if (includeAll) {
+      const authUser = await verifyFirebaseAuthRequest(req);
+      isAdminCaller = Boolean(authUser && isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified));
+    }
+    let list = Array.from(paidProductsStore.values()).filter((p) => !p.isDeleted);
+    if (!isAdminCaller) {
+      list = list.filter((p) => isProductActiveForPurchaseServer(p));
+    }
+    list.sort((a, b) => (a.displayOrder ?? 999) - (b.displayOrder ?? 999));
+    return res.json({ success: true, products: list });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/paid-products', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
+      return res.status(403).json({ error: 'Authorized administrator access required.' });
+    }
+    const data = req.body as Partial<ServerPaidProduct>;
+    if (!data?.id || !data?.name || !data?.category) {
+      return res.status(400).json({ error: 'Product id, name, and category are required.' });
+    }
+    const orig = Number(data.originalPrice);
+    const sell = Number(data.sellingPrice);
+    if (!Number.isFinite(orig) || orig < 0 || !Number.isFinite(sell) || sell < 0 || sell > orig) {
+      return res.status(400).json({ error: 'Invalid pricing: prices must be non-negative and sellingPrice <= originalPrice.' });
+    }
+    const now = new Date().toISOString();
+    const existing = paidProductsStore.get(String(data.id));
+    const discountPercentage = orig > 0 ? Math.min(100, Math.max(0, Math.round(((orig - sell) / orig) * 100))) : 0;
+    const product: ServerPaidProduct = {
+      id: String(data.id).trim(),
+      name: String(data.name).trim(),
+      description: String(data.description || '').trim(),
+      fullDetails: String(data.fullDetails || data.description || '').trim(),
+      category: String(data.category).trim(),
+      thumbnailUrl: data.thumbnailUrl ? String(data.thumbnailUrl).trim() : '',
+      originalPrice: roundMoneyServer(orig),
+      sellingPrice: roundMoneyServer(sell),
+      discountPercentage,
+      discountAmount: roundMoneyServer(orig - sell),
+      features: Array.isArray(data.features) ? data.features.map(String).filter(Boolean) : [],
+      accessDuration: String(data.accessDuration || 'Lifetime').trim(),
+      currency: String(data.currency || 'INR').toUpperCase().trim(),
+      isActive: data.isActive !== false,
+      isVisible: data.isVisible !== false,
+      isFeatured: Boolean(data.isFeatured),
+      isPopular: Boolean(data.isPopular),
+      isRecommended: Boolean(data.isRecommended),
+      badgeLabel: data.badgeLabel ? String(data.badgeLabel).trim() : '',
+      limitedTimeOffer: Boolean(data.limitedTimeOffer),
+      offerStartDate: data.offerStartDate || '',
+      offerExpiryDate: data.offerExpiryDate || '',
+      displayOrder: Number.isFinite(Number(data.displayOrder)) ? Number(data.displayOrder) : (existing?.displayOrder ?? paidProductsStore.size + 1),
+      isDeleted: Boolean(data.isDeleted),
+      createdAt: existing?.createdAt || data.createdAt || now,
+      updatedAt: now,
+    };
+    paidProductsStore.set(product.id, product);
+    saveJsonFile('paid_products.json', Object.fromEntries(paidProductsStore));
+    auditLogsStore.unshift({
+      id: `audit_${Date.now()}`,
+      adminId: authUser.uid,
+      action: existing ? 'UPDATE_PAID_PRODUCT' : 'CREATE_PAID_PRODUCT',
+      targetType: 'PRICING' as any,
+      targetId: product.id,
+      reason: `${product.name} (${product.currency} ${product.sellingPrice}/${product.originalPrice})`,
+      timestamp: now,
+    });
+    saveJsonFile('audit_logs.json', auditLogsStore.slice(0, 500));
+    broadcastEvent('paid_products_updated', { product });
+    return res.json({ success: true, product });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/paid-products/:id', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
+      return res.status(403).json({ error: 'Authorized administrator access required.' });
+    }
+    const id = String(req.params.id);
+    const existing = paidProductsStore.get(id);
+    if (!existing) return res.status(404).json({ error: 'Product not found' });
+    const now = new Date().toISOString();
+    existing.isDeleted = true;
+    existing.isActive = false;
+    existing.isVisible = false;
+    existing.updatedAt = now;
+    paidProductsStore.set(id, existing);
+    saveJsonFile('paid_products.json', Object.fromEntries(paidProductsStore));
+    auditLogsStore.unshift({
+      id: `audit_${Date.now()}`,
+      adminId: authUser.uid,
+      action: 'SOFT_DELETE_PAID_PRODUCT',
+      targetType: 'PRICING' as any,
+      targetId: id,
+      reason: `Soft deleted ${existing.name}`,
+      timestamp: now,
+    });
+    saveJsonFile('audit_logs.json', auditLogsStore.slice(0, 500));
+    broadcastEvent('paid_products_updated', { id, deleted: true });
+    return res.json({ success: true, id });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/offers', async (req, res) => {
+  try {
+    const includeAll = req.query.includeAll === 'true';
+    let isAdminCaller = false;
+    if (includeAll) {
+      const authUser = await verifyFirebaseAuthRequest(req);
+      isAdminCaller = Boolean(authUser && isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified));
+    }
+    let list = Array.from(offersStore.values()).filter((o) => !o.isDeleted);
+    if (!isAdminCaller) {
+      const nowMs = Date.now();
+      list = list.filter((o) => {
+        if (!o.isActive) return false;
+        const startMs = o.validFrom ? Date.parse(o.validFrom) : NaN;
+        const endMs = o.validTo ? Date.parse(o.validTo) : NaN;
+        if (!Number.isNaN(startMs) && nowMs < startMs) return false;
+        if (!Number.isNaN(endMs) && nowMs > endMs) return false;
+        if (o.usageLimit && o.usageLimit > 0 && o.usedCount >= o.usageLimit) return false;
+        return true;
+      });
+    }
+    return res.json({ success: true, offers: list });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/offers', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
+      return res.status(403).json({ error: 'Authorized administrator access required.' });
+    }
+    const data = req.body as Partial<ServerOfferCoupon>;
+    if (!data?.id || !data?.title || !data?.discountType || !data?.validFrom || !data?.validTo) {
+      return res.status(400).json({ error: 'Offer id, title, discountType, validFrom, and validTo are required.' });
+    }
+    const val = Number(data.discountValue);
+    if (!Number.isFinite(val) || val <= 0 || (data.discountType === 'percentage' && val > 100)) {
+      return res.status(400).json({ error: 'Invalid discount value.' });
+    }
+    const now = new Date().toISOString();
+    const existing = offersStore.get(String(data.id));
+    const offer: ServerOfferCoupon = {
+      id: String(data.id).trim(),
+      title: String(data.title).trim(),
+      description: String(data.description || '').trim(),
+      discountType: data.discountType === 'fixed' ? 'fixed' : 'percentage',
+      discountValue: roundMoneyServer(val),
+      couponCode: String(data.couponCode || '').trim().toUpperCase(),
+      minPurchaseAmount: roundMoneyServer(Number(data.minPurchaseAmount || 0)),
+      maxDiscountAmount: data.maxDiscountAmount ? roundMoneyServer(Number(data.maxDiscountAmount)) : undefined,
+      usageLimit: data.usageLimit ? Math.max(0, Math.floor(Number(data.usageLimit))) : undefined,
+      usedCount: Number(existing?.usedCount ?? data.usedCount ?? 0),
+      validFrom: String(data.validFrom),
+      validTo: String(data.validTo),
+      applicableProductIds: Array.isArray(data.applicableProductIds) ? data.applicableProductIds.map(String) : [],
+      isActive: data.isActive !== false,
+      isDeleted: Boolean(data.isDeleted),
+      createdAt: existing?.createdAt || data.createdAt || now,
+      updatedAt: now,
+    };
+    offersStore.set(offer.id, offer);
+    saveJsonFile('offers.json', Object.fromEntries(offersStore));
+    auditLogsStore.unshift({
+      id: `audit_${Date.now()}`,
+      adminId: authUser.uid,
+      action: existing ? 'UPDATE_OFFER_COUPON' : 'CREATE_OFFER_COUPON',
+      targetType: 'OFFER' as any,
+      targetId: offer.id,
+      reason: `${offer.title} (${offer.couponCode || 'AUTO'})`,
+      timestamp: now,
+    });
+    saveJsonFile('audit_logs.json', auditLogsStore.slice(0, 500));
+    broadcastEvent('offers_updated', { offer });
+    return res.json({ success: true, offer });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/offers/:id', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
+      return res.status(403).json({ error: 'Authorized administrator access required.' });
+    }
+    const id = String(req.params.id);
+    const existing = offersStore.get(id);
+    if (!existing) return res.status(404).json({ error: 'Offer not found' });
+    existing.isDeleted = true;
+    existing.isActive = false;
+    existing.updatedAt = new Date().toISOString();
+    offersStore.set(id, existing);
+    saveJsonFile('offers.json', Object.fromEntries(offersStore));
+    broadcastEvent('offers_updated', { id, deleted: true });
+    return res.json({ success: true, id });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/offers/validate', (req, res) => {
+  try {
+    const { productId, couponCode } = req.body || {};
+    const product = paidProductsStore.get(String(productId || ''));
+    if (!product) {
+      return res.status(404).json({ valid: false, reason: 'Selected product was not found.' });
+    }
+    const evaluation = evaluateCouponOnServer(product, couponCode);
+    return res.json(evaluation);
+  } catch (err: any) {
+    return res.status(500).json({ valid: false, reason: err.message });
+  }
+});
+
+app.get('/api/purchases', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser) {
+      return res.status(401).json({ error: 'Authentication required to view purchases.' });
+    }
+    const isAdminCaller = isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified);
+    let list = Array.from(purchasesStore.values());
+    if (!isAdminCaller || req.query.scope !== 'all') {
+      list = list.filter((p) => p.userId === authUser.uid);
+    }
+    list.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+    return res.json({ success: true, purchases: list });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/payments/cashfree/create-order', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser) {
+      return res.status(401).json({ error: 'Sign in with your verified account to start checkout.' });
+    }
+    const { productId, couponCode, userName, customerPhone } = req.body || {};
+    const product = paidProductsStore.get(String(productId || ''));
+    if (!product) {
+      return res.status(404).json({ error: 'Selected paid product was not found.' });
+    }
+    if (!isProductActiveForPurchaseServer(product)) {
+      return res.status(400).json({ error: 'This offering is inactive, hidden, or its promotional window has expired.' });
+    }
+
+    // Prevent duplicate purchase if student already owns active granted access for this product
+    const existingActivePurchase = Array.from(purchasesStore.values()).find(
+      (p) =>
+        p.userId === authUser.uid &&
+        p.productId === product.id &&
+        p.status === 'successful' &&
+        p.accessStatus === 'granted'
+    );
+    if (existingActivePurchase) {
+      return res.status(409).json({
+        error: `You already have active access to "${product.name}".`,
+        purchase: existingActivePurchase,
+      });
+    }
+
+    const evaluation = evaluateCouponOnServer(product, couponCode);
+    if (couponCode && !evaluation.valid) {
+      return res.status(400).json({ error: evaluation.reason || 'Coupon validation failed.' });
+    }
+
+    const cf = getCashfreeConfig();
+    const now = new Date().toISOString();
+    const purchaseId = `pur_${authUser.uid}_${Date.now()}`;
+    const orderId = `CF_${authUser.uid.slice(0, 8)}_${Date.now()}`;
+
+    if (!cf.configured) {
+      const pendingRecord: ServerPurchaseRecord = {
+        id: purchaseId,
+        orderId,
+        paymentGateway: 'cashfree',
+        userId: authUser.uid,
+        userName: String(userName || authUser.displayName || authUser.email || 'Student'),
+        userEmail: authUser.email,
+        productId: product.id,
+        productName: product.name,
+        productCategory: product.category,
+        accessDuration: product.accessDuration || 'Lifetime',
+        originalPrice: product.originalPrice,
+        sellingPriceAtPurchase: product.sellingPrice,
+        offerId: evaluation.offer?.id,
+        couponCode: evaluation.offer?.couponCode || (couponCode ? String(couponCode).trim().toUpperCase() : undefined),
+        offerTitle: evaluation.offer?.title,
+        offerDiscount: evaluation.discountAmount,
+        finalAmount: evaluation.finalAmount,
+        currency: 'INR',
+        status: 'pending',
+        accessStatus: 'none',
+        failureReason: 'Cashfree gateway credentials (CASHFREE_APP_ID / CASHFREE_SECRET_KEY / CASHFREE_ENV) are not configured on the server.',
+        createdAt: now,
+        updatedAt: now,
+      };
+      purchasesStore.set(purchaseId, pendingRecord);
+      saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
+      broadcastEvent('purchases_updated', { purchase: pendingRecord });
+      return res.status(503).json({
+        gateway: 'cashfree',
+        gatewayConfigured: false,
+        error: 'Cashfree Payment Gateway is not configured yet. Set CASHFREE_APP_ID, CASHFREE_SECRET_KEY, and CASHFREE_ENV on the server.',
+        purchase: pendingRecord,
+      });
+    }
+
+    if (evaluation.finalAmount < 1) {
+      return res.status(400).json({
+        error: 'Payable total is below gateway minimum (₹1.00). Contact administrator for zero-cost grant.',
+      });
+    }
+
+    const origin = getRequestOrigin(req);
+    const returnUrl = `${origin}/?tab=career&payment_status=verify&order_id={order_id}&purchase_id=${encodeURIComponent(purchaseId)}`;
+    const orderMeta: Record<string, string> = {
+      return_url: returnUrl,
+    };
+    if (origin.startsWith('https://')) {
+      orderMeta.notify_url = `${origin}/api/payments/cashfree/webhook`;
+    }
+
+    const cfRes = await fetch(`${cf.baseUrl}/orders`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-version': cf.apiVersion,
+        'x-client-id': cf.appId,
+        'x-client-secret': cf.secretKey,
+      },
+      body: JSON.stringify({
+        order_id: orderId,
+        order_amount: Number(evaluation.finalAmount.toFixed(2)),
+        order_currency: 'INR',
+        customer_details: {
+          customer_id: authUser.uid,
+          customer_name: String(userName || authUser.displayName || authUser.email || 'VirIntern Student').slice(0, 100),
+          customer_email: authUser.email || `${authUser.uid}@virintern.local`,
+          customer_phone: sanitizeCustomerPhone(customerPhone),
+        },
+        order_meta: orderMeta,
+        order_note: `VirIntern purchase for ${product.name}`.slice(0, 200),
+        order_tags: {
+          purchaseId,
+          productId: product.id,
+          userId: authUser.uid,
+          couponCode: evaluation.offer?.couponCode || '',
+        },
+      }),
+    });
+
+    const cfBody: any = await cfRes.json().catch(() => ({}));
+    if (!cfRes.ok || !cfBody?.payment_session_id) {
+      const reason = cfBody?.message || cfBody?.error?.message || 'Failed to create Cashfree payment order.';
+      return res.status(502).json({ error: reason, gatewayConfigured: true });
+    }
+
+    const pendingPurchase: ServerPurchaseRecord = {
+      id: purchaseId,
+      orderId: String(cfBody.order_id || orderId),
+      cfOrderId: cfBody.cf_order_id ? String(cfBody.cf_order_id) : undefined,
+      paymentSessionId: String(cfBody.payment_session_id),
+      paymentGateway: 'cashfree',
+      userId: authUser.uid,
+      userName: String(userName || authUser.displayName || authUser.email || 'Student'),
+      userEmail: authUser.email,
+      productId: product.id,
+      productName: product.name,
+      productCategory: product.category,
+      accessDuration: product.accessDuration || 'Lifetime',
+      originalPrice: product.originalPrice,
+      sellingPriceAtPurchase: product.sellingPrice,
+      offerId: evaluation.offer?.id,
+      couponCode: evaluation.offer?.couponCode,
+      offerTitle: evaluation.offer?.title,
+      offerDiscount: evaluation.discountAmount,
+      finalAmount: evaluation.finalAmount,
+      currency: 'INR',
+      status: 'pending',
+      accessStatus: 'none',
+      createdAt: now,
+      updatedAt: now,
+    };
+    purchasesStore.set(purchaseId, pendingPurchase);
+    saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
+    broadcastEvent('purchases_updated', { purchase: pendingPurchase });
+
+    return res.json({
+      success: true,
+      gateway: 'cashfree',
+      gatewayConfigured: true,
+      mode: cf.mode,
+      env: cf.env,
+      orderId: pendingPurchase.orderId,
+      cfOrderId: pendingPurchase.cfOrderId || null,
+      paymentSessionId: pendingPurchase.paymentSessionId,
+      amount: pendingPurchase.finalAmount,
+      currency: pendingPurchase.currency,
+      purchase: pendingPurchase,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message || 'Unable to initiate Cashfree payment order' });
+  }
+});
+
+app.post('/api/payments/cashfree/verify', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser) {
+      return res.status(401).json({ error: 'Authentication required for payment verification.' });
+    }
+    const { purchaseId, orderId } = req.body || {};
+    let purchase = purchaseId ? purchasesStore.get(String(purchaseId)) : undefined;
+    if (!purchase && orderId) {
+      purchase = Array.from(purchasesStore.values()).find(
+        (p) => p.orderId === String(orderId) && p.userId === authUser.uid
+      );
+    }
+    if (!purchase || purchase.userId !== authUser.uid) {
+      return res.status(404).json({ error: 'Matching purchase order not found for your account.' });
+    }
+
+    // Idempotent shortcut if already verified via webhook or earlier check
+    if (purchase.status === 'successful' && purchase.accessStatus === 'granted') {
+      return res.json({
+        success: true,
+        alreadyVerified: true,
+        status: 'successful',
+        message: 'Payment already verified and access unlocked.',
+        purchase,
+      });
+    }
+
+    const cf = getCashfreeConfig();
+    if (!cf.configured) {
+      return res.status(503).json({
+        error: 'Cashfree gateway credentials are not configured on the server.',
+      });
+    }
+
+    const cfHeaders = {
+      'Content-Type': 'application/json',
+      'x-api-version': cf.apiVersion,
+      'x-client-id': cf.appId,
+      'x-client-secret': cf.secretKey,
+    };
+
+    const [orderRes, paymentsRes] = await Promise.all([
+      fetch(`${cf.baseUrl}/orders/${encodeURIComponent(purchase.orderId)}`, { headers: cfHeaders }),
+      fetch(`${cf.baseUrl}/orders/${encodeURIComponent(purchase.orderId)}/payments`, { headers: cfHeaders }),
+    ]);
+
+    const orderJson: any = await orderRes.json().catch(() => ({}));
+    const paymentsJson: any = await paymentsRes.json().catch(() => []);
+    if (!orderRes.ok) {
+      return res.status(502).json({
+        error: orderJson?.message || 'Could not retrieve order status from Cashfree.',
+      });
+    }
+
+    const outcome = determineCashfreeOrderOutcome(orderJson, paymentsJson, purchase.finalAmount);
+
+    if (outcome.outcome === 'paid') {
+      const newlyFinalized = finalizeVerifiedCashfreePurchase(purchase, {
+        cfOrderId: outcome.cfOrderId,
+        cfPaymentId: outcome.cfPaymentId,
+      });
+      return res.json({
+        success: true,
+        alreadyVerified: !newlyFinalized,
+        status: 'successful',
+        message: `Cashfree payment verified for "${purchase.productName}". Access unlocked!`,
+        purchase,
+      });
+    }
+
+    if (outcome.outcome === 'failed') {
+      purchase.status = 'failed';
+      purchase.accessStatus = 'none';
+      if (outcome.cfOrderId) purchase.cfOrderId = outcome.cfOrderId;
+      if (outcome.cfPaymentId) purchase.transactionId = outcome.cfPaymentId;
+      purchase.failureReason = outcome.reason || 'Cashfree payment failed or was cancelled.';
+      purchase.updatedAt = new Date().toISOString();
+      purchasesStore.set(purchase.id, purchase);
+      saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
+      broadcastEvent('purchases_updated', { purchase });
+      return res.json({
+        success: false,
+        status: 'failed',
+        message: purchase.failureReason,
+        purchase,
+      });
+    }
+
+    if (outcome.cfOrderId && outcome.cfOrderId !== purchase.cfOrderId) {
+      purchase.cfOrderId = outcome.cfOrderId;
+      purchase.updatedAt = new Date().toISOString();
+      purchasesStore.set(purchase.id, purchase);
+      saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
+    }
+
+    return res.json({
+      success: false,
+      status: 'pending',
+      message: outcome.reason || 'Payment is still pending confirmation from Cashfree.',
+      purchase,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message || 'Cashfree payment verification failed' });
+  }
+});
+
+app.post('/api/payments/cashfree/fail', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser) return res.status(401).json({ error: 'Authentication required.' });
+    const { purchaseId, orderId, failureReason } = req.body || {};
+    let purchase = purchaseId ? purchasesStore.get(String(purchaseId)) : undefined;
+    if (!purchase && orderId) {
+      purchase = Array.from(purchasesStore.values()).find(
+        (p) => p.orderId === String(orderId) && p.userId === authUser.uid
+      );
+    }
+    if (!purchase || purchase.userId !== authUser.uid) {
+      return res.status(404).json({ error: 'Purchase not found.' });
+    }
+    if (purchase.status === 'pending') {
+      purchase.status = 'failed';
+      purchase.accessStatus = 'none';
+      purchase.failureReason = String(failureReason || 'Checkout closed or declined at Cashfree.');
+      purchase.updatedAt = new Date().toISOString();
+      purchasesStore.set(purchase.id, purchase);
+      saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
+      broadcastEvent('purchases_updated', { purchase });
+    }
+    return res.json({ success: true, purchase });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/payments/cashfree/webhook', (req, res) => {
+  try {
+    const cf = getCashfreeConfig();
+    const timestamp = String(req.headers['x-webhook-timestamp'] || '');
+    const signature = String(req.headers['x-webhook-signature'] || '');
+    const rawBody = String((req as any).rawBody || '');
+
+    if (!cf.secretKey || !timestamp || !signature || !rawBody) {
+      return res.status(401).json({ error: 'Cashfree webhook credentials or signature headers missing.' });
+    }
+
+    if (!verifyCashfreeWebhookSignature(timestamp, rawBody, signature, cf.secretKey)) {
+      return res.status(401).json({ error: 'Invalid Cashfree webhook signature.' });
+    }
+
+    const eventType = String(req.body?.type || '').toUpperCase();
+    const orderObj = req.body?.data?.order || {};
+    const paymentObj = req.body?.data?.payment || {};
+    const refundObj = req.body?.data?.refund || {};
+
+    const orderId = String(orderObj.order_id || '');
+    const cfOrderId = orderObj.cf_order_id ? String(orderObj.cf_order_id) : undefined;
+    const cfPaymentId = paymentObj.cf_payment_id ? String(paymentObj.cf_payment_id) : undefined;
+    const refundId = refundObj.cf_refund_id ? String(refundObj.cf_refund_id) : undefined;
+
+    const idempotencyKey = `${eventType}:${orderId}:${cfPaymentId || refundId || timestamp}`;
+    if (processedCashfreeEventsStore.has(idempotencyKey)) {
+      return res.json({ received: true, duplicate: true });
+    }
+
+    if (orderId) {
+      const target = Array.from(purchasesStore.values()).find((p) => p.orderId === orderId);
+      if (target) {
+        const now = new Date().toISOString();
+        if (
+          eventType === 'PAYMENT_SUCCESS_WEBHOOK' ||
+          String(paymentObj.payment_status || '').toUpperCase() === 'SUCCESS'
+        ) {
+          const paidAmt = Number(orderObj.order_amount ?? paymentObj.payment_amount ?? target.finalAmount);
+          if (Math.abs(paidAmt - target.finalAmount) <= 0.01) {
+            finalizeVerifiedCashfreePurchase(target, {
+              cfOrderId,
+              cfPaymentId,
+              gatewaySignature: signature,
+            });
+          } else {
+            target.status = 'failed';
+            target.accessStatus = 'none';
+            target.failureReason = `Webhook amount mismatch (${paidAmt} vs ${target.finalAmount}).`;
+            target.updatedAt = now;
+            purchasesStore.set(target.id, target);
+            saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
+            broadcastEvent('purchases_updated', { purchase: target });
+          }
+        } else if (
+          eventType === 'PAYMENT_FAILED_WEBHOOK' ||
+          eventType === 'PAYMENT_USER_DROPPED_WEBHOOK'
+        ) {
+          if (target.status === 'pending') {
+            target.status = 'failed';
+            target.accessStatus = 'none';
+            if (cfOrderId) target.cfOrderId = cfOrderId;
+            if (cfPaymentId) target.transactionId = cfPaymentId;
+            target.failureReason =
+              paymentObj.payment_message ||
+              (eventType === 'PAYMENT_USER_DROPPED_WEBHOOK'
+                ? 'Student closed or dropped Cashfree payment session.'
+                : 'Cashfree payment failed.');
+            target.updatedAt = now;
+            purchasesStore.set(target.id, target);
+            saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
+            broadcastEvent('purchases_updated', { purchase: target });
+          }
+        } else if (
+          eventType === 'REFUND_STATUS_WEBHOOK' &&
+          String(refundObj.refund_status || '').toUpperCase() === 'SUCCESS'
+        ) {
+          target.status = 'refunded';
+          target.accessStatus = 'revoked';
+          target.revokedReason = refundObj.refund_note || 'Refund processed by Cashfree';
+          target.updatedAt = now;
+          purchasesStore.set(target.id, target);
+          saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
+
+          const stillHasActive = Array.from(purchasesStore.values()).some(
+            (p) => p.userId === target.userId && p.status === 'successful' && p.accessStatus === 'granted'
+          );
+          const u = usersStore.get(target.userId);
+          if (u) {
+            u.hasPaidPackage = stillHasActive;
+            u.updatedAt = now;
+            usersStore.set(target.userId, u);
+            saveJsonFile('users.json', Object.fromEntries(usersStore));
+            broadcastEvent('user_updated', u);
+          }
+          broadcastEvent('purchases_updated', { purchase: target });
+        }
+      }
+    }
+
+    processedCashfreeEventsStore.add(idempotencyKey);
+    const trimmedEvents = Array.from(processedCashfreeEventsStore).slice(-2000);
+    if (trimmedEvents.length !== processedCashfreeEventsStore.size) {
+      processedCashfreeEventsStore.clear();
+      trimmedEvents.forEach((k) => processedCashfreeEventsStore.add(k));
+    }
+    saveJsonFile('processed_cashfree_events.json', trimmedEvents);
+
+    return res.json({ received: true });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/admin/purchases/:id/access', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
+      return res.status(403).json({ error: 'Authorized administrator access required.' });
+    }
+    const id = String(req.params.id);
+    const { action, reason } = req.body || {};
+    const purchase = purchasesStore.get(id);
+    if (!purchase) return res.status(404).json({ error: 'Purchase record not found.' });
+    const now = new Date().toISOString();
+    if (action === 'grant') {
+      purchase.status = 'successful';
+      purchase.accessStatus = 'granted';
+      purchase.grantedByAdminId = authUser.uid;
+      purchase.grantedByAdminEmail = authUser.email;
+      purchase.verifiedAt = purchase.verifiedAt || now;
+      purchase.revokedReason = undefined;
+    } else if (action === 'revoke') {
+      purchase.accessStatus = 'revoked';
+      purchase.revokedReason = String(reason || 'Access revoked by administrator');
+    } else if (action === 'refund') {
+      purchase.status = 'refunded';
+      purchase.accessStatus = 'revoked';
+      purchase.revokedReason = String(reason || 'Marked refunded by administrator');
+    } else {
+      return res.status(400).json({ error: 'Invalid access action. Expected grant, revoke, or refund.' });
+    }
+    purchase.updatedAt = now;
+    purchasesStore.set(id, purchase);
+    saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
+
+    const userActivePurchases = Array.from(purchasesStore.values()).some(
+      (p) => p.userId === purchase.userId && p.status === 'successful' && p.accessStatus === 'granted'
+    );
+    const targetUser = usersStore.get(purchase.userId);
+    if (targetUser) {
+      targetUser.hasPaidPackage = userActivePurchases;
+      if (userActivePurchases && !targetUser.paidPackageAt) targetUser.paidPackageAt = now;
+      targetUser.updatedAt = now;
+      usersStore.set(purchase.userId, targetUser);
+      saveJsonFile('users.json', Object.fromEntries(usersStore));
+      broadcastEvent('user_updated', targetUser);
+    }
+
+    auditLogsStore.unshift({
+      id: `audit_${Date.now()}`,
+      adminId: authUser.uid,
+      action: `ADMIN_PURCHASE_${String(action).toUpperCase()}`,
+      targetType: 'PURCHASE' as any,
+      targetId: id,
+      reason: String(reason || `${action} access for ${purchase.userEmail}`),
+      timestamp: now,
+    });
+    saveJsonFile('audit_logs.json', auditLogsStore.slice(0, 500));
+    broadcastEvent('purchases_updated', { purchase });
+    return res.json({ success: true, purchase });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/admin/purchases/grant-direct', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
+      return res.status(403).json({ error: 'Authorized administrator access required.' });
+    }
+    const { userId, userName, userEmail, productId, reason, amountPaid } = req.body || {};
+    const product = paidProductsStore.get(String(productId || ''));
+    if (!userId || !product) {
+      return res.status(400).json({ error: 'Valid userId and productId are required.' });
+    }
+    const now = new Date().toISOString();
+    const id = `pur_${String(userId)}_${Date.now()}`;
+    const finalAmt = Number.isFinite(Number(amountPaid)) ? roundMoneyServer(Number(amountPaid)) : 0;
+    const purchase: ServerPurchaseRecord = {
+      id,
+      orderId: `adm_grant_${Date.now()}`,
+      transactionId: `ADM-${Date.now().toString(36).toUpperCase()}`,
+      paymentGateway: 'admin_grant',
+      userId: String(userId),
+      userName: String(userName || 'Student'),
+      userEmail: String(userEmail || ''),
+      productId: product.id,
+      productName: product.name,
+      productCategory: product.category,
+      accessDuration: product.accessDuration || 'Lifetime',
+      originalPrice: product.originalPrice,
+      sellingPriceAtPurchase: product.sellingPrice,
+      offerDiscount: roundMoneyServer(Math.max(0, product.sellingPrice - finalAmt)),
+      finalAmount: finalAmt,
+      currency: product.currency || 'INR',
+      status: 'successful',
+      accessStatus: 'granted',
+      grantedByAdminId: authUser.uid,
+      grantedByAdminEmail: authUser.email,
+      createdAt: now,
+      updatedAt: now,
+      verifiedAt: now,
+    };
+    purchasesStore.set(id, purchase);
+    saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
+    const targetUser = usersStore.get(String(userId));
+    if (targetUser) {
+      targetUser.hasPaidPackage = true;
+      targetUser.paidPackageAt = now;
+      targetUser.updatedAt = now;
+      usersStore.set(targetUser.uid, targetUser);
+      saveJsonFile('users.json', Object.fromEntries(usersStore));
+      broadcastEvent('user_updated', targetUser);
+    }
+    auditLogsStore.unshift({
+      id: `audit_${Date.now()}`,
+      adminId: authUser.uid,
+      action: 'ADMIN_DIRECT_ACCESS_GRANT',
+      targetType: 'PURCHASE' as any,
+      targetId: id,
+      reason: String(reason || `Granted ${product.name} to ${userEmail || userId}`),
+      timestamp: now,
+    });
+    saveJsonFile('audit_logs.json', auditLogsStore.slice(0, 500));
+    broadcastEvent('purchases_updated', { purchase });
+    return res.json({ success: true, purchase });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
   }

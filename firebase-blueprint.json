@@ -163,6 +163,98 @@
         "timestamp": { "type": "string", "maxLength": 64 }
       },
       "required": ["id", "adminId", "action", "targetId", "timestamp"]
+    },
+    "PaidProduct": {
+      "title": "PaidProduct",
+      "description": "Dynamic paid course, certification package, or premium career kit offering managed by administrators",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 200 },
+        "description": { "type": "string", "maxLength": 1000 },
+        "fullDetails": { "type": "string", "maxLength": 10000 },
+        "category": { "type": "string", "maxLength": 100 },
+        "thumbnailUrl": { "type": "string", "maxLength": 2048 },
+        "originalPrice": { "type": "number" },
+        "sellingPrice": { "type": "number" },
+        "discountPercentage": { "type": "number" },
+        "discountAmount": { "type": "number" },
+        "features": { "type": "array" },
+        "accessDuration": { "type": "string", "maxLength": 100 },
+        "currency": { "type": "string", "maxLength": 12 },
+        "isActive": { "type": "boolean" },
+        "isVisible": { "type": "boolean" },
+        "isFeatured": { "type": "boolean" },
+        "isPopular": { "type": "boolean" },
+        "isRecommended": { "type": "boolean" },
+        "badgeLabel": { "type": "string", "maxLength": 64 },
+        "limitedTimeOffer": { "type": "boolean" },
+        "offerStartDate": { "type": "string", "maxLength": 64 },
+        "offerExpiryDate": { "type": "string", "maxLength": 64 },
+        "displayOrder": { "type": "number" },
+        "isDeleted": { "type": "boolean" },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "name", "category", "originalPrice", "sellingPrice", "isActive", "isVisible"]
+    },
+    "OfferCoupon": {
+      "title": "OfferCoupon",
+      "description": "Promotional discount campaign or coupon code",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 200 },
+        "description": { "type": "string", "maxLength": 1000 },
+        "discountType": { "type": "string", "enum": ["percentage", "fixed"] },
+        "discountValue": { "type": "number" },
+        "couponCode": { "type": "string", "maxLength": 64 },
+        "minPurchaseAmount": { "type": "number" },
+        "maxDiscountAmount": { "type": "number" },
+        "usageLimit": { "type": "number" },
+        "usedCount": { "type": "number" },
+        "validFrom": { "type": "string", "maxLength": 64 },
+        "validTo": { "type": "string", "maxLength": 64 },
+        "applicableProductIds": { "type": "array" },
+        "isActive": { "type": "boolean" },
+        "isDeleted": { "type": "boolean" },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "title", "discountType", "discountValue", "couponCode", "isActive"]
+    },
+    "PurchaseRecord": {
+      "title": "PurchaseRecord",
+      "description": "Verified or pending student purchase transaction with immutable historical pricing snapshot",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "orderId": { "type": "string", "maxLength": 128 },
+        "cfOrderId": { "type": "string", "maxLength": 128 },
+        "paymentSessionId": { "type": "string", "maxLength": 512 },
+        "transactionId": { "type": "string", "maxLength": 128 },
+        "paymentGateway": { "type": "string", "enum": ["cashfree", "admin_grant", "none"] },
+        "userId": { "type": "string", "maxLength": 128 },
+        "userName": { "type": "string", "maxLength": 150 },
+        "userEmail": { "type": "string", "maxLength": 254 },
+        "productId": { "type": "string", "maxLength": 128 },
+        "productName": { "type": "string", "maxLength": 200 },
+        "productCategory": { "type": "string", "maxLength": 100 },
+        "accessDuration": { "type": "string", "maxLength": 100 },
+        "originalPrice": { "type": "number" },
+        "sellingPriceAtPurchase": { "type": "number" },
+        "offerId": { "type": "string", "maxLength": 128 },
+        "couponCode": { "type": "string", "maxLength": 64 },
+        "offerDiscount": { "type": "number" },
+        "finalAmount": { "type": "number" },
+        "currency": { "type": "string", "maxLength": 12 },
+        "status": { "type": "string", "enum": ["pending", "successful", "failed", "refunded"] },
+        "accessStatus": { "type": "string", "enum": ["none", "granted", "revoked"] },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "verifiedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "orderId", "userId", "productId", "productName", "originalPrice", "sellingPriceAtPurchase", "finalAmount", "status", "accessStatus"]
     }
   },
   "firestore": {
@@ -205,6 +297,18 @@
     "/auditLogs/{logId}": {
       "schema": { "$ref": "#/entities/AuditLog" },
       "description": "Append-only admin action audit trail"
+    },
+    "/paidProducts/{productId}": {
+      "schema": { "$ref": "#/entities/PaidProduct" },
+      "description": "Dynamic paid content, packages, and courses catalog"
+    },
+    "/offers/{offerId}": {
+      "schema": { "$ref": "#/entities/OfferCoupon" },
+      "description": "Promotional discount offers and coupon codes"
+    },
+    "/purchases/{purchaseId}": {
+      "schema": { "$ref": "#/entities/PurchaseRecord" },
+      "description": "Student purchase transactions and entitlement records"
     }
   }
 }

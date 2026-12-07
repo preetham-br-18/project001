@@ -26,8 +26,16 @@ export default function App() {
   const prevUserUidRef = useRef<string | null>(null);
 
   const navigateToDashboardForUser = (targetUser: UserProfile, adminFlag: boolean) => {
+    const params =
+      typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+    const requestedTab = params?.get('tab');
+    const hasPaymentReturn = Boolean(
+      params?.get('order_id') && params?.get('payment_status') === 'verify'
+    );
     const destination: ActiveTab =
-      adminFlag || targetUser.role === 'admin'
+      requestedTab === 'career' || hasPaymentReturn
+        ? 'career'
+        : adminFlag || targetUser.role === 'admin'
         ? 'admin'
         : targetUser.role === 'company'
         ? 'company'

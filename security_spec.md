@@ -51,4 +51,7 @@
 | 11 | Any user (including Admin) | Update or delete an existing `auditLogs/{logId}` entry | **DENY** (`PERMISSION_DENIED`) |
 | 12 | Intern A (`student`) | ID poisoning (>128 chars or `/` / `..` chars) or shadow field injection | **DENY** (`PERMISSION_DENIED`) |
 | 13 | Intern A (`student`) | Valid sign-up `users/{internA}`, `e_agreements/{internA}`, start `internships/{internA}` at 0%, create/update pending `submissions/{subId}`, mark own notification `isRead: true` | **ALLOW** |
-| 14 | Verified Admin (`adminUsers/{uid}` or UIDs `fEzJGHdgeASWWwE86wkUqhJ2Vs92` / `5zMyE0jJrHM55OVfCYCShOOS1hx1` or verified admin email) | List all users/submissions, approve submission & assign `rubricScore`, update `internships` progress, create `evaluations` & `leaderboard`, append `auditLogs`, manage `tasks`/`domains`/`adminUsers` | **ALLOW** |
+| 14 | Verified Admin (`adminUsers/{uid}` or UIDs `fEzJGHdgeASWWwE86wkUqhJ2Vs92` / `5zMyE0jJrHM55OVfCYCShOOS1hx1` or verified admin email) | List all users/submissions, approve submission & assign `rubricScore`, update `internships` progress, create `evaluations` & `leaderboard`, append `auditLogs`, manage `tasks`/`domains`/`adminUsers`/`paidProducts`/`offers`/`purchases` | **ALLOW** |
+| 15 | Intern A (`student`) | Modify `paidProducts`, `offers`, or create/update `purchases` with `status: 'successful'` or `accessStatus: 'granted'` | **DENY** (`PERMISSION_DENIED`) |
+| 16 | Intern A (`student`) | Read active/visible `paidProducts` & active `offers`, create own `'pending'` purchase record, or read own `purchases` | **ALLOW** |
+

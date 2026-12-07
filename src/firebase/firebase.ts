@@ -14,9 +14,9 @@ import {
   isFirebaseConfigured
 } from './config';
 
-// Log genuine Firestore errors while keeping verbose debug noise off
+// Silence internal transient retry console noise; all real operation failures are caught and classified explicitly
 try {
-  setLogLevel('error');
+  setLogLevel('silent');
 } catch {
   // Ignore
 }
@@ -137,6 +137,17 @@ export async function checkFirestoreServiceAvailability(
   return inFlightAvailabilityCheck;
 }
 
+export async function canQueryFirestoreWithAuth(): Promise<boolean> {
+  if (!isFirebaseConfigured || !auth) return false;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
+  try {
+    await auth.authStateReady();
+  } catch {
+    return false;
+  }
+  return Boolean(auth.currentUser && !auth.currentUser.isAnonymous);
+}
+
 async function testConnection() {
   if (!isFirebaseConfigured) {
     console.warn(
@@ -151,12 +162,14 @@ async function testConnection() {
   if (!availability.available) {
     return;
   }
+  const authed = await canQueryFirestoreWithAuth();
+  if (!authed) {
+    return;
+  }
   try {
     await getDocFromServer(doc(db, 'settings', 'global'));
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.warn('Firestore offline/preview fallback active; using local/backend sync until online.');
-    }
+  } catch {
+    // Connectivity or rules fallbacks are handled cleanly by dataService operations
   }
 }
 if (typeof window !== 'undefined') {

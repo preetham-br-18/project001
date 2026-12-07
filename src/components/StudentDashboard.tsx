@@ -625,14 +625,18 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                 <FileText className="w-3.5 h-3.5" />
                 Official Offer Letter
               </button>
-              {internship.progress >= 100 && onNavigateCareer && (
+              {onNavigateCareer && (
                 <button
                   type="button"
                   onClick={onNavigateCareer}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#057642] text-white text-xs font-semibold cursor-pointer"
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
+                    internship.progress >= 100
+                      ? 'bg-[#057642] text-white'
+                      : 'border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700'
+                  }`}
                 >
                   <Award className="w-3.5 h-3.5" />
-                  Claim Certificate
+                  {internship.progress >= 100 ? 'Claim Certificate & Kit' : 'Paid Packages & Career Kit'}
                 </button>
               )}
             </div>

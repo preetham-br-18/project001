@@ -237,6 +237,119 @@ service cloud.firestore {
         data.timestamp is string && data.timestamp.size() <= 64;
     }
 
+    function isValidPaidProduct(data, productId) {
+      return data.keys().hasAll(['id', 'name', 'category', 'originalPrice', 'sellingPrice', 'isActive', 'isVisible']) &&
+        data.keys().hasOnly([
+          'id', 'name', 'description', 'fullDetails', 'category', 'thumbnailUrl',
+          'originalPrice', 'sellingPrice', 'discountPercentage', 'discountAmount',
+          'features', 'accessDuration', 'currency', 'isActive', 'isVisible',
+          'isFeatured', 'isPopular', 'isRecommended', 'badgeLabel', 'limitedTimeOffer',
+          'offerStartDate', 'offerExpiryDate', 'displayOrder', 'isDeleted',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == productId && data.id.size() <= 128 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 200 &&
+        data.category is string && data.category.size() >= 1 && data.category.size() <= 100 &&
+        data.originalPrice is number && data.originalPrice >= 0 &&
+        data.sellingPrice is number && data.sellingPrice >= 0 && data.sellingPrice <= data.originalPrice &&
+        data.isActive is bool &&
+        data.isVisible is bool &&
+        (!('discountPercentage' in data) || (data.discountPercentage is number && data.discountPercentage >= 0 && data.discountPercentage <= 100)) &&
+        (!('discountAmount' in data) || (data.discountAmount is number && data.discountAmount >= 0)) &&
+        (!('displayOrder' in data) || (data.displayOrder is number && data.displayOrder >= 0)) &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 1000)) &&
+        (!('fullDetails' in data) || (data.fullDetails is string && data.fullDetails.size() <= 10000)) &&
+        (!('thumbnailUrl' in data) || (data.thumbnailUrl is string && data.thumbnailUrl.size() <= 2048)) &&
+        (!('accessDuration' in data) || (data.accessDuration is string && data.accessDuration.size() <= 100)) &&
+        (!('currency' in data) || (data.currency is string && data.currency.size() <= 12)) &&
+        (!('features' in data) || (data.features is list && data.features.size() <= 40)) &&
+        (!('isFeatured' in data) || data.isFeatured is bool) &&
+        (!('isPopular' in data) || data.isPopular is bool) &&
+        (!('isRecommended' in data) || data.isRecommended is bool) &&
+        (!('limitedTimeOffer' in data) || data.limitedTimeOffer is bool) &&
+        (!('isDeleted' in data) || data.isDeleted is bool) &&
+        (!('badgeLabel' in data) || (data.badgeLabel is string && data.badgeLabel.size() <= 64)) &&
+        (!('offerStartDate' in data) || (data.offerStartDate is string && data.offerStartDate.size() <= 64)) &&
+        (!('offerExpiryDate' in data) || (data.offerExpiryDate is string && data.offerExpiryDate.size() <= 64)) &&
+        (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 64)) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
+    }
+
+    function isValidOfferCoupon(data, offerId) {
+      return data.keys().hasAll(['id', 'title', 'discountType', 'discountValue', 'couponCode', 'isActive']) &&
+        data.keys().hasOnly([
+          'id', 'title', 'description', 'discountType', 'discountValue', 'couponCode',
+          'minPurchaseAmount', 'maxDiscountAmount', 'usageLimit', 'usedCount',
+          'validFrom', 'validTo', 'applicableProductIds', 'isActive', 'isDeleted',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == offerId && data.id.size() <= 128 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        data.discountType is string && data.discountType in ['percentage', 'fixed'] &&
+        data.discountValue is number && data.discountValue > 0 &&
+        (data.discountType != 'percentage' || data.discountValue <= 100) &&
+        data.couponCode is string && data.couponCode.size() <= 64 &&
+        data.isActive is bool &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 1000)) &&
+        (!('minPurchaseAmount' in data) || (data.minPurchaseAmount is number && data.minPurchaseAmount >= 0)) &&
+        (!('maxDiscountAmount' in data) || (data.maxDiscountAmount is number && data.maxDiscountAmount >= 0)) &&
+        (!('usageLimit' in data) || (data.usageLimit is number && data.usageLimit >= 0)) &&
+        (!('usedCount' in data) || (data.usedCount is number && data.usedCount >= 0)) &&
+        (!('applicableProductIds' in data) || (data.applicableProductIds is list && data.applicableProductIds.size() <= 100)) &&
+        (!('isDeleted' in data) || data.isDeleted is bool) &&
+        (!('validFrom' in data) || (data.validFrom is string && data.validFrom.size() <= 64)) &&
+        (!('validTo' in data) || (data.validTo is string && data.validTo.size() <= 64)) &&
+        (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 64)) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
+    }
+
+    function isValidPurchase(data, purchaseId) {
+      return data.keys().hasAll([
+          'id', 'orderId', 'userId', 'productId', 'productName',
+          'originalPrice', 'sellingPriceAtPurchase', 'finalAmount', 'status', 'accessStatus'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'orderId', 'cfOrderId', 'paymentSessionId', 'transactionId', 'paymentGateway', 'gatewaySignature',
+          'userId', 'userName', 'userEmail', 'productId', 'productName',
+          'productCategory', 'accessDuration', 'originalPrice', 'sellingPriceAtPurchase',
+          'offerId', 'couponCode', 'offerTitle', 'offerDiscount', 'finalAmount',
+          'currency', 'status', 'accessStatus', 'failureReason',
+          'grantedByAdminId', 'grantedByAdminEmail', 'revokedReason',
+          'createdAt', 'updatedAt', 'verifiedAt'
+        ]) &&
+        data.id is string && data.id == purchaseId && data.id.size() <= 128 &&
+        data.orderId is string && data.orderId.size() >= 1 && data.orderId.size() <= 128 &&
+        (!('cfOrderId' in data) || (data.cfOrderId is string && data.cfOrderId.size() <= 128)) &&
+        (!('paymentSessionId' in data) || (data.paymentSessionId is string && data.paymentSessionId.size() <= 512)) &&
+        data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+        data.productId is string && data.productId.size() >= 1 && data.productId.size() <= 128 &&
+        data.productName is string && data.productName.size() >= 1 && data.productName.size() <= 200 &&
+        data.originalPrice is number && data.originalPrice >= 0 &&
+        data.sellingPriceAtPurchase is number && data.sellingPriceAtPurchase >= 0 &&
+        data.finalAmount is number && data.finalAmount >= 0 &&
+        data.status is string && data.status in ['pending', 'successful', 'failed', 'refunded'] &&
+        data.accessStatus is string && data.accessStatus in ['none', 'granted', 'revoked'] &&
+        (!('offerDiscount' in data) || (data.offerDiscount is number && data.offerDiscount >= 0)) &&
+        (!('paymentGateway' in data) || (data.paymentGateway is string && data.paymentGateway in ['cashfree', 'admin_grant', 'none'])) &&
+        (!('transactionId' in data) || (data.transactionId is string && data.transactionId.size() <= 128)) &&
+        (!('gatewaySignature' in data) || (data.gatewaySignature is string && data.gatewaySignature.size() <= 256)) &&
+        (!('userName' in data) || (data.userName is string && data.userName.size() <= 150)) &&
+        (!('userEmail' in data) || (data.userEmail is string && data.userEmail.size() <= 254)) &&
+        (!('productCategory' in data) || (data.productCategory is string && data.productCategory.size() <= 100)) &&
+        (!('accessDuration' in data) || (data.accessDuration is string && data.accessDuration.size() <= 100)) &&
+        (!('currency' in data) || (data.currency is string && data.currency.size() <= 12)) &&
+        (!('couponCode' in data) || (data.couponCode is string && data.couponCode.size() <= 64)) &&
+        (!('offerId' in data) || (data.offerId is string && data.offerId.size() <= 128)) &&
+        (!('offerTitle' in data) || (data.offerTitle is string && data.offerTitle.size() <= 200)) &&
+        (!('failureReason' in data) || (data.failureReason is string && data.failureReason.size() <= 500)) &&
+        (!('revokedReason' in data) || (data.revokedReason is string && data.revokedReason.size() <= 500)) &&
+        (!('grantedByAdminId' in data) || (data.grantedByAdminId is string && data.grantedByAdminId.size() <= 128)) &&
+        (!('grantedByAdminEmail' in data) || (data.grantedByAdminEmail is string && data.grantedByAdminEmail.size() <= 254)) &&
+        (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 64)) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64)) &&
+        (!('verifiedAt' in data) || (data.verifiedAt is string && data.verifiedAt.size() <= 64));
+    }
+
     // =========================================================================
     // ADMIN ALLOWLIST COLLECTION
     // =========================================================================
@@ -445,6 +558,68 @@ service cloud.firestore {
     match /packageBenefits/{benefitId} {
       allow get, list: if isAuthenticated();
       allow create, update, delete: if isAdmin() && isValidId(benefitId);
+    }
+
+    // =========================================================================
+    // DYNAMIC PRICING, PAID PRODUCTS, OFFERS & PURCHASES
+    // =========================================================================
+    match /paidProducts/{productId} {
+      allow get: if isAuthenticated() && isValidId(productId) && (
+        isAdmin() ||
+        (resource != null && resource.data.isActive == true && resource.data.isVisible == true && (!('isDeleted' in resource.data) || resource.data.isDeleted == false))
+      );
+      allow list: if isAuthenticated() && (
+        isAdmin() ||
+        (resource.data.isActive == true && resource.data.isVisible == true)
+      );
+      allow create, update: if isAdmin() && isValidId(productId) && isValidPaidProduct(incoming(), productId);
+      allow delete: if isAdmin() && isValidId(productId);
+    }
+
+    match /offers/{offerId} {
+      allow get: if isAuthenticated() && isValidId(offerId) && (
+        isAdmin() ||
+        (resource != null && resource.data.isActive == true && (!('isDeleted' in resource.data) || resource.data.isDeleted == false))
+      );
+      allow list: if isAuthenticated() && (
+        isAdmin() ||
+        resource.data.isActive == true
+      );
+      allow create, update: if isAdmin() && isValidId(offerId) && isValidOfferCoupon(incoming(), offerId);
+      allow delete: if isAdmin() && isValidId(offerId);
+    }
+
+    match /purchases/{purchaseId} {
+      allow get: if isAuthenticated() && isValidId(purchaseId) && (
+        isAdmin() ||
+        (resource != null && resource.data.userId == request.auth.uid) ||
+        (resource == null && startsWith(purchaseId, 'pur_' + request.auth.uid + '_'))
+      );
+      allow list: if isAuthenticated() && (isAdmin() || resource.data.userId == request.auth.uid);
+      allow create: if isAuthenticated() && isValidId(purchaseId) && isValidPurchase(incoming(), purchaseId) && (
+        isAdmin() ||
+        (
+          incoming().userId == request.auth.uid &&
+          incoming().status == 'pending' &&
+          incoming().accessStatus == 'none' &&
+          !('verifiedAt' in incoming()) &&
+          !('grantedByAdminId' in incoming()) &&
+          !('grantedByAdminEmail' in incoming()) &&
+          !('gatewaySignature' in incoming())
+        )
+      );
+      allow update: if isAuthenticated() && isValidId(purchaseId) && isValidPurchase(incoming(), purchaseId) && (
+        isAdmin() ||
+        (
+          existing().userId == request.auth.uid &&
+          incoming().userId == existing().userId &&
+          existing().status == 'pending' &&
+          incoming().status == 'failed' &&
+          incoming().accessStatus == 'none' &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'failureReason', 'updatedAt'])
+        )
+      );
+      allow delete: if isAdmin() && isValidId(purchaseId);
     }
 
     match /settings/{settingId} {

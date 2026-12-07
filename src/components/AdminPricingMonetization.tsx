@@ -1,0 +1,2238 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  BarChart3,
+  Package,
+  Tag,
+  Receipt,
+  Plus,
+  Pencil,
+  Trash2,
+  Eye,
+  EyeOff,
+  ArrowUp,
+  ArrowDown,
+  Search,
+  CheckCircle2,
+  XCircle,
+  Clock,
+  AlertTriangle,
+  Download,
+  ShieldCheck,
+  Sparkles,
+  Copy,
+  RefreshCw,
+} from 'lucide-react';
+import {
+  OfferCoupon,
+  PaidProduct,
+  PurchaseRecord,
+  UserProfile,
+} from '../types';
+import { dataService } from '../services/dataService';
+import {
+  computeDiscountPercentage,
+  computeMonetizationAnalytics,
+  computeSellingPriceFromFixedDiscount,
+  computeSellingPriceFromPercent,
+  formatCurrency,
+  getOfferStatus,
+  isProductAvailableForPurchase,
+  validateOfferDraft,
+  validateProductDraft,
+} from '../utils/pricingUtils';
+import { exportToCsv } from '../utils/adminUtils';
+import { useAuth } from '../contexts/AuthContext';
+
+type MonetizationSection = 'analytics' | 'products' | 'offers' | 'purchases';
+
+interface AdminPricingMonetizationProps {
+  users: UserProfile[];
+}
+
+const PRODUCT_CATEGORIES = [
+  'Career Kit',
+  'Course',
+  'Certification Bundle',
+  'Mentorship',
+  'Project Pack',
+  'Placement Prep',
+];
+
+const emptyProductDraft = (nextOrder: number): PaidProduct => ({
+  id: '',
+  name: '',
+  description: '',
+  fullDetails: '',
+  category: 'Career Kit',
+  thumbnailUrl: '',
+  originalPrice: 999,
+  sellingPrice: 199,
+  discountPercentage: 80,
+  discountAmount: 800,
+  features: ['Official Verified Certificate', 'Lifetime Resource Access'],
+  accessDuration: 'Lifetime',
+  currency: 'INR',
+  isActive: true,
+  isVisible: true,
+  isFeatured: false,
+  isPopular: false,
+  isRecommended: false,
+  badgeLabel: '',
+  limitedTimeOffer: false,
+  offerStartDate: '',
+  offerExpiryDate: '',
+  displayOrder: nextOrder,
+  isDeleted: false,
+  createdAt: '',
+  updatedAt: '',
+});
+
+const emptyOfferDraft = (): OfferCoupon => {
+  const today = new Date().toISOString().slice(0, 10);
+  const nextMonth = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  return {
+    id: '',
+    title: '',
+    description: '',
+    discountType: 'percentage',
+    discountValue: 20,
+    couponCode: '',
+    minPurchaseAmount: 0,
+    maxDiscountAmount: undefined,
+    usageLimit: undefined,
+    usedCount: 0,
+    validFrom: today,
+    validTo: nextMonth,
+    applicableProductIds: [],
+    isActive: true,
+    isDeleted: false,
+    createdAt: '',
+    updatedAt: '',
+  };
+};
+
+export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> = ({ users }) => {
+  const { user: adminUser } = useAuth();
+  const [section, setSection] = useState<MonetizationSection>('analytics');
+  const [products, setProducts] = useState<PaidProduct[]>([]);
+  const [offers, setOffers] = useState<OfferCoupon[]>([]);
+  const [purchases, setPurchases] = useState<PurchaseRecord[]>([]);
+  const [gatewayStatus, setGatewayStatus] = useState<{
+    configured: boolean;
+    env?: 'SANDBOX' | 'PRODUCTION';
+    mode?: 'sandbox' | 'production';
+  }>({
+    configured: false,
+    env: 'SANDBOX',
+    mode: 'sandbox',
+  });
+
+  const [toast, setToast] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  // Product filters & editor
+  const [productSearch, setProductSearch] = useState('');
+  const [productCategoryFilter, setProductCategoryFilter] = useState('All');
+  const [editingProduct, setEditingProduct] = useState<PaidProduct | null>(null);
+  const [isNewProduct, setIsNewProduct] = useState(false);
+  const [newFeatureText, setNewFeatureText] = useState('');
+  const [fixedDiscountInput, setFixedDiscountInput] = useState<number>(0);
+
+  // Quick price editor modal
+  const [quickPriceTarget, setQuickPriceTarget] = useState<PaidProduct | null>(null);
+  const [quickSellingPrice, setQuickSellingPrice] = useState<number>(0);
+  const [quickOriginalPrice, setQuickOriginalPrice] = useState<number>(0);
+
+  // Offer editor
+  const [offerSearch, setOfferSearch] = useState('');
+  const [editingOffer, setEditingOffer] = useState<OfferCoupon | null>(null);
+  const [isNewOffer, setIsNewOffer] = useState(false);
+
+  // Purchases filters & modals
+  const [purchaseSearch, setPurchaseSearch] = useState('');
+  const [purchaseStatusFilter, setPurchaseStatusFilter] = useState<string>('all');
+  const [accessModal, setAccessModal] = useState<{
+    purchase: PurchaseRecord;
+    action: 'grant' | 'revoke' | 'refund';
+  } | null>(null);
+  const [accessReason, setAccessReason] = useState('');
+
+  // Manual Grant Access modal
+  const [showManualGrant, setShowManualGrant] = useState(false);
+  const [grantUserId, setGrantUserId] = useState('');
+  const [grantProductId, setGrantProductId] = useState('');
+  const [grantAmountPaid, setGrantAmountPaid] = useState<number>(0);
+  const [grantReason, setGrantReason] = useState('Manual administrator entitlement');
+
+  // Generic delete confirmation
+  const [confirmDelete, setConfirmDelete] = useState<{
+    kind: 'product' | 'offer';
+    id: string;
+    label: string;
+  } | null>(null);
+
+  useEffect(() => {
+    const unsubProd = dataService.subscribePaidProducts(setProducts, true);
+    const unsubOffers = dataService.subscribeOffers(setOffers, true);
+    const unsubPurchases = dataService.subscribePurchases(setPurchases, 'all');
+    dataService.getGatewayStatus().then(setGatewayStatus).catch(() => {});
+
+    return () => {
+      unsubProd();
+      unsubOffers();
+      unsubPurchases();
+    };
+  }, []);
+
+  const showNotice = (type: 'success' | 'error', text: string) => {
+    setToast({ type, text });
+    setTimeout(() => {
+      setToast((prev) => (prev?.text === text ? null : prev));
+    }, 5000);
+  };
+
+  const analytics = useMemo(
+    () => computeMonetizationAnalytics(products, offers, purchases),
+    [products, offers, purchases]
+  );
+
+  const filteredProducts = useMemo(() => {
+    const q = productSearch.trim().toLowerCase();
+    return products
+      .filter((p) => !p.isDeleted)
+      .filter((p) => (productCategoryFilter === 'All' ? true : p.category === productCategoryFilter))
+      .filter(
+        (p) =>
+          !q ||
+          p.name.toLowerCase().includes(q) ||
+          p.id.toLowerCase().includes(q) ||
+          p.category.toLowerCase().includes(q)
+      )
+      .sort((a, b) => (a.displayOrder ?? 999) - (b.displayOrder ?? 999));
+  }, [products, productSearch, productCategoryFilter]);
+
+  const filteredOffers = useMemo(() => {
+    const q = offerSearch.trim().toLowerCase();
+    return offers
+      .filter((o) => !o.isDeleted)
+      .filter(
+        (o) =>
+          !q ||
+          o.title.toLowerCase().includes(q) ||
+          (o.couponCode || '').toLowerCase().includes(q)
+      );
+  }, [offers, offerSearch]);
+
+  const filteredPurchases = useMemo(() => {
+    const q = purchaseSearch.trim().toLowerCase();
+    return purchases
+      .filter((p) => (purchaseStatusFilter === 'all' ? true : p.status === purchaseStatusFilter))
+      .filter(
+        (p) =>
+          !q ||
+          (p.userName || '').toLowerCase().includes(q) ||
+          (p.userEmail || '').toLowerCase().includes(q) ||
+          (p.productName || '').toLowerCase().includes(q) ||
+          (p.orderId || '').toLowerCase().includes(q) ||
+          (p.transactionId || '').toLowerCase().includes(q)
+      );
+  }, [purchases, purchaseSearch, purchaseStatusFilter]);
+
+  // Handlers — Products
+  const openNewProduct = () => {
+    const draft = emptyProductDraft(products.length + 1);
+    setFixedDiscountInput(Math.max(0, draft.originalPrice - draft.sellingPrice));
+    setIsNewProduct(true);
+    setEditingProduct(draft);
+    setNewFeatureText('');
+  };
+
+  const openEditProduct = (prod: PaidProduct) => {
+    setIsNewProduct(false);
+    setEditingProduct({ ...prod, features: [...(prod.features || [])] });
+    setFixedDiscountInput(Math.max(0, prod.originalPrice - prod.sellingPrice));
+    setNewFeatureText('');
+  };
+
+  const handleSaveProduct = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingProduct) return;
+    const finalId =
+      editingProduct.id.trim() ||
+      editingProduct.name
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '') ||
+      `prod-${Date.now()}`;
+
+    const candidate: PaidProduct = {
+      ...editingProduct,
+      id: finalId,
+      discountPercentage: computeDiscountPercentage(
+        editingProduct.originalPrice,
+        editingProduct.sellingPrice
+      ),
+      discountAmount: Math.max(0, editingProduct.originalPrice - editingProduct.sellingPrice),
+    };
+
+    const validationErr = validateProductDraft(candidate);
+    if (validationErr) {
+      showNotice('error', validationErr);
+      return;
+    }
+
+    setBusyId(candidate.id);
+    try {
+      await dataService.savePaidProduct(candidate);
+      showNotice('success', `Saved "${candidate.name}" (${formatCurrency(candidate.sellingPrice, candidate.currency)}).`);
+      setEditingProduct(null);
+    } catch (err: any) {
+      showNotice('error', err?.message || 'Failed to save paid product.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleQuickAdjustPrice = async (prod: PaidProduct, delta: number) => {
+    const nextPrice = Math.min(prod.originalPrice, Math.max(0, prod.sellingPrice + delta));
+    setBusyId(prod.id);
+    try {
+      await dataService.savePaidProduct({
+        ...prod,
+        sellingPrice: nextPrice,
+        discountPercentage: computeDiscountPercentage(prod.originalPrice, nextPrice),
+      });
+      showNotice('success', `Updated "${prod.name}" selling price to ${formatCurrency(nextPrice, prod.currency)}.`);
+    } catch (err: any) {
+      showNotice('error', err?.message || 'Could not update price.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleQuickPriceModalSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!quickPriceTarget) return;
+    if (quickOriginalPrice < 0 || quickSellingPrice < 0 || quickSellingPrice > quickOriginalPrice) {
+      showNotice('error', 'Selling price must be >= 0 and <= original price.');
+      return;
+    }
+    setBusyId(quickPriceTarget.id);
+    try {
+      await dataService.savePaidProduct({
+        ...quickPriceTarget,
+        originalPrice: quickOriginalPrice,
+        sellingPrice: quickSellingPrice,
+        discountPercentage: computeDiscountPercentage(quickOriginalPrice, quickSellingPrice),
+      });
+      showNotice('success', `Updated pricing for "${quickPriceTarget.name}".`);
+      setQuickPriceTarget(null);
+    } catch (err: any) {
+      showNotice('error', err?.message || 'Price update failed.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleToggleProductField = async (
+    prod: PaidProduct,
+    field: 'isActive' | 'isVisible' | 'isFeatured' | 'isPopular' | 'isRecommended'
+  ) => {
+    setBusyId(prod.id);
+    try {
+      await dataService.savePaidProduct({
+        ...prod,
+        [field]: !prod[field],
+      });
+    } catch (err: any) {
+      showNotice('error', err?.message || 'Could not update product status.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleMoveDisplayOrder = async (prod: PaidProduct, direction: -1 | 1) => {
+    const sorted = [...filteredProducts];
+    const index = sorted.findIndex((p) => p.id === prod.id);
+    const swapIndex = index + direction;
+    if (index < 0 || swapIndex < 0 || swapIndex >= sorted.length) return;
+    const neighbor = sorted[swapIndex];
+    const currentOrder = prod.displayOrder ?? index + 1;
+    const neighborOrder = neighbor.displayOrder ?? swapIndex + 1;
+    setBusyId(prod.id);
+    try {
+      await Promise.all([
+        dataService.savePaidProduct({ ...prod, displayOrder: neighborOrder }),
+        dataService.savePaidProduct({ ...neighbor, displayOrder: currentOrder }),
+      ]);
+      showNotice('success', 'Product display order updated.');
+    } catch (err: any) {
+      showNotice('error', err?.message || 'Failed to reorder products.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  // Handlers — Offers
+  const openNewOffer = () => {
+    setIsNewOffer(true);
+    setEditingOffer(emptyOfferDraft());
+  };
+
+  const openEditOffer = (offer: OfferCoupon) => {
+    setIsNewOffer(false);
+    setEditingOffer({ ...offer, applicableProductIds: [...(offer.applicableProductIds || [])] });
+  };
+
+  const generateCouponCode = () => {
+    if (!editingOffer) return;
+    const code = `VIR${Math.random().toString(36).substring(2, 6).toUpperCase()}${editingOffer.discountValue || 10}`;
+    setEditingOffer({ ...editingOffer, couponCode: code });
+  };
+
+  const handleSaveOffer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingOffer) return;
+    const finalId =
+      editingOffer.id.trim() ||
+      `offer-${(editingOffer.couponCode || editingOffer.title)
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .slice(0, 24)}-${Date.now().toString(36)}`;
+
+    const candidate: OfferCoupon = {
+      ...editingOffer,
+      id: finalId,
+      couponCode: (editingOffer.couponCode || '').trim().toUpperCase(),
+    };
+
+    const err = validateOfferDraft(candidate);
+    if (err) {
+      showNotice('error', err);
+      return;
+    }
+
+    setBusyId(candidate.id);
+    try {
+      await dataService.saveOffer(candidate);
+      showNotice('success', `Saved offer "${candidate.title}" (${candidate.couponCode || 'Auto'}).`);
+      setEditingOffer(null);
+    } catch (e: any) {
+      showNotice('error', e?.message || 'Could not save offer.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleToggleOfferActive = async (offer: OfferCoupon) => {
+    setBusyId(offer.id);
+    try {
+      await dataService.saveOffer({ ...offer, isActive: !offer.isActive });
+      showNotice('success', `Offer "${offer.title}" ${!offer.isActive ? 'enabled' : 'disabled'}.`);
+    } catch (err: any) {
+      showNotice('error', err?.message || 'Could not toggle offer.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  // Handlers — Purchases
+  const handleConfirmPurchaseAccess = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!accessModal) return;
+    setBusyId(accessModal.purchase.id);
+    try {
+      await dataService.adminUpdatePurchaseAccess(
+        accessModal.purchase,
+        accessModal.action,
+        accessReason.trim() || undefined
+      );
+      showNotice(
+        'success',
+        `Purchase ${accessModal.purchase.orderId} updated (${accessModal.action.toUpperCase()}).`
+      );
+      setAccessModal(null);
+      setAccessReason('');
+    } catch (err: any) {
+      showNotice('error', err?.message || 'Could not update purchase access.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleManualGrantSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const targetUser = users.find((u) => u.uid === grantUserId);
+    const targetProduct = products.find((p) => p.id === grantProductId);
+    if (!targetUser || !targetProduct) {
+      showNotice('error', 'Select both a student and a paid product.');
+      return;
+    }
+    setBusyId('manual-grant');
+    try {
+      await dataService.adminGrantDirectPurchase({
+        userId: targetUser.uid,
+        userName: targetUser.name,
+        userEmail: targetUser.email,
+        product: targetProduct,
+        reason: grantReason.trim() || 'Administrator entitlement grant',
+        amountPaid: grantAmountPaid,
+      });
+      showNotice('success', `Granted "${targetProduct.name}" access to ${targetUser.name}.`);
+      setShowManualGrant(false);
+    } catch (err: any) {
+      showNotice('error', err?.message || 'Could not grant access.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!confirmDelete) return;
+    setBusyId(confirmDelete.id);
+    try {
+      if (confirmDelete.kind === 'product') {
+        await dataService.deletePaidProduct(confirmDelete.id);
+        showNotice('success', `Deactivated & removed "${confirmDelete.label}" from active catalog.`);
+      } else {
+        await dataService.deleteOffer(confirmDelete.id);
+        showNotice('success', `Deleted offer "${confirmDelete.label}".`);
+      }
+      setConfirmDelete(null);
+    } catch (err: any) {
+      showNotice('error', err?.message || 'Delete operation failed.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleExportPurchases = () => {
+    exportToCsv(
+      'virintern-purchases.csv',
+      [
+        'Purchase ID',
+        'Order ID',
+        'Transaction ID',
+        'Student Name',
+        'Student Email',
+        'Product Name',
+        'Original Price',
+        'Selling Price',
+        'Coupon Code',
+        'Discount',
+        'Final Paid Amount',
+        'Currency',
+        'Status',
+        'Access Status',
+        'Created At',
+      ],
+      filteredPurchases.map((p) => [
+        p.id,
+        p.orderId,
+        p.transactionId || '',
+        p.userName,
+        p.userEmail,
+        p.productName,
+        p.originalPrice,
+        p.sellingPriceAtPurchase,
+        p.couponCode || '',
+        p.offerDiscount || 0,
+        p.finalAmount,
+        p.currency,
+        p.status,
+        p.accessStatus,
+        p.createdAt,
+      ])
+    );
+  };
+
+  const navItems: { id: MonetizationSection; label: string; icon: React.ReactNode; count?: number }[] = [
+    { id: 'analytics', label: 'Overview & Analytics', icon: <BarChart3 className="w-4 h-4" /> },
+    {
+      id: 'products',
+      label: 'Paid Content & Pricing',
+      icon: <Package className="w-4 h-4" />,
+      count: products.filter((p) => !p.isDeleted).length,
+    },
+    {
+      id: 'offers',
+      label: 'Offers & Coupons',
+      icon: <Tag className="w-4 h-4" />,
+      count: offers.filter((o) => !o.isDeleted).length,
+    },
+    {
+      id: 'purchases',
+      label: 'Purchase Management',
+      icon: <Receipt className="w-4 h-4" />,
+      count: purchases.length,
+    },
+  ];
+
+  return (
+    <div className="space-y-4">
+      {toast && (
+        <div
+          className={`p-3.5 rounded-xl border text-xs font-semibold flex items-center justify-between gap-3 ${
+            toast.type === 'success'
+              ? 'bg-emerald-50 border-emerald-200 text-[#057642]'
+              : 'bg-red-50 border-red-200 text-red-700'
+          }`}
+        >
+          <span>{toast.text}</span>
+          <button
+            type="button"
+            onClick={() => setToast(null)}
+            className="text-xs underline cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+        {/* Clean Sidebar Navigation */}
+        <aside className="lg:col-span-3 bg-white rounded-2xl border border-[#E0DFDC] p-3 space-y-1.5">
+          <div className="px-3 py-2 border-b border-[#E0DFDC] mb-1">
+            <p className="text-xs font-bold uppercase tracking-wider text-[#666666]">
+              Pricing & Monetization
+            </p>
+            <p className="text-[11px] text-[#666666] mt-0.5">
+              Dynamic catalog, coupons & verified ledger
+            </p>
+          </div>
+
+          {navItems.map((item) => {
+            const active = section === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setSection(item.id)}
+                className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold transition-colors cursor-pointer ${
+                  active
+                    ? 'bg-[#EEF3F8] text-[#0A66C2]'
+                    : 'text-[#191919] hover:bg-slate-50'
+                }`}
+              >
+                <span className="flex items-center gap-2.5">
+                  {item.icon}
+                  <span>{item.label}</span>
+                </span>
+                {typeof item.count === 'number' && (
+                  <span
+                    className={`px-2 py-0.5 rounded-md text-[11px] font-bold tabular-nums ${
+                      active ? 'bg-white text-[#0A66C2]' : 'bg-slate-100 text-[#666666]'
+                    }`}
+                  >
+                    {item.count}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+
+          <div className="mt-3 pt-3 border-t border-[#E0DFDC] px-3 pb-1 space-y-1.5">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="text-[#666666] font-medium">Payment Gateway</span>
+              <span
+                className={`font-bold ${
+                  gatewayStatus.configured ? 'text-[#057642]' : 'text-amber-700'
+                }`}
+              >
+                {gatewayStatus.configured
+                  ? `Cashfree (${gatewayStatus.env || 'SANDBOX'})`
+                  : 'Keys Required'}
+              </span>
+            </div>
+            {!gatewayStatus.configured && (
+              <p className="text-[11px] text-[#666666] leading-snug">
+                Set <code className="font-mono text-[10px]">CASHFREE_APP_ID</code>,{' '}
+                <code className="font-mono text-[10px]">CASHFREE_SECRET_KEY</code> &{' '}
+                <code className="font-mono text-[10px]">CASHFREE_ENV</code> in environment variables for online checkout. Admin manual grants work anytime.
+              </p>
+            )}
+          </div>
+        </aside>
+
+        {/* Main Workspace */}
+        <div className="lg:col-span-9 space-y-5">
+          {/* SECTION 1: ANALYTICS & OVERVIEW */}
+          {section === 'analytics' && (
+            <div className="space-y-5">
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-4">
+                <div className="bg-white rounded-2xl border border-[#E0DFDC] p-4">
+                  <p className="text-xs font-medium text-[#666666]">Total Verified Revenue</p>
+                  <p className="text-2xl font-extrabold text-[#191919] mt-1 tabular-nums">
+                    {formatCurrency(analytics.totalRevenue)}
+                  </p>
+                  <p className="text-[11px] text-[#057642] mt-1 font-medium">
+                    Successful payments only
+                  </p>
+                </div>
+
+                <div className="bg-white rounded-2xl border border-[#E0DFDC] p-4">
+                  <p className="text-xs font-medium text-[#666666]">Successful Purchases</p>
+                  <p className="text-2xl font-extrabold text-[#057642] mt-1 tabular-nums">
+                    {analytics.successfulPurchases}
+                  </p>
+                  <p className="text-[11px] text-[#666666] mt-1 tabular-nums">
+                    {analytics.activeProductsCount} active offerings
+                  </p>
+                </div>
+
+                <div className="bg-white rounded-2xl border border-[#E0DFDC] p-4">
+                  <p className="text-xs font-medium text-[#666666]">Pending / Failed</p>
+                  <p className="text-2xl font-extrabold text-[#191919] mt-1 tabular-nums">
+                    {analytics.pendingPurchases} / {analytics.failedPurchases}
+                  </p>
+                  <p className="text-[11px] text-[#666666] mt-1 tabular-nums">
+                    {analytics.refundedPurchases} refunded
+                  </p>
+                </div>
+
+                <div className="bg-white rounded-2xl border border-[#E0DFDC] p-4">
+                  <p className="text-xs font-medium text-[#666666]">Active Offers & Coupons</p>
+                  <p className="text-2xl font-extrabold text-[#0A66C2] mt-1 tabular-nums">
+                    {analytics.activeOffersCount}
+                  </p>
+                  <p className="text-[11px] text-[#666666] mt-1 tabular-nums">
+                    {analytics.expiredOffersCount} expired campaigns
+                  </p>
+                </div>
+
+                <div className="bg-white rounded-2xl border border-[#E0DFDC] p-4 col-span-2">
+                  <p className="text-xs font-medium text-[#666666]">Most Purchased Packages</p>
+                  {analytics.topPackages.length === 0 ? (
+                    <p className="text-xs text-[#666666] mt-2">
+                      No verified purchases recorded yet. Metrics update automatically as real transactions complete.
+                    </p>
+                  ) : (
+                    <div className="mt-2 space-y-1.5">
+                      {analytics.topPackages.slice(0, 3).map((pkg) => (
+                        <div
+                          key={pkg.productId}
+                          className="flex items-center justify-between text-xs"
+                        >
+                          <span className="font-semibold text-[#191919] truncate">
+                            {pkg.productName}
+                          </span>
+                          <span className="font-bold text-[#0A66C2] tabular-nums shrink-0 ml-2">
+                            {pkg.purchaseCount} sold • {formatCurrency(pkg.revenue)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Revenue by Product */}
+              <div className="bg-white rounded-2xl border border-[#E0DFDC] p-5 space-y-3">
+                <h2 className="text-base font-bold text-[#191919]">Revenue Breakdown by Product</h2>
+                {analytics.revenueByProduct.length === 0 ? (
+                  <p className="text-xs text-[#666666]">
+                    Revenue rows will appear once verified or admin-granted purchases exist.
+                  </p>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead>
+                        <tr className="border-b border-[#E0DFDC] text-[#666666]">
+                          <th className="py-2 pr-3 font-semibold">Product</th>
+                          <th className="py-2 px-3 font-semibold">Category</th>
+                          <th className="py-2 px-3 font-semibold text-right">Purchases</th>
+                          <th className="py-2 pl-3 font-semibold text-right">Revenue</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {analytics.revenueByProduct.map((row) => (
+                          <tr key={row.productId}>
+                            <td className="py-2.5 pr-3 font-semibold text-[#191919]">
+                              {row.productName}
+                            </td>
+                            <td className="py-2.5 px-3 text-[#666666]">{row.category}</td>
+                            <td className="py-2.5 px-3 text-right tabular-nums">
+                              {row.purchaseCount}
+                            </td>
+                            <td className="py-2.5 pl-3 text-right font-bold text-[#057642] tabular-nums">
+                              {formatCurrency(row.revenue)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+
+              {/* Recent Transactions */}
+              <div className="bg-white rounded-2xl border border-[#E0DFDC] p-5 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h2 className="text-base font-bold text-[#191919]">Recent Transactions</h2>
+                  <button
+                    type="button"
+                    onClick={() => setSection('purchases')}
+                    className="text-xs font-semibold text-[#0A66C2] hover:underline cursor-pointer"
+                  >
+                    Manage All Purchases
+                  </button>
+                </div>
+                {analytics.recentTransactions.length === 0 ? (
+                  <p className="text-xs text-[#666666]">No purchase transactions recorded yet.</p>
+                ) : (
+                  <div className="divide-y divide-slate-100 text-xs">
+                    {analytics.recentTransactions.slice(0, 8).map((tx) => (
+                      <div
+                        key={tx.id}
+                        className="py-2.5 flex flex-wrap items-center justify-between gap-2"
+                      >
+                        <div>
+                          <p className="font-semibold text-[#191919]">
+                            {tx.userName} • {tx.productName}
+                          </p>
+                          <p className="text-[#666666]">
+                            {tx.userEmail} • Order {tx.orderId} •{' '}
+                            {new Date(tx.createdAt).toLocaleString()}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-3">
+                          <span className="font-bold text-[#191919] tabular-nums">
+                            {formatCurrency(tx.finalAmount, tx.currency)}
+                          </span>
+                          <span
+                            className={`px-2 py-0.5 rounded-md text-[11px] font-bold uppercase ${
+                              tx.status === 'successful'
+                                ? 'bg-emerald-50 text-[#057642]'
+                                : tx.status === 'pending'
+                                ? 'bg-amber-50 text-amber-800'
+                                : tx.status === 'refunded'
+                                ? 'bg-slate-100 text-slate-700'
+                                : 'bg-red-50 text-red-700'
+                            }`}
+                          >
+                            {tx.status}
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* SECTION 2: PAID CONTENT & PRICING */}
+          {section === 'products' && (
+            <div className="bg-white rounded-2xl border border-[#E0DFDC] p-5 space-y-5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-lg font-bold text-[#191919]">
+                    Paid Content, Courses & Packages
+                  </h2>
+                  <p className="text-xs text-[#666666]">
+                    Manage prices, discounts, visibility, display order, and offer expiry windows in real time
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={openNewProduct}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#0A66C2] hover:bg-[#004182] text-white text-xs font-semibold cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" />
+                  Add Paid Product
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2.5">
+                <div className="relative flex-1 min-w-[200px]">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                  <input
+                    type="text"
+                    value={productSearch}
+                    onChange={(e) => setProductSearch(e.target.value)}
+                    placeholder="Search products by name, ID, or category..."
+                    className="w-full pl-9 pr-3 py-2 rounded-lg border border-[#E0DFDC] text-xs focus:outline-none focus:border-[#0A66C2]"
+                  />
+                </div>
+                <select
+                  value={productCategoryFilter}
+                  onChange={(e) => setProductCategoryFilter(e.target.value)}
+                  className="px-3 py-2 rounded-lg border border-[#E0DFDC] text-xs bg-white focus:outline-none focus:border-[#0A66C2]"
+                >
+                  <option value="All">All Categories</option>
+                  {PRODUCT_CATEGORIES.map((cat) => (
+                    <option key={cat} value={cat}>
+                      {cat}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {filteredProducts.length === 0 ? (
+                <div className="p-8 text-center rounded-xl border border-dashed border-[#E0DFDC] text-xs text-[#666666]">
+                  No paid products match your filter. Click "Add Paid Product" to create one.
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {filteredProducts.map((prod, idx) => {
+                    const liveAvailable = isProductAvailableForPurchase(prod);
+                    const isBusy = busyId === prod.id;
+                    return (
+                      <div
+                        key={prod.id}
+                        className="rounded-xl border border-[#E0DFDC] p-4 space-y-3 bg-white"
+                      >
+                        <div className="flex flex-col md:flex-row md:items-start justify-between gap-4">
+                          <div className="flex items-start gap-3">
+                            {prod.thumbnailUrl ? (
+                              <img
+                                src={prod.thumbnailUrl}
+                                alt={prod.name}
+                                className="w-14 h-14 rounded-lg object-cover border border-[#E0DFDC] shrink-0"
+                              />
+                            ) : (
+                              <div className="w-14 h-14 rounded-lg bg-[#EEF3F8] border border-[#E0DFDC] flex items-center justify-center text-[#0A66C2] font-bold text-sm shrink-0">
+                                {prod.name.slice(0, 2).toUpperCase()}
+                              </div>
+                            )}
+                            <div>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="text-[11px] font-mono text-[#666666] tabular-nums">
+                                  #{prod.displayOrder}
+                                </span>
+                                <h3 className="text-sm font-bold text-[#191919]">{prod.name}</h3>
+                                <span className="text-[11px] font-semibold text-[#0A66C2]">
+                                  {prod.category}
+                                </span>
+                                {prod.badgeLabel && (
+                                  <span className="text-[11px] font-semibold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded">
+                                    {prod.badgeLabel}
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-xs text-[#666666] mt-0.5">{prod.description}</p>
+                              <div className="flex flex-wrap items-center gap-3 mt-1.5 text-[11px] text-[#666666]">
+                                <span>ID: <code className="font-mono">{prod.id}</code></span>
+                                <span>Access: {prod.accessDuration}</span>
+                                <span>{prod.features?.length || 0} included items</span>
+                                {prod.offerExpiryDate && (
+                                  <span>
+                                    Window: {prod.offerStartDate || 'Now'} to {prod.offerExpiryDate}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+
+                          {/* Pricing & Quick Controls */}
+                          <div className="flex flex-col sm:items-end gap-1.5 shrink-0">
+                            <div className="flex items-baseline gap-2">
+                              {prod.originalPrice > prod.sellingPrice && (
+                                <span className="text-xs text-slate-400 line-through tabular-nums">
+                                  {formatCurrency(prod.originalPrice, prod.currency)}
+                                </span>
+                              )}
+                              <span className="text-lg font-extrabold text-[#191919] tabular-nums">
+                                {formatCurrency(prod.sellingPrice, prod.currency)}
+                              </span>
+                              {prod.discountPercentage > 0 && (
+                                <span className="text-xs font-bold text-[#057642] tabular-nums">
+                                  ({prod.discountPercentage}% off)
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => handleQuickAdjustPrice(prod, -50)}
+                                className="px-2 py-1 rounded border border-[#E0DFDC] text-[11px] font-semibold text-[#191919] hover:bg-slate-50 cursor-pointer tabular-nums"
+                                title="Decrease selling price by 50"
+                              >
+                                -50
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => handleQuickAdjustPrice(prod, 50)}
+                                className="px-2 py-1 rounded border border-[#E0DFDC] text-[11px] font-semibold text-[#191919] hover:bg-slate-50 cursor-pointer tabular-nums"
+                                title="Increase selling price by 50"
+                              >
+                                +50
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setQuickPriceTarget(prod);
+                                  setQuickOriginalPrice(prod.originalPrice);
+                                  setQuickSellingPrice(prod.sellingPrice);
+                                }}
+                                className="px-2.5 py-1 rounded border border-[#E0DFDC] text-[11px] font-semibold text-[#0A66C2] hover:bg-[#EEF3F8] cursor-pointer"
+                              >
+                                Set Price
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Status Toggles & Action Row */}
+                        <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleToggleProductField(prod, 'isActive')}
+                              className={`px-2.5 py-1 rounded-md font-semibold cursor-pointer ${
+                                prod.isActive
+                                  ? 'bg-emerald-50 text-[#057642]'
+                                  : 'bg-slate-100 text-slate-600'
+                              }`}
+                            >
+                              {prod.isActive ? 'Active' : 'Inactive'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleToggleProductField(prod, 'isVisible')}
+                              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md font-semibold cursor-pointer ${
+                                prod.isVisible
+                                  ? 'bg-blue-50 text-[#0A66C2]'
+                                  : 'bg-slate-100 text-slate-600'
+                              }`}
+                            >
+                              {prod.isVisible ? (
+                                <Eye className="w-3.5 h-3.5" />
+                              ) : (
+                                <EyeOff className="w-3.5 h-3.5" />
+                              )}
+                              {prod.isVisible ? 'Visible' : 'Hidden'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleToggleProductField(prod, 'isFeatured')}
+                              className={`px-2.5 py-1 rounded-md font-semibold cursor-pointer ${
+                                prod.isFeatured
+                                  ? 'bg-indigo-50 text-indigo-700'
+                                  : 'bg-slate-50 text-slate-500 border border-[#E0DFDC]'
+                              }`}
+                            >
+                              Featured
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleToggleProductField(prod, 'isPopular')}
+                              className={`px-2.5 py-1 rounded-md font-semibold cursor-pointer ${
+                                prod.isPopular
+                                  ? 'bg-amber-50 text-amber-800'
+                                  : 'bg-slate-50 text-slate-500 border border-[#E0DFDC]'
+                              }`}
+                            >
+                              Popular
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleToggleProductField(prod, 'isRecommended')}
+                              className={`px-2.5 py-1 rounded-md font-semibold cursor-pointer ${
+                                prod.isRecommended
+                                  ? 'bg-emerald-50 text-[#057642]'
+                                  : 'bg-slate-50 text-slate-500 border border-[#E0DFDC]'
+                              }`}
+                            >
+                              Recommended
+                            </button>
+                            {!liveAvailable && prod.isActive && prod.isVisible && (
+                              <span className="text-[11px] font-semibold text-amber-700">
+                                Offer window outside current date
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={idx === 0 || isBusy}
+                              onClick={() => handleMoveDisplayOrder(prod, -1)}
+                              className="p-1.5 rounded border border-[#E0DFDC] text-slate-600 hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
+                              title="Move up"
+                            >
+                              <ArrowUp className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={idx === filteredProducts.length - 1 || isBusy}
+                              onClick={() => handleMoveDisplayOrder(prod, 1)}
+                              className="p-1.5 rounded border border-[#E0DFDC] text-slate-600 hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
+                              title="Move down"
+                            >
+                              <ArrowDown className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openEditProduct(prod)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[#E0DFDC] font-semibold text-[#191919] hover:bg-slate-50 cursor-pointer"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setConfirmDelete({ kind: 'product', id: prod.id, label: prod.name })
+                              }
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-red-200 font-semibold text-red-700 hover:bg-red-50 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              Remove
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* SECTION 3: OFFERS & COUPONS */}
+          {section === 'offers' && (
+            <div className="bg-white rounded-2xl border border-[#E0DFDC] p-5 space-y-5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-lg font-bold text-[#191919]">Offers & Coupon Management</h2>
+                  <p className="text-xs text-[#666666]">
+                    Configure percentage or fixed discounts, minimum purchase thresholds, usage caps, and validity dates
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={openNewOffer}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#0A66C2] hover:bg-[#004182] text-white text-xs font-semibold cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" />
+                  Create Offer / Coupon
+                </button>
+              </div>
+
+              <div className="relative max-w-md">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                <input
+                  type="text"
+                  value={offerSearch}
+                  onChange={(e) => setOfferSearch(e.target.value)}
+                  placeholder="Search offers by title or coupon code..."
+                  className="w-full pl-9 pr-3 py-2 rounded-lg border border-[#E0DFDC] text-xs focus:outline-none focus:border-[#0A66C2]"
+                />
+              </div>
+
+              {filteredOffers.length === 0 ? (
+                <div className="p-8 text-center rounded-xl border border-dashed border-[#E0DFDC] text-xs text-[#666666]">
+                  No offers or coupons created yet. Create a promotional code for your paid offerings.
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {filteredOffers.map((offer) => {
+                    const status = getOfferStatus(offer);
+                    const statusBadge =
+                      status === 'active'
+                        ? 'bg-emerald-50 text-[#057642]'
+                        : status === 'scheduled'
+                        ? 'bg-blue-50 text-[#0A66C2]'
+                        : status === 'expired'
+                        ? 'bg-amber-50 text-amber-800'
+                        : 'bg-slate-100 text-slate-600';
+
+                    return (
+                      <div
+                        key={offer.id}
+                        className="rounded-xl border border-[#E0DFDC] p-4 flex flex-col md:flex-row md:items-center justify-between gap-4"
+                      >
+                        <div className="space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono font-bold text-xs px-2 py-0.5 rounded bg-[#EEF3F8] text-[#0A66C2]">
+                              {offer.couponCode || 'AUTO'}
+                            </span>
+                            <h3 className="text-sm font-bold text-[#191919]">{offer.title}</h3>
+                            <span className={`px-2 py-0.5 rounded text-[11px] font-bold uppercase ${statusBadge}`}>
+                              {status}
+                            </span>
+                          </div>
+                          {offer.description && (
+                            <p className="text-xs text-[#666666]">{offer.description}</p>
+                          )}
+                          <div className="flex flex-wrap items-center gap-3 text-[11px] text-[#666666] tabular-nums">
+                            <span className="font-semibold text-[#191919]">
+                              {offer.discountType === 'percentage'
+                                ? `${offer.discountValue}% off`
+                                : `${formatCurrency(offer.discountValue)} off`}
+                            </span>
+                            <span>Min purchase: {formatCurrency(offer.minPurchaseAmount || 0)}</span>
+                            {offer.maxDiscountAmount ? (
+                              <span>Max cap: {formatCurrency(offer.maxDiscountAmount)}</span>
+                            ) : null}
+                            <span>
+                              Used: {offer.usedCount}
+                              {offer.usageLimit ? ` / ${offer.usageLimit}` : ' (unlimited)'}
+                            </span>
+                            <span>
+                              Valid: {offer.validFrom} to {offer.validTo}
+                            </span>
+                            <span>
+                              Scope:{' '}
+                              {offer.applicableProductIds?.length
+                                ? `${offer.applicableProductIds.length} product(s)`
+                                : 'All products'}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 shrink-0 text-xs">
+                          <button
+                            type="button"
+                            disabled={busyId === offer.id}
+                            onClick={() => handleToggleOfferActive(offer)}
+                            className={`px-3 py-1.5 rounded-lg font-semibold cursor-pointer ${
+                              offer.isActive
+                                ? 'bg-slate-100 text-[#191919] hover:bg-slate-200'
+                                : 'bg-emerald-50 text-[#057642] hover:bg-emerald-100'
+                            }`}
+                          >
+                            {offer.isActive ? 'Disable' : 'Enable'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openEditOffer(offer)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E0DFDC] font-semibold text-[#191919] hover:bg-slate-50 cursor-pointer"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setConfirmDelete({ kind: 'offer', id: offer.id, label: offer.title })
+                            }
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-red-200 font-semibold text-red-700 hover:bg-red-50 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            Delete
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* SECTION 4: PURCHASE MANAGEMENT */}
+          {section === 'purchases' && (
+            <div className="bg-white rounded-2xl border border-[#E0DFDC] p-5 space-y-5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-lg font-bold text-[#191919]">
+                    Purchase Ledger & Access Control
+                  </h2>
+                  <p className="text-xs text-[#666666]">
+                    Total Revenue:{' '}
+                    <span className="font-bold text-[#057642] tabular-nums">
+                      {formatCurrency(analytics.totalRevenue)}
+                    </span>{' '}
+                    • {analytics.successfulPurchases} successful • {analytics.pendingPurchases} pending
+                  </p>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setGrantUserId(users.find((u) => u.role === 'student')?.uid || users[0]?.uid || '');
+                      setGrantProductId(products[0]?.id || '');
+                      setGrantAmountPaid(0);
+                      setShowManualGrant(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0A66C2] hover:bg-[#004182] text-white text-xs font-semibold cursor-pointer"
+                  >
+                    <ShieldCheck className="w-4 h-4" />
+                    Grant Manual Access
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleExportPurchases}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#E0DFDC] text-xs font-semibold text-[#191919] hover:bg-slate-50 cursor-pointer"
+                  >
+                    <Download className="w-4 h-4" />
+                    Export CSV
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                <div className="relative flex-1">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                  <input
+                    type="text"
+                    value={purchaseSearch}
+                    onChange={(e) => setPurchaseSearch(e.target.value)}
+                    placeholder="Search student name, email, product, order ID, or transaction ID..."
+                    className="w-full pl-9 pr-3 py-2 rounded-lg border border-[#E0DFDC] text-xs focus:outline-none focus:border-[#0A66C2]"
+                  />
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {(['all', 'successful', 'pending', 'failed', 'refunded'] as const).map((st) => (
+                    <button
+                      key={st}
+                      type="button"
+                      onClick={() => setPurchaseStatusFilter(st)}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold capitalize cursor-pointer ${
+                        purchaseStatusFilter === st
+                          ? 'bg-[#0A66C2] text-white'
+                          : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                      }`}
+                    >
+                      {st}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {filteredPurchases.length === 0 ? (
+                <div className="p-8 text-center rounded-xl border border-dashed border-[#E0DFDC] text-xs text-[#666666]">
+                  No purchase records match the selected filters.
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-[#E0DFDC] text-[#666666]">
+                        <th className="py-2 pr-3 font-semibold">Student</th>
+                        <th className="py-2 px-3 font-semibold">Product (Snapshot)</th>
+                        <th className="py-2 px-3 font-semibold">Amount & Coupon</th>
+                        <th className="py-2 px-3 font-semibold">Gateway / Ref</th>
+                        <th className="py-2 px-3 font-semibold">Status & Access</th>
+                        <th className="py-2 pl-3 font-semibold text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {filteredPurchases.map((pur) => (
+                        <tr key={pur.id} className="align-top">
+                          <td className="py-3 pr-3">
+                            <p className="font-semibold text-[#191919]">{pur.userName}</p>
+                            <p className="text-[#666666]">{pur.userEmail}</p>
+                            <p className="text-[11px] text-slate-400">
+                              {new Date(pur.createdAt).toLocaleString()}
+                            </p>
+                          </td>
+                          <td className="py-3 px-3">
+                            <p className="font-semibold text-[#191919]">{pur.productName}</p>
+                            <p className="text-[#666666]">
+                              {pur.productCategory} • {pur.accessDuration}
+                            </p>
+                          </td>
+                          <td className="py-3 px-3 tabular-nums">
+                            <p className="font-bold text-[#191919]">
+                              {formatCurrency(pur.finalAmount, pur.currency)}
+                            </p>
+                            <p className="text-[11px] text-[#666666]">
+                              List {formatCurrency(pur.sellingPriceAtPurchase, pur.currency)} (Orig{' '}
+                              {formatCurrency(pur.originalPrice, pur.currency)})
+                            </p>
+                            {pur.couponCode && (
+                              <p className="text-[11px] text-[#057642] font-semibold">
+                                {pur.couponCode} (-{formatCurrency(pur.offerDiscount, pur.currency)})
+                              </p>
+                            )}
+                          </td>
+                          <td className="py-3 px-3 font-mono text-[11px] text-[#666666]">
+                            <p>{pur.paymentGateway}</p>
+                            <p className="text-[#191919]">{pur.orderId}</p>
+                            {pur.transactionId && <p>TXN: {pur.transactionId}</p>}
+                          </td>
+                          <td className="py-3 px-3 space-y-1">
+                            <span
+                              className={`inline-block px-2 py-0.5 rounded text-[11px] font-bold uppercase ${
+                                pur.status === 'successful'
+                                  ? 'bg-emerald-50 text-[#057642]'
+                                  : pur.status === 'pending'
+                                  ? 'bg-amber-50 text-amber-800'
+                                  : pur.status === 'refunded'
+                                  ? 'bg-slate-100 text-slate-700'
+                                  : 'bg-red-50 text-red-700'
+                              }`}
+                            >
+                              {pur.status}
+                            </span>
+                            <div className="text-[11px] font-semibold text-[#666666]">
+                              Access:{' '}
+                              <span
+                                className={
+                                  pur.accessStatus === 'granted'
+                                    ? 'text-[#057642]'
+                                    : pur.accessStatus === 'revoked'
+                                    ? 'text-red-700'
+                                    : 'text-slate-500'
+                                }
+                              >
+                                {pur.accessStatus}
+                              </span>
+                            </div>
+                          </td>
+                          <td className="py-3 pl-3 text-right space-x-1.5 whitespace-nowrap">
+                            {pur.accessStatus !== 'granted' && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setAccessModal({ purchase: pur, action: 'grant' });
+                                  setAccessReason('Verified and granted by administrator');
+                                }}
+                                className="px-2.5 py-1 rounded bg-[#057642] hover:bg-emerald-800 text-white text-[11px] font-semibold cursor-pointer"
+                              >
+                                Grant
+                              </button>
+                            )}
+                            {pur.accessStatus === 'granted' && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setAccessModal({ purchase: pur, action: 'revoke' });
+                                  setAccessReason('');
+                                }}
+                                className="px-2.5 py-1 rounded bg-red-600 hover:bg-red-700 text-white text-[11px] font-semibold cursor-pointer"
+                              >
+                                Revoke
+                              </button>
+                            )}
+                            {pur.status !== 'refunded' && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setAccessModal({ purchase: pur, action: 'refund' });
+                                  setAccessReason('');
+                                }}
+                                className="px-2.5 py-1 rounded border border-[#E0DFDC] text-[#191919] hover:bg-slate-50 text-[11px] font-semibold cursor-pointer"
+                              >
+                                Refund
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* MODAL: ADD / EDIT PAID PRODUCT */}
+      {editingProduct && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4 overflow-y-auto">
+          <form
+            onSubmit={handleSaveProduct}
+            className="bg-white rounded-2xl border border-[#E0DFDC] max-w-2xl w-full max-h-[90vh] overflow-y-auto p-6 space-y-4"
+          >
+            <div className="flex items-center justify-between border-b border-[#E0DFDC] pb-3">
+              <h3 className="text-base font-bold text-[#191919]">
+                {isNewProduct ? 'Add Paid Product / Package' : `Edit ${editingProduct.name}`}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditingProduct(null)}
+                className="text-xs font-semibold text-[#666666] hover:text-[#191919] cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              <div>
+                <label className="block font-semibold text-[#191919] mb-1">Product ID (Unique)</label>
+                <input
+                  type="text"
+                  disabled={!isNewProduct}
+                  value={editingProduct.id}
+                  onChange={(e) => setEditingProduct({ ...editingProduct, id: e.target.value })}
+                  placeholder="auto-generated-from-name"
+                  className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC] disabled:bg-slate-50 font-mono"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-[#191919] mb-1">Category *</label>
+                <select
+                  value={editingProduct.category}
+                  onChange={(e) => setEditingProduct({ ...editingProduct, category: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC] bg-white"
+                >
+                  {PRODUCT_CATEGORIES.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block font-semibold text-[#191919] mb-1">Product Name *</label>
+                <input
+                  type="text"
+                  required
+                  value={editingProduct.name}
+                  onChange={(e) => setEditingProduct({ ...editingProduct, name: e.target.value })}
+                  placeholder="e.g., VirIntern Full-Stack Career Mastery Bundle"
+                  className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC]"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block font-semibold text-[#191919] mb-1">Short Description *</label>
+                <input
+                  type="text"
+                  required
+                  value={editingProduct.description}
+                  onChange={(e) =>
+                    setEditingProduct({ ...editingProduct, description: e.target.value })
+                  }
+                  className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC]"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block font-semibold text-[#191919] mb-1">Full Details</label>
+                <textarea
+                  rows={3}
+                  value={editingProduct.fullDetails}
+                  onChange={(e) =>
+                    setEditingProduct({ ...editingProduct, fullDetails: e.target.value })
+                  }
+                  className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC]"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-[#191919] mb-1">Thumbnail Image URL</label>
+                <input
+                  type="url"
+                  value={editingProduct.thumbnailUrl || ''}
+                  onChange={(e) =>
+                    setEditingProduct({ ...editingProduct, thumbnailUrl: e.target.value })
+                  }
+                  placeholder="https://..."
+                  className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC]"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-[#191919] mb-1">Access Duration</label>
+                <input
+                  type="text"
+                  value={editingProduct.accessDuration}
+                  onChange={(e) =>
+                    setEditingProduct({ ...editingProduct, accessDuration: e.target.value })
+                  }
+                  placeholder="Lifetime / 6 Months / 1 Year"
+                  className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC]"
+                />
+              </div>
+            </div>
+
+            {/* Dynamic Pricing Block */}
+            <div className="rounded-xl border border-[#E0DFDC] bg-slate-50/70 p-4 grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
+              <div>
+                <label className="block font-semibold text-[#191919] mb-1">Currency</label>
+                <select
+                  value={editingProduct.currency}
+                  onChange={(e) => setEditingProduct({ ...editingProduct, currency: e.target.value })}
+                  className="w-full px-2.5 py-2 rounded-lg border border-[#E0DFDC] bg-white"
+                >
+                  <option value="INR">INR (₹)</option>
+                  <option value="USD">USD ($)</option>
+                </select>
+              </div>
+              <div>
+                <label className="block font-semibold text-[#191919] mb-1">Original Price</label>
+                <input
+                  type="number"
+                  min={0}
+                  step="0.01"
+                  required
+                  value={editingProduct.originalPrice}
+                  onChange={(e) => {
+                    const orig = Math.max(0, Number(e.target.value) || 0);
+                    const sell = Math.min(orig, editingProduct.sellingPrice);
+                    setFixedDiscountInput(Math.max(0, orig - sell));
+                    setEditingProduct({
+                      ...editingProduct,
+                      originalPrice: orig,
+                      sellingPrice: sell,
+                      discountPercentage: computeDiscountPercentage(orig, sell),
+                    });
+                  }}
+                  className="w-full px-2.5 py-2 rounded-lg border border-[#E0DFDC] bg-white tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-[#191919] mb-1">Selling Price</label>
+                <input
+                  type="number"
+                  min={0}
+                  step="0.01"
+                  required
+                  value={editingProduct.sellingPrice}
+                  onChange={(e) => {
+                    const sell = Math.max(0, Number(e.target.value) || 0);
+                    setFixedDiscountInput(Math.max(0, editingProduct.originalPrice - sell));
+                    setEditingProduct({
+                      ...editingProduct,
+                      sellingPrice: sell,
+                      discountPercentage: computeDiscountPercentage(editingProduct.originalPrice, sell),
+                    });
+                  }}
+                  className="w-full px-2.5 py-2 rounded-lg border border-[#E0DFDC] bg-white tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-[#191919] mb-1">Discount %</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={100}
+                  value={editingProduct.discountPercentage}
+                  onChange={(e) => {
+                    const pct = Math.min(100, Math.max(0, Number(e.target.value) || 0));
+                    const sell = computeSellingPriceFromPercent(editingProduct.originalPrice, pct);
+                    setFixedDiscountInput(Math.max(0, editingProduct.originalPrice - sell));
+                    setEditingProduct({
+                      ...editingProduct,
+                      discountPercentage: pct,
+                      sellingPrice: sell,
+                    });
+                  }}
+                  className="w-full px-2.5 py-2 rounded-lg border border-[#E0DFDC] bg-white tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-[#191919] mb-1">Fixed Off</label>
+                <input
+                  type="number"
+                  min={0}
+                  value={fixedDiscountInput}
+                  onChange={(e) => {
+                    const fixed = Math.max(0, Number(e.target.value) || 0);
+                    setFixedDiscountInput(fixed);
+                    const sell = computeSellingPriceFromFixedDiscount(editingProduct.originalPrice, fixed);
+                    setEditingProduct({
+                      ...editingProduct,
+                      sellingPrice: sell,
+                      discountPercentage: computeDiscountPercentage(editingProduct.originalPrice, sell),
+                    });
+                  }}
+                  className="w-full px-2.5 py-2 rounded-lg border border-[#E0DFDC] bg-white tabular-nums"
+                />
+              </div>
+            </div>
+
+            {/* Offer Dates, Order & Badges */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+              <div>
+                <label className="block font-semibold text-[#191919] mb-1">Offer Start Date</label>
+                <input
+                  type="date"
+                  value={editingProduct.offerStartDate || ''}
+                  onChange={(e) =>
+                    setEditingProduct({ ...editingProduct, offerStartDate: e.target.value })
+                  }
+                  className="w-full px-2.5 py-2 rounded-lg border border-[#E0DFDC]"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-[#191919] mb-1">Offer Expiry Date</label>
+                <input
+                  type="date"
+                  value={editingProduct.offerExpiryDate || ''}
+                  onChange={(e) =>
+                    setEditingProduct({ ...editingProduct, offerExpiryDate: e.target.value })
+                  }
+                  className="w-full px-2.5 py-2 rounded-lg border border-[#E0DFDC]"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-[#191919] mb-1">Display Order</label>
+                <input
+                  type="number"
+                  min={1}
+                  value={editingProduct.displayOrder}
+                  onChange={(e) =>
+                    setEditingProduct({
+                      ...editingProduct,
+                      displayOrder: Math.max(1, Number(e.target.value) || 1),
+                    })
+                  }
+                  className="w-full px-2.5 py-2 rounded-lg border border-[#E0DFDC] tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-[#191919] mb-1">Badge Label</label>
+                <input
+                  type="text"
+                  value={editingProduct.badgeLabel || ''}
+                  onChange={(e) =>
+                    setEditingProduct({ ...editingProduct, badgeLabel: e.target.value })
+                  }
+                  placeholder="Limited Offer"
+                  className="w-full px-2.5 py-2 rounded-lg border border-[#E0DFDC]"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap gap-4 text-xs">
+              {(
+                [
+                  ['isActive', 'Active'],
+                  ['isVisible', 'Visible to Students'],
+                  ['isFeatured', 'Featured'],
+                  ['isPopular', 'Popular'],
+                  ['isRecommended', 'Recommended'],
+                  ['limitedTimeOffer', 'Limited-Time Offer'],
+                ] as const
+              ).map(([key, label]) => (
+                <label key={key} className="inline-flex items-center gap-1.5 font-medium cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(editingProduct[key])}
+                    onChange={(e) =>
+                      setEditingProduct({ ...editingProduct, [key]: e.target.checked })
+                    }
+                  />
+                  <span>{label}</span>
+                </label>
+              ))}
+            </div>
+
+            {/* Features list */}
+            <div className="space-y-2 text-xs">
+              <label className="block font-semibold text-[#191919]">Included Features / Benefits</label>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={newFeatureText}
+                  onChange={(e) => setNewFeatureText(e.target.value)}
+                  placeholder="Add included benefit..."
+                  className="flex-1 px-3 py-2 rounded-lg border border-[#E0DFDC]"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!newFeatureText.trim()) return;
+                    setEditingProduct({
+                      ...editingProduct,
+                      features: [...(editingProduct.features || []), newFeatureText.trim()],
+                    });
+                    setNewFeatureText('');
+                  }}
+                  className="px-3 py-2 rounded-lg bg-slate-100 hover:bg-slate-200 font-semibold cursor-pointer"
+                >
+                  Add
+                </button>
+              </div>
+              <div className="space-y-1 max-h-32 overflow-y-auto">
+                {(editingProduct.features || []).map((f, idx) => (
+                  <div
+                    key={`${f}-${idx}`}
+                    className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg bg-slate-50 border border-[#E0DFDC]"
+                  >
+                    <span>{f}</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setEditingProduct({
+                          ...editingProduct,
+                          features: editingProduct.features.filter((_, i) => i !== idx),
+                        })
+                      }
+                      className="text-red-600 font-semibold cursor-pointer"
+                    >
+                      Remove
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-3 border-t border-[#E0DFDC]">
+              <button
+                type="button"
+                onClick={() => setEditingProduct(null)}
+                className="px-4 py-2 rounded-lg border border-[#E0DFDC] text-xs font-semibold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={busyId !== null}
+                className="px-5 py-2 rounded-lg bg-[#0A66C2] hover:bg-[#004182] text-white text-xs font-semibold cursor-pointer"
+              >
+                {busyId ? 'Saving...' : 'Save Product'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* MODAL: QUICK SET PRICE */}
+      {quickPriceTarget && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleQuickPriceModalSave}
+            className="bg-white rounded-2xl border border-[#E0DFDC] max-w-md w-full p-5 space-y-4 text-xs"
+          >
+            <h3 className="text-sm font-bold text-[#191919]">
+              Adjust Pricing — {quickPriceTarget.name}
+            </h3>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block font-semibold mb-1">Original Price</label>
+                <input
+                  type="number"
+                  min={0}
+                  step="0.01"
+                  value={quickOriginalPrice}
+                  onChange={(e) => setQuickOriginalPrice(Math.max(0, Number(e.target.value) || 0))}
+                  className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC] tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">Selling Price</label>
+                <input
+                  type="number"
+                  min={0}
+                  step="0.01"
+                  value={quickSellingPrice}
+                  onChange={(e) => setQuickSellingPrice(Math.max(0, Number(e.target.value) || 0))}
+                  className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC] tabular-nums"
+                />
+              </div>
+            </div>
+            <p className="text-[#666666] tabular-nums">
+              Computed Discount:{' '}
+              <span className="font-bold text-[#057642]">
+                {computeDiscountPercentage(quickOriginalPrice, quickSellingPrice)}%
+              </span>
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setQuickPriceTarget(null)}
+                className="px-3.5 py-2 rounded-lg border border-[#E0DFDC] font-semibold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="px-4 py-2 rounded-lg bg-[#0A66C2] text-white font-semibold cursor-pointer"
+              >
+                Update Price
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* MODAL: ADD / EDIT OFFER & COUPON */}
+      {editingOffer && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4 overflow-y-auto">
+          <form
+            onSubmit={handleSaveOffer}
+            className="bg-white rounded-2xl border border-[#E0DFDC] max-w-xl w-full max-h-[90vh] overflow-y-auto p-6 space-y-4 text-xs"
+          >
+            <div className="flex items-center justify-between border-b border-[#E0DFDC] pb-3">
+              <h3 className="text-base font-bold text-[#191919]">
+                {isNewOffer ? 'Create Promotional Offer / Coupon' : `Edit ${editingOffer.title}`}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditingOffer(null)}
+                className="text-xs font-semibold text-[#666666] cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="sm:col-span-2">
+                <label className="block font-semibold mb-1">Offer Title *</label>
+                <input
+                  type="text"
+                  required
+                  value={editingOffer.title}
+                  onChange={(e) => setEditingOffer({ ...editingOffer, title: e.target.value })}
+                  placeholder="e.g., Launch Week 25% Discount"
+                  className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC]"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block font-semibold mb-1">Description</label>
+                <input
+                  type="text"
+                  value={editingOffer.description || ''}
+                  onChange={(e) => setEditingOffer({ ...editingOffer, description: e.target.value })}
+                  placeholder="Optional details shown to students"
+                  className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC]"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">Coupon Code *</label>
+                <div className="flex gap-1.5">
+                  <input
+                    type="text"
+                    required
+                    value={editingOffer.couponCode}
+                    onChange={(e) =>
+                      setEditingOffer({
+                        ...editingOffer,
+                        couponCode: e.target.value.toUpperCase(),
+                      })
+                    }
+                    placeholder="LAUNCH25"
+                    className="flex-1 px-3 py-2 rounded-lg border border-[#E0DFDC] font-mono uppercase"
+                  />
+                  <button
+                    type="button"
+                    onClick={generateCouponCode}
+                    className="px-2.5 py-2 rounded-lg border border-[#E0DFDC] hover:bg-slate-50 font-semibold cursor-pointer"
+                  >
+                    Generate
+                  </button>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block font-semibold mb-1">Discount Type</label>
+                  <select
+                    value={editingOffer.discountType}
+                    onChange={(e) =>
+                      setEditingOffer({
+                        ...editingOffer,
+                        discountType: e.target.value as 'percentage' | 'fixed',
+                      })
+                    }
+                    className="w-full px-2.5 py-2 rounded-lg border border-[#E0DFDC] bg-white"
+                  >
+                    <option value="percentage">Percentage (%)</option>
+                    <option value="fixed">Fixed Amount</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-semibold mb-1">Value *</label>
+                  <input
+                    type="number"
+                    min={1}
+                    step="0.01"
+                    required
+                    value={editingOffer.discountValue}
+                    onChange={(e) =>
+                      setEditingOffer({
+                        ...editingOffer,
+                        discountValue: Number(e.target.value) || 0,
+                      })
+                    }
+                    className="w-full px-2.5 py-2 rounded-lg border border-[#E0DFDC] tabular-nums"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">Minimum Purchase Amount</label>
+                <input
+                  type="number"
+                  min={0}
+                  value={editingOffer.minPurchaseAmount}
+                  onChange={(e) =>
+                    setEditingOffer({
+                      ...editingOffer,
+                      minPurchaseAmount: Math.max(0, Number(e.target.value) || 0),
+                    })
+                  }
+                  className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC] tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">Max Discount Cap (Optional)</label>
+                <input
+                  type="number"
+                  min={0}
+                  value={editingOffer.maxDiscountAmount ?? ''}
+                  onChange={(e) =>
+                    setEditingOffer({
+                      ...editingOffer,
+                      maxDiscountAmount: e.target.value ? Math.max(0, Number(e.target.value)) : undefined,
+                    })
+                  }
+                  placeholder="No cap"
+                  className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC] tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">Usage Limit (Optional)</label>
+                <input
+                  type="number"
+                  min={0}
+                  value={editingOffer.usageLimit ?? ''}
+                  onChange={(e) =>
+                    setEditingOffer({
+                      ...editingOffer,
+                      usageLimit: e.target.value ? Math.max(1, Math.floor(Number(e.target.value))) : undefined,
+                    })
+                  }
+                  placeholder="Unlimited"
+                  className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC] tabular-nums"
+                />
+              </div>
+              <div className="flex items-end pb-2">
+                <label className="inline-flex items-center gap-2 font-semibold cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={editingOffer.isActive}
+                    onChange={(e) =>
+                      setEditingOffer({ ...editingOffer, isActive: e.target.checked })
+                    }
+                  />
+                  <span>Active Offer</span>
+                </label>
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">Valid From *</label>
+                <input
+                  type="date"
+                  required
+                  value={editingOffer.validFrom}
+                  onChange={(e) => setEditingOffer({ ...editingOffer, validFrom: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC]"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">Valid To *</label>
+                <input
+                  type="date"
+                  required
+                  value={editingOffer.validTo}
+                  onChange={(e) => setEditingOffer({ ...editingOffer, validTo: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC]"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="block font-semibold">
+                Applicable Products (leave unchecked to apply to all products)
+              </label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-28 overflow-y-auto p-2 rounded-lg border border-[#E0DFDC] bg-slate-50/50">
+                {products
+                  .filter((p) => !p.isDeleted)
+                  .map((p) => {
+                    const selected = editingOffer.applicableProductIds.includes(p.id);
+                    return (
+                      <label key={p.id} className="inline-flex items-center gap-2 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={selected}
+                          onChange={(e) => {
+                            const next = e.target.checked
+                              ? [...editingOffer.applicableProductIds, p.id]
+                              : editingOffer.applicableProductIds.filter((id) => id !== p.id);
+                            setEditingOffer({ ...editingOffer, applicableProductIds: next });
+                          }}
+                        />
+                        <span className="truncate">{p.name}</span>
+                      </label>
+                    );
+                  })}
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-3 border-t border-[#E0DFDC]">
+              <button
+                type="button"
+                onClick={() => setEditingOffer(null)}
+                className="px-4 py-2 rounded-lg border border-[#E0DFDC] font-semibold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={busyId !== null}
+                className="px-5 py-2 rounded-lg bg-[#0A66C2] hover:bg-[#004182] text-white font-semibold cursor-pointer"
+              >
+                {busyId ? 'Saving...' : 'Save Offer'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* MODAL: PURCHASE ACCESS ACTION CONFIRMATION */}
+      {accessModal && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleConfirmPurchaseAccess}
+            className="bg-white rounded-2xl border border-[#E0DFDC] max-w-md w-full p-5 space-y-4 text-xs"
+          >
+            <h3 className="text-sm font-bold text-[#191919] capitalize">
+              {accessModal.action} Access — {accessModal.purchase.userName}
+            </h3>
+            <p className="text-[#666666]">
+              Product: <strong>{accessModal.purchase.productName}</strong> ({accessModal.purchase.orderId})
+            </p>
+            <div>
+              <label className="block font-semibold mb-1">Audit Reason *</label>
+              <input
+                type="text"
+                required
+                value={accessReason}
+                onChange={(e) => setAccessReason(e.target.value)}
+                placeholder="Enter reason recorded in immutable audit log..."
+                className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC]"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setAccessModal(null)}
+                className="px-3.5 py-2 rounded-lg border border-[#E0DFDC] font-semibold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={busyId !== null}
+                className={`px-4 py-2 rounded-lg text-white font-semibold cursor-pointer ${
+                  accessModal.action === 'grant' ? 'bg-[#057642]' : 'bg-red-600'
+                }`}
+              >
+                Confirm {accessModal.action}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* MODAL: MANUAL ADMIN ACCESS GRANT */}
+      {showManualGrant && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleManualGrantSubmit}
+            className="bg-white rounded-2xl border border-[#E0DFDC] max-w-md w-full p-5 space-y-4 text-xs"
+          >
+            <h3 className="text-sm font-bold text-[#191919]">
+              Grant Manual Paid Content Access
+            </h3>
+            <p className="text-[#666666]">
+              Creates a verified administrator grant record for {adminUser?.email || 'Admin'} with full audit trail.
+            </p>
+            <div>
+              <label className="block font-semibold mb-1">Student</label>
+              <select
+                value={grantUserId}
+                onChange={(e) => setGrantUserId(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC] bg-white"
+              >
+                {users.map((u) => (
+                  <option key={u.uid} value={u.uid}>
+                    {u.name} ({u.email})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block font-semibold mb-1">Paid Product</label>
+              <select
+                value={grantProductId}
+                onChange={(e) => setGrantProductId(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC] bg-white"
+              >
+                {products
+                  .filter((p) => !p.isDeleted)
+                  .map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} ({formatCurrency(p.sellingPrice, p.currency)})
+                    </option>
+                  ))}
+              </select>
+            </div>
+            <div>
+              <label className="block font-semibold mb-1">Recorded Amount Paid (0 for scholarship/comp)</label>
+              <input
+                type="number"
+                min={0}
+                value={grantAmountPaid}
+                onChange={(e) => setGrantAmountPaid(Math.max(0, Number(e.target.value) || 0))}
+                className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC] tabular-nums"
+              />
+            </div>
+            <div>
+              <label className="block font-semibold mb-1">Reason *</label>
+              <input
+                type="text"
+                required
+                value={grantReason}
+                onChange={(e) => setGrantReason(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC]"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowManualGrant(false)}
+                className="px-3.5 py-2 rounded-lg border border-[#E0DFDC] font-semibold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={busyId !== null}
+                className="px-4 py-2 rounded-lg bg-[#0A66C2] text-white font-semibold cursor-pointer"
+              >
+                {busyId === 'manual-grant' ? 'Granting...' : 'Grant Access'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* MODAL: CONFIRM DELETE / DEACTIVATE */}
+      {confirmDelete && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-[#E0DFDC] max-w-sm w-full p-5 space-y-4 text-xs">
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="w-5 h-5 text-red-600 shrink-0" />
+              <div>
+                <h3 className="text-sm font-bold text-[#191919]">
+                  Confirm {confirmDelete.kind === 'product' ? 'Product Removal' : 'Offer Deletion'}
+                </h3>
+                <p className="text-[#666666] mt-1">
+                  Are you sure you want to remove <strong>{confirmDelete.label}</strong>? Existing historical purchase snapshots will remain preserved.
+                </p>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmDelete(null)}
+                className="px-3.5 py-2 rounded-lg border border-[#E0DFDC] font-semibold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDelete}
+                className="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-white font-semibold cursor-pointer"
+              >
+                Confirm Remove
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

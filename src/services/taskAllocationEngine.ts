@@ -1,6 +1,6 @@
 import { ProjectTask, TaskAssignment, DifficultyLevel } from '../types';
 import { generateDomainTaskLibrary, generateStudentTasks } from './domainProjectsService';
-import { db } from '../firebase/firebase';
+import { db, canQueryFirestoreWithAuth } from '../firebase/firebase';
 import { collection, doc, setDoc, getDocs, query, where } from 'firebase/firestore';
 
 export interface AllocationResult {
@@ -105,9 +105,11 @@ class TaskAllocationEngine {
       filtered.push(assignment);
       this.saveLocalAssignments(filtered);
 
-      // Persist to Firestore asynchronously
+      // Persist to Firestore asynchronously when signed in and online
       try {
-        await setDoc(doc(db, 'assignments', assignmentId), assignment);
+        if (await canQueryFirestoreWithAuth()) {
+          await setDoc(doc(db, 'assignments', assignmentId), assignment);
+        }
       } catch {
         // Fallback to local is already saved
       }
@@ -132,12 +134,14 @@ class TaskAllocationEngine {
   public async getStudentAssignments(studentId: string): Promise<TaskAssignment[]> {
     const local = this.getLocalAssignments().filter(a => a.studentId === studentId);
     try {
-      const q = query(collection(db, 'assignments'), where('studentId', '==', studentId));
-      const snap = await getDocs(q);
-      if (!snap.empty) {
-        const remote: TaskAssignment[] = [];
-        snap.forEach(d => remote.push(d.data() as TaskAssignment));
-        return remote;
+      if (await canQueryFirestoreWithAuth()) {
+        const q = query(collection(db, 'assignments'), where('studentId', '==', studentId));
+        const snap = await getDocs(q);
+        if (!snap.empty) {
+          const remote: TaskAssignment[] = [];
+          snap.forEach(d => remote.push(d.data() as TaskAssignment));
+          return remote;
+        }
       }
     } catch {
       // Return local fallback

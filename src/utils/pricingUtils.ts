@@ -1,0 +1,301 @@
+import {
+  CouponValidationResult,
+  MonetizationAnalytics,
+  OfferCoupon,
+  PaidProduct,
+  PurchaseRecord,
+} from '../types';
+
+export function roundMoney(val: number): number {
+  if (!Number.isFinite(val)) return 0;
+  return Math.max(0, Math.round(val * 100) / 100);
+}
+
+export function formatCurrency(amount: number, currency = 'INR'): string {
+  const safe = roundMoney(amount);
+  const code = (currency || 'INR').toUpperCase();
+  if (code === 'INR') {
+    return `₹${safe.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
+  }
+  try {
+    return new Intl.NumberFormat('en-US', {
+      style: 'currency',
+      currency: code,
+      maximumFractionDigits: 2,
+    }).format(safe);
+  } catch {
+    return `${code} ${safe.toFixed(2)}`;
+  }
+}
+
+export function computeDiscountPercentage(originalPrice: number, sellingPrice: number): number {
+  if (!Number.isFinite(originalPrice) || originalPrice <= 0) return 0;
+  if (!Number.isFinite(sellingPrice) || sellingPrice < 0) return 0;
+  if (sellingPrice >= originalPrice) return 0;
+  return Math.min(100, Math.max(0, Math.round(((originalPrice - sellingPrice) / originalPrice) * 100)));
+}
+
+export function computeSellingPriceFromPercent(originalPrice: number, discountPct: number): number {
+  const safeOrig = Math.max(0, Number(originalPrice) || 0);
+  const safePct = Math.min(100, Math.max(0, Number(discountPct) || 0));
+  return roundMoney(safeOrig * (1 - safePct / 100));
+}
+
+export function computeSellingPriceFromFixedDiscount(originalPrice: number, fixedDiscount: number): number {
+  const safeOrig = Math.max(0, Number(originalPrice) || 0);
+  const safeDisc = Math.max(0, Math.min(safeOrig, Number(fixedDiscount) || 0));
+  return roundMoney(safeOrig - safeDisc);
+}
+
+export function isDateRangeCurrentlyActive(
+  startDate?: string,
+  endDate?: string,
+  nowMs = Date.now()
+): { active: boolean; scheduled: boolean; expired: boolean } {
+  const startMs = startDate ? Date.parse(startDate) : NaN;
+  const endMs = endDate ? Date.parse(endDate) : NaN;
+
+  if (!Number.isNaN(startMs) && nowMs < startMs) {
+    return { active: false, scheduled: true, expired: false };
+  }
+  if (!Number.isNaN(endMs) && nowMs > endMs) {
+    return { active: false, scheduled: false, expired: true };
+  }
+  return { active: true, scheduled: false, expired: false };
+}
+
+export function isProductAvailableForPurchase(product: PaidProduct, nowMs = Date.now()): boolean {
+  if (!product || product.isDeleted) return false;
+  if (!product.isActive || !product.isVisible) return false;
+  if (product.originalPrice < 0 || product.sellingPrice < 0) return false;
+  if (product.sellingPrice > product.originalPrice) return false;
+
+  // Note: if product has limitedTimeOffer or explicit offer dates, validate expiry window
+  if (product.limitedTimeOffer || product.offerExpiryDate || product.offerStartDate) {
+    const windowState = isDateRangeCurrentlyActive(product.offerStartDate, product.offerExpiryDate, nowMs);
+    if (!windowState.active) return false;
+  }
+  return true;
+}
+
+export function getOfferStatus(offer: OfferCoupon, nowMs = Date.now()): 'active' | 'scheduled' | 'expired' | 'disabled' | 'exhausted' {
+  if (!offer || offer.isDeleted || !offer.isActive) return 'disabled';
+  if (offer.usageLimit && offer.usageLimit > 0 && offer.usedCount >= offer.usageLimit) {
+    return 'exhausted';
+  }
+  const windowState = isDateRangeCurrentlyActive(offer.validFrom, offer.validTo, nowMs);
+  if (windowState.scheduled) return 'scheduled';
+  if (windowState.expired) return 'expired';
+  return 'active';
+}
+
+export function validateProductDraft(product: Partial<PaidProduct>): string | null {
+  if (!product.name || !product.name.trim()) return 'Product name is required.';
+  if (!product.category || !product.category.trim()) return 'Product category is required.';
+  if (!product.description || !product.description.trim()) return 'Short description is required.';
+  const orig = Number(product.originalPrice);
+  const sell = Number(product.sellingPrice);
+  if (!Number.isFinite(orig) || orig < 0) return 'Original price cannot be negative.';
+  if (!Number.isFinite(sell) || sell < 0) return 'Selling price cannot be negative.';
+  if (sell > orig) return 'Selling price cannot exceed original price.';
+  const pct = Number(product.discountPercentage ?? 0);
+  if (!Number.isFinite(pct) || pct < 0 || pct > 100) return 'Discount percentage must be between 0 and 100.';
+  if (product.offerStartDate && product.offerExpiryDate) {
+    const s = Date.parse(product.offerStartDate);
+    const e = Date.parse(product.offerExpiryDate);
+    if (!Number.isNaN(s) && !Number.isNaN(e) && e < s) {
+      return 'Offer expiry date must be after the offer start date.';
+    }
+  }
+  return null;
+}
+
+export function validateOfferDraft(offer: Partial<OfferCoupon>): string | null {
+  if (!offer.title || !offer.title.trim()) return 'Offer title is required.';
+  const code = (offer.couponCode || '').trim().toUpperCase();
+  if (code && !/^[A-Z0-9_-]{3,32}$/.test(code)) {
+    return 'Coupon code must be 3-32 alphanumeric characters (A-Z, 0-9, _ or -).';
+  }
+  const val = Number(offer.discountValue);
+  if (!Number.isFinite(val) || val <= 0) return 'Discount value must be greater than 0.';
+  if (offer.discountType === 'percentage' && val > 100) {
+    return 'Percentage discount cannot exceed 100%.';
+  }
+  const minPurchase = Number(offer.minPurchaseAmount ?? 0);
+  if (!Number.isFinite(minPurchase) || minPurchase < 0) return 'Minimum purchase amount cannot be negative.';
+  if (offer.maxDiscountAmount !== undefined && offer.maxDiscountAmount !== null && offer.maxDiscountAmount < 0) {
+    return 'Maximum discount amount cannot be negative.';
+  }
+  if (offer.usageLimit !== undefined && offer.usageLimit !== null && offer.usageLimit < 0) {
+    return 'Usage limit cannot be negative.';
+  }
+  if (!offer.validFrom || !offer.validTo) return 'Offer start and expiry dates are required.';
+  const start = Date.parse(offer.validFrom);
+  const end = Date.parse(offer.validTo);
+  if (Number.isNaN(start) || Number.isNaN(end) || end < start) {
+    return 'Offer validTo date must be after validFrom date.';
+  }
+  return null;
+}
+
+export function applyOfferToProduct(
+  product: PaidProduct,
+  offers: OfferCoupon[],
+  enteredCode?: string,
+  nowMs = Date.now()
+): CouponValidationResult {
+  const basePrice = roundMoney(product.sellingPrice);
+  const cleanCode = (enteredCode || '').trim().toUpperCase();
+
+  if (!isProductAvailableForPurchase(product, nowMs)) {
+    return {
+      valid: false,
+      reason: 'This product is currently unavailable or its offer window has expired.',
+      discountAmount: 0,
+      finalAmount: basePrice,
+    };
+  }
+
+  if (!cleanCode) {
+    return {
+      valid: true,
+      discountAmount: 0,
+      finalAmount: basePrice,
+    };
+  }
+
+  const matched = offers.find(
+    (o) => !o.isDeleted && (o.couponCode || '').trim().toUpperCase() === cleanCode
+  );
+
+  if (!matched) {
+    return {
+      valid: false,
+      reason: `Coupon code "${cleanCode}" was not found.`,
+      discountAmount: 0,
+      finalAmount: basePrice,
+    };
+  }
+
+  const status = getOfferStatus(matched, nowMs);
+  if (status === 'disabled') {
+    return { valid: false, reason: 'This offer is currently disabled.', discountAmount: 0, finalAmount: basePrice };
+  }
+  if (status === 'scheduled') {
+    return { valid: false, reason: 'This offer has not started yet.', discountAmount: 0, finalAmount: basePrice };
+  }
+  if (status === 'expired') {
+    return { valid: false, reason: 'This offer has expired and can no longer be applied.', discountAmount: 0, finalAmount: basePrice };
+  }
+  if (status === 'exhausted') {
+    return { valid: false, reason: 'This coupon has reached its maximum usage limit.', discountAmount: 0, finalAmount: basePrice };
+  }
+
+  if (
+    Array.isArray(matched.applicableProductIds) &&
+    matched.applicableProductIds.length > 0 &&
+    !matched.applicableProductIds.includes(product.id)
+  ) {
+    return {
+      valid: false,
+      reason: `Coupon "${cleanCode}" does not apply to "${product.name}".`,
+      discountAmount: 0,
+      finalAmount: basePrice,
+    };
+  }
+
+  if (basePrice < (matched.minPurchaseAmount || 0)) {
+    return {
+      valid: false,
+      reason: `Minimum purchase of ${formatCurrency(matched.minPurchaseAmount, product.currency)} required for "${cleanCode}".`,
+      discountAmount: 0,
+      finalAmount: basePrice,
+    };
+  }
+
+  let rawDiscount =
+    matched.discountType === 'percentage'
+      ? (basePrice * matched.discountValue) / 100
+      : matched.discountValue;
+
+  if (matched.maxDiscountAmount && matched.maxDiscountAmount > 0) {
+    rawDiscount = Math.min(rawDiscount, matched.maxDiscountAmount);
+  }
+
+  const boundedDiscount = roundMoney(Math.min(basePrice, Math.max(0, rawDiscount)));
+  const finalAmount = roundMoney(Math.max(0, basePrice - boundedDiscount));
+
+  return {
+    valid: true,
+    offer: matched,
+    discountAmount: boundedDiscount,
+    finalAmount,
+  };
+}
+
+export function computeMonetizationAnalytics(
+  products: PaidProduct[],
+  offers: OfferCoupon[],
+  purchases: PurchaseRecord[],
+  nowMs = Date.now()
+): MonetizationAnalytics {
+  const successful = purchases.filter((p) => p.status === 'successful');
+  const pending = purchases.filter((p) => p.status === 'pending');
+  const failed = purchases.filter((p) => p.status === 'failed');
+  const refunded = purchases.filter((p) => p.status === 'refunded');
+
+  const totalRevenue = roundMoney(successful.reduce((sum, p) => sum + (Number(p.finalAmount) || 0), 0));
+
+  const productStatsMap = new Map<
+    string,
+    { productId: string; productName: string; category: string; purchaseCount: number; revenue: number }
+  >();
+
+  for (const p of successful) {
+    const existing = productStatsMap.get(p.productId) || {
+      productId: p.productId,
+      productName: p.productName,
+      category: p.productCategory || 'Package',
+      purchaseCount: 0,
+      revenue: 0,
+    };
+    existing.purchaseCount += 1;
+    existing.revenue = roundMoney(existing.revenue + (Number(p.finalAmount) || 0));
+    productStatsMap.set(p.productId, existing);
+  }
+
+  const statsList = Array.from(productStatsMap.values());
+  const topPackages = [...statsList]
+    .sort((a, b) => b.purchaseCount - a.purchaseCount || b.revenue - a.revenue)
+    .slice(0, 5);
+  const revenueByProduct = [...statsList].sort((a, b) => b.revenue - a.revenue);
+
+  let activeOffersCount = 0;
+  let expiredOffersCount = 0;
+  for (const o of offers) {
+    if (o.isDeleted) continue;
+    const st = getOfferStatus(o, nowMs);
+    if (st === 'active') activeOffersCount += 1;
+    if (st === 'expired') expiredOffersCount += 1;
+  }
+
+  const activeProductsCount = products.filter((prod) => isProductAvailableForPurchase(prod, nowMs)).length;
+
+  const recentTransactions = [...purchases]
+    .sort((a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''))
+    .slice(0, 15);
+
+  return {
+    totalRevenue,
+    successfulPurchases: successful.length,
+    pendingPurchases: pending.length,
+    failedPurchases: failed.length,
+    refundedPurchases: refunded.length,
+    activeOffersCount,
+    expiredOffersCount,
+    activeProductsCount,
+    topPackages,
+    revenueByProduct,
+    recentTransactions,
+  };
+}

@@ -324,7 +324,7 @@ export interface AuditLog {
   actorId: string;
   actorEmail?: string;
   action: string;
-  targetType: 'assignment' | 'task' | 'domain' | 'submission' | 'certificate' | 'user' | 'TASK' | 'USER' | 'DOMAIN' | 'SUBMISSION' | 'CERTIFICATE';
+  targetType: 'assignment' | 'task' | 'domain' | 'submission' | 'certificate' | 'user' | 'product' | 'offer' | 'purchase' | 'TASK' | 'USER' | 'DOMAIN' | 'SUBMISSION' | 'CERTIFICATE' | 'PRICING' | 'OFFER' | 'PURCHASE';
   targetId: string;
   reason?: string;
   metadata?: Record<string, any>;
@@ -487,7 +487,7 @@ export interface AuditLogRecord {
   adminId: string;
   adminEmail?: string;
   action: string;
-  targetType: 'SUBMISSION' | 'EVALUATION' | 'LEADERBOARD' | 'USER' | 'TASK';
+  targetType: 'SUBMISSION' | 'EVALUATION' | 'LEADERBOARD' | 'USER' | 'TASK' | 'PRICING' | 'OFFER' | 'PURCHASE';
   targetId: string;
   previousScore?: number;
   newScore?: number;
@@ -641,6 +641,9 @@ export type AdminPermission =
   | 'manage_leaderboard'
   | 'manage_settings'
   | 'manage_companies'
+  | 'manage_pricing'
+  | 'manage_offers'
+  | 'manage_purchases'
   | 'view_admin_dashboard'
   | 'view_audit_logs';
 
@@ -657,4 +660,123 @@ export interface AdminUserRecord {
   updatedAt?: string;
 }
 
+export interface PaidProduct {
+  id: string;
+  name: string;
+  description: string;
+  fullDetails: string;
+  category: string;
+  thumbnailUrl?: string;
+  originalPrice: number;
+  sellingPrice: number;
+  discountPercentage: number;
+  discountAmount?: number;
+  features: string[];
+  accessDuration: string;
+  currency: string;
+  isActive: boolean;
+  isVisible: boolean;
+  isFeatured: boolean;
+  isPopular?: boolean;
+  isRecommended?: boolean;
+  badgeLabel?: string;
+  limitedTimeOffer?: boolean;
+  offerStartDate?: string;
+  offerExpiryDate?: string;
+  displayOrder: number;
+  isDeleted?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
 
+export type OfferDiscountType = 'percentage' | 'fixed';
+
+export interface OfferCoupon {
+  id: string;
+  title: string;
+  description?: string;
+  discountType: OfferDiscountType;
+  discountValue: number;
+  couponCode: string;
+  minPurchaseAmount: number;
+  maxDiscountAmount?: number;
+  usageLimit?: number;
+  usedCount: number;
+  validFrom: string;
+  validTo: string;
+  applicableProductIds: string[];
+  isActive: boolean;
+  isDeleted?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type PurchaseStatus = 'pending' | 'successful' | 'failed' | 'refunded';
+export type PurchaseAccessStatus = 'none' | 'granted' | 'revoked';
+
+export interface PurchaseRecord {
+  id: string;
+  orderId: string;
+  cfOrderId?: string;
+  paymentSessionId?: string;
+  transactionId?: string;
+  paymentGateway: 'cashfree' | 'admin_grant' | 'none';
+  gatewaySignature?: string;
+  userId: string;
+  userName: string;
+  userEmail: string;
+  productId: string;
+  productName: string;
+  productCategory: string;
+  accessDuration: string;
+  originalPrice: number;
+  sellingPriceAtPurchase: number;
+  offerId?: string;
+  couponCode?: string;
+  offerTitle?: string;
+  offerDiscount: number;
+  finalAmount: number;
+  currency: string;
+  status: PurchaseStatus;
+  accessStatus: PurchaseAccessStatus;
+  failureReason?: string;
+  grantedByAdminId?: string;
+  grantedByAdminEmail?: string;
+  revokedReason?: string;
+  createdAt: string;
+  updatedAt: string;
+  verifiedAt?: string;
+}
+
+export interface CouponValidationResult {
+  valid: boolean;
+  reason?: string;
+  offer?: OfferCoupon;
+  discountAmount: number;
+  finalAmount: number;
+}
+
+export interface MonetizationAnalytics {
+  totalRevenue: number;
+  successfulPurchases: number;
+  pendingPurchases: number;
+  failedPurchases: number;
+  refundedPurchases: number;
+  activeOffersCount: number;
+  expiredOffersCount: number;
+  activeProductsCount: number;
+  topPackages: Array<{
+    productId: string;
+    productName: string;
+    purchaseCount: number;
+    revenue: number;
+  }>;
+  revenueByProduct: Array<{
+    productId: string;
+    productName: string;
+    category: string;
+    purchaseCount: number;
+    revenue: number;
+  }>;
+  recentTransactions: PurchaseRecord[];
+}

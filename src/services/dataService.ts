@@ -27,8 +27,22 @@ import {
   OpportunityApprovalStatus,
   CandidateProfileView,
   AdminUserRecord,
-  AdminPermission
+  AdminPermission,
+  PaidProduct,
+  OfferCoupon,
+  PurchaseRecord,
+  CouponValidationResult,
+  MonetizationAnalytics
 } from '../types';
+import {
+  applyOfferToProduct,
+  computeDiscountPercentage,
+  computeMonetizationAnalytics,
+  isProductAvailableForPurchase,
+  roundMoney,
+  validateOfferDraft,
+  validateProductDraft
+} from '../utils/pricingUtils';
 
 export const FULL_ADMIN_PERMISSIONS: AdminPermission[] = [
   'manage_students',
@@ -43,6 +57,9 @@ export const FULL_ADMIN_PERMISSIONS: AdminPermission[] = [
   'manage_leaderboard',
   'manage_settings',
   'manage_companies',
+  'manage_pricing',
+  'manage_offers',
+  'manage_purchases',
   'view_admin_dashboard',
   'view_audit_logs',
 ];
@@ -68,7 +85,7 @@ export const DEFAULT_SETTINGS: SystemSettings = {
   passingScore: 70,
   crossStudentBalancing: true
 };
-import { db, auth, checkFirestoreServiceAvailability } from '../firebase/firebase';
+import { db, auth, checkFirestoreServiceAvailability, canQueryFirestoreWithAuth } from '../firebase/firebase';
 import { ADMIN_UID, firebaseConfig, isAuthorizedAdmin } from '../firebase/config';
 import {
   collection,
@@ -148,9 +165,16 @@ export function classifyFirestoreError(err: any): {
     lowerMsg.includes('failed to fetch') ||
     lowerMsg.includes('networkerror') ||
     lowerMsg.includes('network request failed') ||
+    lowerMsg.includes('auth/network-request-failed') ||
+    lowerMsg.includes('fetching auth token failed') ||
     rawCode === 'aborted'
   ) {
-    return { code: 'network-error', message: rawMsg };
+    return {
+      code: 'network-error',
+      message: lowerMsg.includes('auth/network-request-failed') || lowerMsg.includes('fetching auth token failed')
+        ? 'Network error while refreshing Firebase authentication token or contacting Cloud Firestore. Please check your internet connection and retry.'
+        : rawMsg,
+    };
   }
   return { code: 'unknown', message: rawMsg };
 }
@@ -1105,6 +1129,20 @@ class DataService {
         window.dispatchEvent(new CustomEvent('virintern_user_updated', { detail: payload }));
       });
 
+      es.addEventListener('paid_products_updated', () => {
+        this.getPaidProducts(true).catch(() => {});
+        this.emitLocal('paid_products_refresh', Date.now());
+      });
+
+      es.addEventListener('offers_updated', () => {
+        this.getOffers(true).catch(() => {});
+        this.emitLocal('offers_refresh', Date.now());
+      });
+
+      es.addEventListener('purchases_updated', () => {
+        this.emitLocal('purchases_refresh', Date.now());
+      });
+
       es.onerror = () => {
         this.sseActive = false;
       };
@@ -1303,21 +1341,23 @@ class DataService {
       this.emit('domains', local);
     }
 
-    // Background revalidate without blocking UI
-    getDocs(collection(db, 'domains')).then((snap) => {
-      if (!snap.empty) {
-        const list: DomainItem[] = [];
-        snap.forEach(d => list.push(d.data() as DomainItem));
-        // Ensure default domains are never wiped by partial remote collection
-        DEFAULT_DOMAINS.forEach((defDom) => {
-          if (!list.some((d) => d.id === defDom.id)) {
-            list.push(defDom);
-          }
-        });
-        this.setLocal('domains', list);
-        this.emit('domains', list);
-      }
-    }).catch(() => {});
+    // Background revalidate without blocking UI (only when authenticated & online)
+    canQueryFirestoreWithAuth()
+      .then((ready) => (ready ? getDocs(collection(db, 'domains')) : null))
+      .then((snap) => {
+        if (snap && !snap.empty) {
+          const list: DomainItem[] = [];
+          snap.forEach(d => list.push(d.data() as DomainItem));
+          DEFAULT_DOMAINS.forEach((defDom) => {
+            if (!list.some((d) => d.id === defDom.id)) {
+              list.push(defDom);
+            }
+          });
+          this.setLocal('domains', list);
+          this.emit('domains', list);
+        }
+      })
+      .catch(() => {});
     return local;
   }
 
@@ -1358,23 +1398,28 @@ class DataService {
       callback(data);
     });
 
+    let disposed = false;
     let unsubFirestore: (() => void) | null = null;
-    try {
-      unsubFirestore = onSnapshot(collection(db, 'domains'), (snap) => {
-        if (!snap.empty) {
-          const list: DomainItem[] = [];
-          snap.forEach(d => list.push(d.data() as DomainItem));
-          this.setLocal('domains', list);
-          callback(list);
-        }
-      }, (err) => {
-        console.warn('Firestore domains subscription fallback:', err.message);
-      });
-    } catch (e) {
-      // fallback
-    }
+    canQueryFirestoreWithAuth()
+      .then((ready) => {
+        if (disposed || !ready) return;
+        try {
+          unsubFirestore = onSnapshot(collection(db, 'domains'), (snap) => {
+            if (!disposed && !snap.empty) {
+              const list: DomainItem[] = [];
+              snap.forEach(d => list.push(d.data() as DomainItem));
+              this.setLocal('domains', list);
+              callback(list);
+            }
+          }, (err) => {
+            console.warn('Firestore domains subscription fallback:', err.message);
+          });
+        } catch {}
+      })
+      .catch(() => {});
 
     return () => {
+      disposed = true;
       unsubLocal();
       if (unsubFirestore) unsubFirestore();
     };
@@ -1459,23 +1504,28 @@ class DataService {
       callback(getFiltered());
     });
 
+    let disposed = false;
     let unsubFirestore: (() => void) | null = null;
-    try {
-      unsubFirestore = onSnapshot(collection(db, 'projects'), (snap) => {
-        if (!snap.empty && (!domainId || !userId)) {
-          const list: ProjectTask[] = [];
-          snap.forEach(d => list.push(d.data() as ProjectTask));
-          this.setLocal('projects', list);
-          callback(domainId ? list.filter(p => p.domainId === domainId && p.isActive) : list);
-        }
-      }, (err) => {
-        console.warn('Firestore projects subscription fallback:', err.message);
-      });
-    } catch (e) {
-      // fallback
-    }
+    canQueryFirestoreWithAuth()
+      .then((ready) => {
+        if (disposed || !ready) return;
+        try {
+          unsubFirestore = onSnapshot(collection(db, 'projects'), (snap) => {
+            if (!disposed && !snap.empty && (!domainId || !userId)) {
+              const list: ProjectTask[] = [];
+              snap.forEach(d => list.push(d.data() as ProjectTask));
+              this.setLocal('projects', list);
+              callback(domainId ? list.filter(p => p.domainId === domainId && p.isActive) : list);
+            }
+          }, (err) => {
+            console.warn('Firestore projects subscription fallback:', err.message);
+          });
+        } catch {}
+      })
+      .catch(() => {});
 
     return () => {
+      disposed = true;
       unsubLocal();
       if (unsubFirestore) unsubFirestore();
     };
@@ -1484,13 +1534,16 @@ class DataService {
   // PACKAGE MANAGEMENT (Admin controllable, not hardcoded ₹99)
   public async getPackageConfig(): Promise<PackageConfig> {
     const local = this.getLocal<PackageConfig>('package', DEFAULT_PACKAGE);
-    getDoc(doc(db, 'packages', DEFAULT_PACKAGE.id)).then((snap) => {
-      if (snap.exists()) {
-        const pkg = snap.data() as PackageConfig;
-        this.setLocal('package', pkg);
-        this.emit('package', pkg);
-      }
-    }).catch(() => {});
+    canQueryFirestoreWithAuth()
+      .then((ready) => (ready ? getDoc(doc(db, 'packages', DEFAULT_PACKAGE.id)) : null))
+      .then((snap) => {
+        if (snap && snap.exists()) {
+          const pkg = snap.data() as PackageConfig;
+          this.setLocal('package', pkg);
+          this.emit('package', pkg);
+        }
+      })
+      .catch(() => {});
     return local;
   }
 
@@ -1511,22 +1564,27 @@ class DataService {
       callback(data);
     });
 
+    let disposed = false;
     let unsubFirestore: (() => void) | null = null;
-    try {
-      unsubFirestore = onSnapshot(doc(db, 'packages', DEFAULT_PACKAGE.id), (snap) => {
-        if (snap.exists()) {
-          const fresh = snap.data() as PackageConfig;
-          this.setLocal('package', fresh);
-          callback(fresh);
-        }
-      }, (err) => {
-        console.warn('Firestore package subscription fallback:', err.message);
-      });
-    } catch (e) {
-      // fallback
-    }
+    canQueryFirestoreWithAuth()
+      .then((ready) => {
+        if (disposed || !ready) return;
+        try {
+          unsubFirestore = onSnapshot(doc(db, 'packages', DEFAULT_PACKAGE.id), (snap) => {
+            if (!disposed && snap.exists()) {
+              const fresh = snap.data() as PackageConfig;
+              this.setLocal('package', fresh);
+              callback(fresh);
+            }
+          }, (err) => {
+            console.warn('Firestore package subscription fallback:', err.message);
+          });
+        } catch {}
+      })
+      .catch(() => {});
 
     return () => {
+      disposed = true;
       unsubLocal();
       if (unsubFirestore) unsubFirestore();
     };
@@ -1539,15 +1597,18 @@ class DataService {
     let list = this.getLocal<PackageBenefit[]>('package_benefits', DEFAULT_PACKAGE_BENEFITS);
     list.sort((a, b) => a.order - b.order);
 
-    getDocs(collection(db, 'packageBenefits')).then((snap) => {
-      if (!snap.empty) {
-        const fetched: PackageBenefit[] = [];
-        snap.forEach(d => fetched.push(d.data() as PackageBenefit));
-        fetched.sort((a, b) => a.order - b.order);
-        this.setLocal('package_benefits', fetched);
-        this.emit('package_benefits', fetched);
-      }
-    }).catch(() => {});
+    canQueryFirestoreWithAuth()
+      .then((ready) => (ready ? getDocs(collection(db, 'packageBenefits')) : null))
+      .then((snap) => {
+        if (snap && !snap.empty) {
+          const fetched: PackageBenefit[] = [];
+          snap.forEach(d => fetched.push(d.data() as PackageBenefit));
+          fetched.sort((a, b) => a.order - b.order);
+          this.setLocal('package_benefits', fetched);
+          this.emit('package_benefits', fetched);
+        }
+      })
+      .catch(() => {});
 
     return onlyActive ? list.filter(b => b.isActive) : list;
   }
@@ -1565,24 +1626,29 @@ class DataService {
       callback(getFiltered());
     });
 
+    let disposed = false;
     let unsubFirestore: (() => void) | null = null;
-    try {
-      unsubFirestore = onSnapshot(collection(db, 'packageBenefits'), (snap) => {
-        if (!snap.empty) {
-          const fetched: PackageBenefit[] = [];
-          snap.forEach(d => fetched.push(d.data() as PackageBenefit));
-          fetched.sort((a, b) => a.order - b.order);
-          this.setLocal('package_benefits', fetched);
-          callback(onlyActive ? fetched.filter(b => b.isActive) : fetched);
-        }
-      }, (err) => {
-        console.warn('Firestore package benefits subscription fallback:', err.message);
-      });
-    } catch (e) {
-      // fallback
-    }
+    canQueryFirestoreWithAuth()
+      .then((ready) => {
+        if (disposed || !ready) return;
+        try {
+          unsubFirestore = onSnapshot(collection(db, 'packageBenefits'), (snap) => {
+            if (!disposed && !snap.empty) {
+              const fetched: PackageBenefit[] = [];
+              snap.forEach(d => fetched.push(d.data() as PackageBenefit));
+              fetched.sort((a, b) => a.order - b.order);
+              this.setLocal('package_benefits', fetched);
+              callback(onlyActive ? fetched.filter(b => b.isActive) : fetched);
+            }
+          }, (err) => {
+            console.warn('Firestore package benefits subscription fallback:', err.message);
+          });
+        } catch {}
+      })
+      .catch(() => {});
 
     return () => {
+      disposed = true;
       unsubLocal();
       if (unsubFirestore) unsubFirestore();
     };
@@ -2845,6 +2911,7 @@ class DataService {
     })();
 
     const fsLeaderboardPromise = (async (): Promise<LeaderboardRecord[]> => {
+      if (!(await canQueryFirestoreWithAuth())) return [];
       const availability = await checkFirestoreServiceAvailability();
       if (!availability.available) return [];
       try {
@@ -3017,11 +3084,16 @@ class DataService {
     refresh();
 
     let unsubFsLb: (() => void) | null = null;
-    try {
-      unsubFsLb = onSnapshot(collection(db, 'leaderboard'), () => {
-        if (!disposed) refresh();
-      }, () => {});
-    } catch {}
+    canQueryFirestoreWithAuth()
+      .then((ready) => {
+        if (disposed || !ready) return;
+        try {
+          unsubFsLb = onSnapshot(collection(db, 'leaderboard'), () => {
+            if (!disposed) refresh();
+          }, () => {});
+        } catch {}
+      })
+      .catch(() => {});
 
     const unsubLb = this.on('leaderboard_updated', refresh);
     const unsubVer = this.on('submission_verified', refresh);
@@ -3369,11 +3441,13 @@ class DataService {
   public async getSettings(): Promise<SystemSettings> {
     const local = this.getLocal<SystemSettings>('system_settings', DEFAULT_SETTINGS);
     try {
-      const snap = await getDoc(doc(db, 'settings', 'global'));
-      if (snap.exists()) {
-        const data = snap.data() as SystemSettings;
-        this.setLocal('system_settings', data);
-        return data;
+      if (await canQueryFirestoreWithAuth()) {
+        const snap = await getDoc(doc(db, 'settings', 'global'));
+        if (snap.exists()) {
+          const data = snap.data() as SystemSettings;
+          this.setLocal('system_settings', data);
+          return data;
+        }
       }
     } catch {}
     return local;
@@ -3390,17 +3464,24 @@ class DataService {
   public subscribeSettings(callback: (settings: SystemSettings) => void): () => void {
     const unsubEvent = this.on('system_settings', callback);
     this.getSettings().then(callback);
+    let disposed = false;
     let unsubFirestore: (() => void) | undefined;
-    try {
-      unsubFirestore = onSnapshot(doc(db, 'settings', 'global'), (snap) => {
-        if (snap.exists()) {
-          const remote = snap.data() as SystemSettings;
-          this.setLocal('system_settings', remote);
-          callback(remote);
-        }
-      }, () => {});
-    } catch {}
+    canQueryFirestoreWithAuth()
+      .then((ready) => {
+        if (disposed || !ready) return;
+        try {
+          unsubFirestore = onSnapshot(doc(db, 'settings', 'global'), (snap) => {
+            if (!disposed && snap.exists()) {
+              const remote = snap.data() as SystemSettings;
+              this.setLocal('system_settings', remote);
+              callback(remote);
+            }
+          }, () => {});
+        } catch {}
+      })
+      .catch(() => {});
     return () => {
+      disposed = true;
       unsubEvent();
       if (unsubFirestore) unsubFirestore();
     };
@@ -5076,11 +5157,16 @@ class DataService {
     }
 
     let unsubFsLb: (() => void) | null = null;
-    try {
-      unsubFsLb = onSnapshot(collection(db, 'leaderboard'), () => {
-        if (!disposed) refresh();
-      }, () => {});
-    } catch {}
+    canQueryFirestoreWithAuth()
+      .then((ready) => {
+        if (disposed || !ready) return;
+        try {
+          unsubFsLb = onSnapshot(collection(db, 'leaderboard'), () => {
+            if (!disposed) refresh();
+          }, () => {});
+        } catch {}
+      })
+      .catch(() => {});
 
     const pollInterval = setInterval(refresh, 4000);
 
@@ -5485,6 +5571,850 @@ class DataService {
     callback(this.getLocal<RecruitmentOpportunity[]>('all_opportunities', []));
     this.getOpportunities().then(callback).catch(() => {});
     return this.on('all_opportunities', callback);
+  }
+
+  // =========================================================================
+  // DYNAMIC PRICING, PAID PRODUCTS, OFFERS & VERIFIED PURCHASES
+  // =========================================================================
+  private async getAuthHeaders(): Promise<Record<string, string>> {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    try {
+      const token = await auth?.currentUser?.getIdToken();
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
+    } catch {}
+    return headers;
+  }
+
+  private getDefaultSeedProduct(): PaidProduct {
+    const now = new Date().toISOString();
+    return {
+      id: DEFAULT_PACKAGE.id,
+      name: DEFAULT_PACKAGE.title,
+      description: DEFAULT_PACKAGE.description,
+      fullDetails:
+        'Official Internship Completion & Appreciation Certificates, VirIntern Verified Digital Badge, ATS Resume Builder Kit, 1000+ Interview Questions Bank, and verifiable credential URL.',
+      category: 'Career Kit',
+      thumbnailUrl: '',
+      originalPrice: DEFAULT_PACKAGE.originalPrice,
+      sellingPrice: DEFAULT_PACKAGE.price,
+      discountPercentage: computeDiscountPercentage(DEFAULT_PACKAGE.originalPrice, DEFAULT_PACKAGE.price),
+      discountAmount: Math.max(0, DEFAULT_PACKAGE.originalPrice - DEFAULT_PACKAGE.price),
+      features: DEFAULT_PACKAGE.features || [],
+      accessDuration: 'Lifetime',
+      currency: DEFAULT_PACKAGE.currency || 'INR',
+      isActive: DEFAULT_PACKAGE.isActive,
+      isVisible: true,
+      isFeatured: true,
+      isPopular: true,
+      isRecommended: true,
+      badgeLabel: 'Most Popular',
+      limitedTimeOffer: false,
+      offerStartDate: '',
+      offerExpiryDate: '',
+      displayOrder: 1,
+      isDeleted: false,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: DEFAULT_PACKAGE.updatedAt || now,
+    };
+  }
+
+  public async getPaidProducts(includeAll = false): Promise<PaidProduct[]> {
+    const fallbackSeed = [this.getDefaultSeedProduct()];
+    let currentList = this.getLocal<PaidProduct[]>('paid_products', fallbackSeed);
+
+    const mergeByUpdatedAt = (incoming: PaidProduct[], base: PaidProduct[]) => {
+      const map = new Map<string, PaidProduct>();
+      for (const item of base) map.set(item.id, item);
+      for (const item of incoming) {
+        const prev = map.get(item.id);
+        if (!prev || Date.parse(item.updatedAt || '') >= Date.parse(prev.updatedAt || '')) {
+          map.set(item.id, item);
+        }
+      }
+      return Array.from(map.values())
+        .filter((p) => !p.isDeleted)
+        .sort((a, b) => (a.displayOrder ?? 999) - (b.displayOrder ?? 999));
+    };
+
+    try {
+      const headers = await this.getAuthHeaders();
+      const res = await fetch(`/api/paid-products?includeAll=${includeAll ? 'true' : 'false'}`, { headers });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data?.products) && data.products.length > 0) {
+          currentList = mergeByUpdatedAt(data.products, currentList);
+          this.setLocal('paid_products', currentList);
+          this.emit('paid_products', currentList);
+        }
+      }
+    } catch {}
+
+    try {
+      const ready = await canQueryFirestoreWithAuth();
+      if (ready) {
+        const uid = auth.currentUser?.uid;
+        const email = auth.currentUser?.email;
+        const adminCaller = includeAll && isAuthorizedAdmin(uid, email);
+        const q = adminCaller
+          ? collection(db, 'paidProducts')
+          : query(collection(db, 'paidProducts'), where('isActive', '==', true), where('isVisible', '==', true));
+        const snap = await withTimeout(getDocs(q), 5000);
+        if (!snap.empty) {
+          const fsItems: PaidProduct[] = [];
+          snap.forEach((d) => fsItems.push(d.data() as PaidProduct));
+          currentList = mergeByUpdatedAt(fsItems, currentList);
+          this.setLocal('paid_products', currentList);
+          this.emit('paid_products', currentList);
+        }
+      }
+    } catch {}
+
+    const activeClean = currentList.filter((p) => !p.isDeleted);
+    return includeAll
+      ? activeClean.sort((a, b) => (a.displayOrder ?? 999) - (b.displayOrder ?? 999))
+      : activeClean
+          .filter((p) => isProductAvailableForPurchase(p))
+          .sort((a, b) => (a.displayOrder ?? 999) - (b.displayOrder ?? 999));
+  }
+
+  public subscribePaidProducts(
+    callback: (products: PaidProduct[]) => void,
+    includeAll = false
+  ): () => void {
+    const filterList = (list: PaidProduct[]) => {
+      const clean = (list || []).filter((p) => !p.isDeleted);
+      const filtered = includeAll ? clean : clean.filter((p) => isProductAvailableForPurchase(p));
+      return filtered.sort((a, b) => (a.displayOrder ?? 999) - (b.displayOrder ?? 999));
+    };
+
+    callback(filterList(this.getLocal<PaidProduct[]>('paid_products', [this.getDefaultSeedProduct()])));
+    this.getPaidProducts(includeAll).then((list) => callback(list)).catch(() => {});
+
+    const unsubLocal = this.on('paid_products', (list) => callback(filterList(list)));
+    const unsubRefresh = this.on('paid_products_refresh', () => {
+      this.getPaidProducts(includeAll).then(callback).catch(() => {});
+    });
+
+    let disposed = false;
+    let unsubFs: (() => void) | null = null;
+    canQueryFirestoreWithAuth()
+      .then((ready) => {
+        if (disposed || !ready) return;
+        const adminCaller = includeAll && isAuthorizedAdmin(auth.currentUser?.uid, auth.currentUser?.email);
+        const q = adminCaller
+          ? collection(db, 'paidProducts')
+          : query(collection(db, 'paidProducts'), where('isActive', '==', true), where('isVisible', '==', true));
+        unsubFs = onSnapshot(
+          q,
+          (snap) => {
+            if (disposed || snap.empty) return;
+            const fsItems: PaidProduct[] = [];
+            snap.forEach((d) => fsItems.push(d.data() as PaidProduct));
+            const existing = this.getLocal<PaidProduct[]>('paid_products', []);
+            const map = new Map<string, PaidProduct>();
+            existing.forEach((p) => map.set(p.id, p));
+            fsItems.forEach((p) => map.set(p.id, p));
+            const merged = Array.from(map.values()).filter((p) => !p.isDeleted);
+            this.setLocal('paid_products', merged);
+            callback(filterList(merged));
+          },
+          () => {}
+        );
+      })
+      .catch(() => {});
+
+    return () => {
+      disposed = true;
+      unsubLocal();
+      unsubRefresh();
+      if (unsubFs) unsubFs();
+    };
+  }
+
+  public async savePaidProduct(product: PaidProduct): Promise<PaidProduct> {
+    const errMsg = validateProductDraft(product);
+    if (errMsg) throw new Error(errMsg);
+
+    const now = new Date().toISOString();
+    const orig = roundMoney(Number(product.originalPrice));
+    const sell = roundMoney(Number(product.sellingPrice));
+    const normalized: PaidProduct = {
+      ...product,
+      id: product.id.trim().replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase(),
+      name: product.name.trim(),
+      description: product.description.trim(),
+      fullDetails: (product.fullDetails || product.description).trim(),
+      category: product.category.trim(),
+      originalPrice: orig,
+      sellingPrice: sell,
+      discountPercentage: computeDiscountPercentage(orig, sell),
+      discountAmount: roundMoney(Math.max(0, orig - sell)),
+      features: Array.isArray(product.features) ? product.features.map((f) => f.trim()).filter(Boolean) : [],
+      accessDuration: (product.accessDuration || 'Lifetime').trim(),
+      currency: (product.currency || 'INR').toUpperCase().trim(),
+      isDeleted: Boolean(product.isDeleted),
+      createdAt: product.createdAt || now,
+      updatedAt: now,
+    };
+
+    const all = this.getLocal<PaidProduct[]>('paid_products', [this.getDefaultSeedProduct()]);
+    const idx = all.findIndex((p) => p.id === normalized.id);
+    if (idx >= 0) all[idx] = normalized;
+    else all.push(normalized);
+    this.setLocal('paid_products', all);
+    this.emit('paid_products', all);
+
+    // Keep legacy DEFAULT_PACKAGE synced if editing completion package
+    if (normalized.id === DEFAULT_PACKAGE.id) {
+      await this.updatePackageConfig({
+        id: normalized.id,
+        title: normalized.name,
+        price: normalized.sellingPrice,
+        originalPrice: normalized.originalPrice,
+        currency: normalized.currency,
+        description: normalized.description,
+        features: normalized.features,
+        isActive: normalized.isActive && normalized.isVisible,
+        updatedAt: now,
+      });
+    }
+
+    try {
+      const headers = await this.getAuthHeaders();
+      const res = await fetch('/api/paid-products', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(normalized),
+      });
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({}));
+        if (d?.error) throw new Error(d.error);
+      }
+    } catch (e: any) {
+      if (e?.message && !String(e.message).includes('Failed to fetch')) {
+        throw e;
+      }
+    }
+
+    try {
+      if (await canQueryFirestoreWithAuth()) {
+        await withTimeout(setDoc(doc(db, 'paidProducts', normalized.id), cleanFirestoreData(normalized)), 6000);
+        const actorUid = auth.currentUser?.uid;
+        if (actorUid) {
+          const logId = `audit_prod_${Date.now()}`;
+          await withTimeout(
+            setDoc(
+              doc(db, 'auditLogs', logId),
+              cleanFirestoreData({
+                id: logId,
+                adminId: actorUid,
+                adminEmail: auth.currentUser?.email || '',
+                action: idx >= 0 ? 'UPDATE_PAID_PRODUCT' : 'CREATE_PAID_PRODUCT',
+                targetType: 'PRICING',
+                targetId: normalized.id,
+                reason: `${normalized.name} (${normalized.currency} ${normalized.sellingPrice}/${normalized.originalPrice})`,
+                timestamp: now,
+              })
+            ),
+            4000
+          ).catch(() => {});
+        }
+      }
+    } catch (err) {
+      const classified = classifyFirestoreError(err);
+      if (classified.code === 'permission-denied') {
+        throw new Error('Permission denied: Admin authorization required in Firestore rules to edit pricing.');
+      }
+    }
+
+    return normalized;
+  }
+
+  public async deletePaidProduct(id: string): Promise<void> {
+    const all = this.getLocal<PaidProduct[]>('paid_products', []);
+    const target = all.find((p) => p.id === id);
+    const now = new Date().toISOString();
+    if (target) {
+      target.isDeleted = true;
+      target.isActive = false;
+      target.isVisible = false;
+      target.updatedAt = now;
+      this.setLocal('paid_products', all);
+      this.emit('paid_products', all);
+    }
+
+    try {
+      const headers = await this.getAuthHeaders();
+      await fetch(`/api/paid-products/${encodeURIComponent(id)}`, { method: 'DELETE', headers });
+    } catch {}
+
+    try {
+      if ((await canQueryFirestoreWithAuth()) && target) {
+        await withTimeout(setDoc(doc(db, 'paidProducts', id), cleanFirestoreData(target)), 5000);
+      }
+    } catch {}
+  }
+
+  public async getOffers(includeAll = false): Promise<OfferCoupon[]> {
+    let current = this.getLocal<OfferCoupon[]>('offers_list', []);
+    try {
+      const headers = await this.getAuthHeaders();
+      const res = await fetch(`/api/offers?includeAll=${includeAll ? 'true' : 'false'}`, { headers });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data?.offers)) {
+          current = data.offers;
+          this.setLocal('offers_list', current);
+          this.emit('offers_list', current);
+        }
+      }
+    } catch {}
+
+    try {
+      if (await canQueryFirestoreWithAuth()) {
+        const adminCaller = includeAll && isAuthorizedAdmin(auth.currentUser?.uid, auth.currentUser?.email);
+        const q = adminCaller
+          ? collection(db, 'offers')
+          : query(collection(db, 'offers'), where('isActive', '==', true));
+        const snap = await withTimeout(getDocs(q), 5000);
+        if (!snap.empty) {
+          const map = new Map<string, OfferCoupon>();
+          current.forEach((o) => map.set(o.id, o));
+          snap.forEach((d) => {
+            const item = d.data() as OfferCoupon;
+            const prev = map.get(item.id);
+            if (!prev || Date.parse(item.updatedAt || '') >= Date.parse(prev.updatedAt || '')) {
+              map.set(item.id, item);
+            }
+          });
+          current = Array.from(map.values()).filter((o) => !o.isDeleted);
+          this.setLocal('offers_list', current);
+          this.emit('offers_list', current);
+        }
+      }
+    } catch {}
+
+    return current.filter((o) => !o.isDeleted);
+  }
+
+  public subscribeOffers(callback: (offers: OfferCoupon[]) => void, includeAll = false): () => void {
+    const filterList = (list: OfferCoupon[]) => (list || []).filter((o) => !o.isDeleted && (includeAll || o.isActive));
+    callback(filterList(this.getLocal<OfferCoupon[]>('offers_list', [])));
+    this.getOffers(includeAll).then((list) => callback(filterList(list))).catch(() => {});
+
+    const unsubLocal = this.on('offers_list', (list) => callback(filterList(list)));
+    const unsubRefresh = this.on('offers_refresh', () => {
+      this.getOffers(includeAll).then((list) => callback(filterList(list))).catch(() => {});
+    });
+
+    let disposed = false;
+    let unsubFs: (() => void) | null = null;
+    canQueryFirestoreWithAuth()
+      .then((ready) => {
+        if (disposed || !ready) return;
+        const adminCaller = includeAll && isAuthorizedAdmin(auth.currentUser?.uid, auth.currentUser?.email);
+        const q = adminCaller
+          ? collection(db, 'offers')
+          : query(collection(db, 'offers'), where('isActive', '==', true));
+        unsubFs = onSnapshot(
+          q,
+          (snap) => {
+            if (disposed) return;
+            const list: OfferCoupon[] = [];
+            snap.forEach((d) => list.push(d.data() as OfferCoupon));
+            if (list.length > 0) {
+              this.setLocal('offers_list', list);
+              callback(filterList(list));
+            }
+          },
+          () => {}
+        );
+      })
+      .catch(() => {});
+
+    return () => {
+      disposed = true;
+      unsubLocal();
+      unsubRefresh();
+      if (unsubFs) unsubFs();
+    };
+  }
+
+  public async saveOffer(offer: OfferCoupon): Promise<OfferCoupon> {
+    const errMsg = validateOfferDraft(offer);
+    if (errMsg) throw new Error(errMsg);
+
+    const now = new Date().toISOString();
+    const normalized: OfferCoupon = {
+      ...offer,
+      id: offer.id.trim().replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase(),
+      title: offer.title.trim(),
+      description: (offer.description || '').trim(),
+      couponCode: (offer.couponCode || '').trim().toUpperCase(),
+      discountValue: roundMoney(Number(offer.discountValue)),
+      minPurchaseAmount: roundMoney(Number(offer.minPurchaseAmount || 0)),
+      maxDiscountAmount: offer.maxDiscountAmount ? roundMoney(Number(offer.maxDiscountAmount)) : undefined,
+      usageLimit: offer.usageLimit ? Math.max(0, Math.floor(Number(offer.usageLimit))) : undefined,
+      usedCount: Math.max(0, Math.floor(Number(offer.usedCount || 0))),
+      applicableProductIds: Array.isArray(offer.applicableProductIds) ? offer.applicableProductIds : [],
+      isDeleted: Boolean(offer.isDeleted),
+      createdAt: offer.createdAt || now,
+      updatedAt: now,
+    };
+
+    const all = this.getLocal<OfferCoupon[]>('offers_list', []);
+    const idx = all.findIndex((o) => o.id === normalized.id);
+    if (idx >= 0) all[idx] = normalized;
+    else all.unshift(normalized);
+    this.setLocal('offers_list', all);
+    this.emit('offers_list', all);
+
+    try {
+      const headers = await this.getAuthHeaders();
+      const res = await fetch('/api/offers', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(normalized),
+      });
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({}));
+        if (d?.error) throw new Error(d.error);
+      }
+    } catch (e: any) {
+      if (e?.message && !String(e.message).includes('Failed to fetch')) {
+        throw e;
+      }
+    }
+
+    try {
+      if (await canQueryFirestoreWithAuth()) {
+        await withTimeout(setDoc(doc(db, 'offers', normalized.id), cleanFirestoreData(normalized)), 6000);
+      }
+    } catch (err) {
+      const classified = classifyFirestoreError(err);
+      if (classified.code === 'permission-denied') {
+        throw new Error('Permission denied: Admin authorization required in Firestore rules to edit offers.');
+      }
+    }
+
+    return normalized;
+  }
+
+  public async deleteOffer(id: string): Promise<void> {
+    const all = this.getLocal<OfferCoupon[]>('offers_list', []);
+    const target = all.find((o) => o.id === id);
+    if (target) {
+      target.isDeleted = true;
+      target.isActive = false;
+      target.updatedAt = new Date().toISOString();
+      this.setLocal('offers_list', all);
+      this.emit('offers_list', all);
+    }
+
+    try {
+      const headers = await this.getAuthHeaders();
+      await fetch(`/api/offers/${encodeURIComponent(id)}`, { method: 'DELETE', headers });
+    } catch {}
+
+    try {
+      if ((await canQueryFirestoreWithAuth()) && target) {
+        await withTimeout(setDoc(doc(db, 'offers', id), cleanFirestoreData(target)), 5000);
+      }
+    } catch {}
+  }
+
+  public async validateCoupon(product: PaidProduct, couponCode: string): Promise<CouponValidationResult> {
+    try {
+      const res = await fetch('/api/offers/validate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ productId: product.id, couponCode }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        return data as CouponValidationResult;
+      }
+    } catch {}
+    const cachedOffers = await this.getOffers(false);
+    return applyOfferToProduct(product, cachedOffers, couponCode);
+  }
+
+  public async getPurchases(scope: 'own' | 'all' = 'own', userIdOverride?: string): Promise<PurchaseRecord[]> {
+    const uid = userIdOverride || auth?.currentUser?.uid || '';
+    const cacheKey = scope === 'all' ? 'purchases_all' : `purchases_${uid}`;
+    const map = new Map<string, PurchaseRecord>();
+    const existing = this.getLocal<PurchaseRecord[]>(cacheKey, []);
+    existing.forEach((p) => map.set(p.id, p));
+
+    const serverList: PurchaseRecord[] = [];
+    try {
+      const headers = await this.getAuthHeaders();
+      if (headers.Authorization) {
+        const res = await fetch(`/api/purchases?scope=${scope}`, { headers });
+        if (res.ok) {
+          const data = await res.json();
+          if (Array.isArray(data?.purchases)) {
+            for (const p of data.purchases as PurchaseRecord[]) {
+              serverList.push(p);
+              const prev = map.get(p.id);
+              if (!prev || Date.parse(p.updatedAt || '') >= Date.parse(prev.updatedAt || '')) {
+                map.set(p.id, p);
+              }
+            }
+          }
+        }
+      }
+    } catch {}
+
+    try {
+      if (await canQueryFirestoreWithAuth()) {
+        const adminCaller = scope === 'all' && isAuthorizedAdmin(auth.currentUser?.uid, auth.currentUser?.email);
+        const q = adminCaller
+          ? collection(db, 'purchases')
+          : query(collection(db, 'purchases'), where('userId', '==', uid || auth.currentUser?.uid || ''));
+        const snap = await withTimeout(getDocs(q), 5000);
+        const fsMap = new Map<string, PurchaseRecord>();
+        snap.forEach((d) => {
+          const p = d.data() as PurchaseRecord;
+          fsMap.set(p.id, p);
+          const prev = map.get(p.id);
+          if (!prev || Date.parse(p.updatedAt || '') >= Date.parse(prev.updatedAt || '')) {
+            map.set(p.id, p);
+          }
+        });
+
+        // If an authorized admin sees verified purchases on backend newer than Firestore, mirror them safely to Firestore
+        if (adminCaller && serverList.length > 0) {
+          for (const srvP of serverList) {
+            const fsP = fsMap.get(srvP.id);
+            const srvTime = Date.parse(srvP.updatedAt || '');
+            const fsTime = Date.parse(fsP?.updatedAt || '');
+            const needsSync =
+              !fsP ||
+              srvP.status !== fsP.status ||
+              srvP.accessStatus !== fsP.accessStatus ||
+              (!Number.isNaN(srvTime) && (Number.isNaN(fsTime) || srvTime > fsTime));
+            if (needsSync) {
+              withTimeout(setDoc(doc(db, 'purchases', srvP.id), cleanFirestoreData(srvP)), 4000).catch(() => {});
+              if (srvP.status === 'successful' && srvP.accessStatus === 'granted') {
+                withTimeout(
+                  updateDoc(doc(db, 'users', srvP.userId), {
+                    hasPaidPackage: true,
+                    paidPackageAt: srvP.verifiedAt || srvP.updatedAt,
+                    updatedAt: srvP.updatedAt,
+                  }),
+                  4000
+                ).catch(() => {});
+              }
+            }
+          }
+        }
+      }
+    } catch {}
+
+    const list = Array.from(map.values()).sort(
+      (a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || '')
+    );
+    this.setLocal(cacheKey, list);
+    this.emit(cacheKey, list);
+    return list;
+  }
+
+  public subscribePurchases(
+    callback: (purchases: PurchaseRecord[]) => void,
+    scope: 'own' | 'all' = 'own',
+    userIdOverride?: string
+  ): () => void {
+    const uid = userIdOverride || auth?.currentUser?.uid || '';
+    const cacheKey = scope === 'all' ? 'purchases_all' : `purchases_${uid}`;
+    callback(this.getLocal<PurchaseRecord[]>(cacheKey, []));
+    this.getPurchases(scope, uid).then(callback).catch(() => {});
+
+    const unsubLocal = this.on(cacheKey, callback);
+    const unsubRefresh = this.on('purchases_refresh', () => {
+      this.getPurchases(scope, uid).then(callback).catch(() => {});
+    });
+
+    let disposed = false;
+    let unsubFs: (() => void) | null = null;
+    canQueryFirestoreWithAuth()
+      .then((ready) => {
+        if (disposed || !ready) return;
+        const adminCaller = scope === 'all' && isAuthorizedAdmin(auth.currentUser?.uid, auth.currentUser?.email);
+        const q = adminCaller
+          ? collection(db, 'purchases')
+          : query(collection(db, 'purchases'), where('userId', '==', uid || auth.currentUser?.uid || ''));
+        unsubFs = onSnapshot(
+          q,
+          (snap) => {
+            if (disposed) return;
+            const map = new Map<string, PurchaseRecord>();
+            this.getLocal<PurchaseRecord[]>(cacheKey, []).forEach((p) => map.set(p.id, p));
+            snap.forEach((d) => {
+              const p = d.data() as PurchaseRecord;
+              const prev = map.get(p.id);
+              if (!prev || Date.parse(p.updatedAt || '') >= Date.parse(prev.updatedAt || '')) {
+                map.set(p.id, p);
+              }
+            });
+            const list = Array.from(map.values()).sort(
+              (a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || '')
+            );
+            this.setLocal(cacheKey, list);
+            callback(list);
+          },
+          () => {}
+        );
+      })
+      .catch(() => {});
+
+    return () => {
+      disposed = true;
+      unsubLocal();
+      unsubRefresh();
+      if (unsubFs) unsubFs();
+    };
+  }
+
+  public async getGatewayStatus(): Promise<{
+    gateway: string;
+    configured: boolean;
+    env: 'SANDBOX' | 'PRODUCTION';
+    mode: 'sandbox' | 'production';
+  }> {
+    try {
+      const res = await fetch('/api/payments/gateway-status');
+      if (res.ok) return await res.json();
+    } catch {}
+    return { gateway: 'cashfree', configured: false, env: 'SANDBOX', mode: 'sandbox' };
+  }
+
+  public async createPaymentOrder(params: {
+    productId: string;
+    couponCode?: string;
+    userName?: string;
+    customerPhone?: string;
+  }): Promise<{
+    gateway: 'cashfree';
+    gatewayConfigured: boolean;
+    mode: 'sandbox' | 'production';
+    env: 'SANDBOX' | 'PRODUCTION';
+    orderId: string;
+    cfOrderId: string | null;
+    paymentSessionId: string;
+    amount: number;
+    currency: string;
+    purchase: PurchaseRecord;
+  }> {
+    const headers = await this.getAuthHeaders();
+    const res = await fetch('/api/payments/cashfree/create-order', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(params),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (data?.purchase) {
+      // Mirror only pending purchase creation in Firestore (allowed by firestore.rules)
+      try {
+        if ((await canQueryFirestoreWithAuth()) && data.purchase.status === 'pending') {
+          await withTimeout(
+            setDoc(doc(db, 'purchases', data.purchase.id), cleanFirestoreData(data.purchase)),
+            4000
+          ).catch(() => {});
+        }
+      } catch {}
+      this.emit('purchases_refresh', Date.now());
+    }
+    if (!res.ok) {
+      throw new Error(data?.error || 'Could not initiate Cashfree payment order.');
+    }
+    return data;
+  }
+
+  public async verifyCashfreePayment(params: {
+    purchaseId?: string;
+    orderId?: string;
+  }): Promise<{
+    success: boolean;
+    alreadyVerified?: boolean;
+    status: 'successful' | 'pending' | 'failed';
+    message: string;
+    purchase: PurchaseRecord;
+  }> {
+    const headers = await this.getAuthHeaders();
+    const res = await fetch('/api/payments/cashfree/verify', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(params),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.purchase) {
+      throw new Error(data?.error || 'Cashfree payment verification failed.');
+    }
+
+    if (data.status === 'failed') {
+      try {
+        if (await canQueryFirestoreWithAuth()) {
+          await withTimeout(
+            updateDoc(doc(db, 'purchases', data.purchase.id), {
+              status: 'failed',
+              failureReason: data.message || 'Cashfree payment failed',
+              updatedAt: new Date().toISOString(),
+            }),
+            4000
+          ).catch(() => {});
+        }
+      } catch {}
+    }
+
+    this.emit('purchases_refresh', Date.now());
+    this.emit('offers_refresh', Date.now());
+    return data;
+  }
+
+  public async recordPaymentFailure(purchaseId: string, failureReason: string): Promise<void> {
+    try {
+      const headers = await this.getAuthHeaders();
+      await fetch('/api/payments/cashfree/fail', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ purchaseId, failureReason }),
+      });
+    } catch {}
+    try {
+      if (await canQueryFirestoreWithAuth()) {
+        await withTimeout(
+          updateDoc(doc(db, 'purchases', purchaseId), {
+            status: 'failed',
+            failureReason,
+            updatedAt: new Date().toISOString(),
+          }),
+          4000
+        ).catch(() => {});
+      }
+    } catch {}
+    this.emit('purchases_refresh', Date.now());
+  }
+
+  public async adminUpdatePurchaseAccess(
+    purchase: PurchaseRecord,
+    action: 'grant' | 'revoke' | 'refund',
+    reason?: string
+  ): Promise<PurchaseRecord> {
+    const headers = await this.getAuthHeaders();
+    const res = await fetch(`/api/admin/purchases/${encodeURIComponent(purchase.id)}/access`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ action, reason }),
+    });
+    let updated: PurchaseRecord | null = null;
+    if (res.ok) {
+      const data = await res.json().catch(() => ({}));
+      updated = data?.purchase || null;
+    } else {
+      const d = await res.json().catch(() => ({}));
+      if (res.status === 403) throw new Error(d?.error || 'Unauthorized admin access');
+    }
+
+    const now = new Date().toISOString();
+    const nextRecord: PurchaseRecord = updated || {
+      ...purchase,
+      status: action === 'grant' ? 'successful' : action === 'refund' ? 'refunded' : purchase.status,
+      accessStatus: action === 'grant' ? 'granted' : 'revoked',
+      revokedReason: action === 'grant' ? undefined : reason || 'Updated by admin',
+      grantedByAdminId: action === 'grant' ? auth.currentUser?.uid : purchase.grantedByAdminId,
+      grantedByAdminEmail: action === 'grant' ? auth.currentUser?.email || '' : purchase.grantedByAdminEmail,
+      verifiedAt: action === 'grant' ? purchase.verifiedAt || now : purchase.verifiedAt,
+      updatedAt: now,
+    };
+
+    if (await canQueryFirestoreWithAuth()) {
+      await withTimeout(setDoc(doc(db, 'purchases', nextRecord.id), cleanFirestoreData(nextRecord)), 5000);
+      await withTimeout(
+        updateDoc(doc(db, 'users', nextRecord.userId), {
+          hasPaidPackage: action === 'grant',
+          ...(action === 'grant' ? { paidPackageAt: now } : {}),
+          updatedAt: now,
+        }),
+        4000
+      ).catch(() => {});
+      const actorUid = auth.currentUser?.uid;
+      if (actorUid) {
+        const logId = `audit_pur_${Date.now()}`;
+        await withTimeout(
+          setDoc(
+            doc(db, 'auditLogs', logId),
+            cleanFirestoreData({
+              id: logId,
+              adminId: actorUid,
+              adminEmail: auth.currentUser?.email || '',
+              action: `ADMIN_PURCHASE_${action.toUpperCase()}`,
+              targetType: 'PURCHASE',
+              targetId: nextRecord.id,
+              reason: reason || `${action} access for ${nextRecord.userEmail}`,
+              timestamp: now,
+            })
+          ),
+          4000
+        ).catch(() => {});
+      }
+    }
+
+    this.emit('purchases_refresh', Date.now());
+    return nextRecord;
+  }
+
+  public async adminGrantDirectPurchase(params: {
+    userId: string;
+    userName: string;
+    userEmail: string;
+    product: PaidProduct;
+    reason: string;
+    amountPaid?: number;
+  }): Promise<PurchaseRecord> {
+    const headers = await this.getAuthHeaders();
+    const res = await fetch('/api/admin/purchases/grant-direct', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        userId: params.userId,
+        userName: params.userName,
+        userEmail: params.userEmail,
+        productId: params.product.id,
+        reason: params.reason,
+        amountPaid: params.amountPaid ?? 0,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.purchase) {
+      throw new Error(data?.error || 'Could not grant access.');
+    }
+    const purchase = data.purchase as PurchaseRecord;
+
+    if (await canQueryFirestoreWithAuth()) {
+      await withTimeout(setDoc(doc(db, 'purchases', purchase.id), cleanFirestoreData(purchase)), 5000);
+      await withTimeout(
+        updateDoc(doc(db, 'users', params.userId), {
+          hasPaidPackage: true,
+          paidPackageAt: purchase.verifiedAt || purchase.createdAt,
+          updatedAt: purchase.updatedAt,
+        }),
+        4000
+      ).catch(() => {});
+    }
+
+    this.emit('purchases_refresh', Date.now());
+    return purchase;
+  }
+
+  public computeMonetizationAnalytics(
+    products: PaidProduct[],
+    offers: OfferCoupon[],
+    purchases: PurchaseRecord[]
+  ): MonetizationAnalytics {
+    return computeMonetizationAnalytics(products, offers, purchases);
   }
 }
 

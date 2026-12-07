@@ -24,8 +24,9 @@ import {
 import { useAuth } from '../contexts/AuthContext';
 import { dataService } from '../services/dataService';
 import { exportToCsv } from '../utils/adminUtils';
+import { AdminPricingMonetization } from './AdminPricingMonetization';
 
-type AdminSubTab = 'queue' | 'roster' | 'domains' | 'companies' | 'audit';
+type AdminSubTab = 'queue' | 'roster' | 'domains' | 'companies' | 'monetization' | 'audit';
 
 export const AdminPortal: React.FC = () => {
   const { user, isAdmin, loading, adminRecord } = useAuth();
@@ -214,6 +215,7 @@ export const AdminPortal: React.FC = () => {
               ['roster', `Student Roster (${users.length})`],
               ['domains', `Domains (${domains.length})`],
               ['companies', `Companies (${companies.length})`],
+              ['monetization', 'Pricing & Monetization'],
               ['audit', `Audit Logs (${auditLogs.length})`],
             ] as [AdminSubTab, string][]
           ).map(([id, label]) => (
@@ -701,7 +703,12 @@ export const AdminPortal: React.FC = () => {
         </div>
       )}
 
-      {/* TAB 5: AUDIT LOGS */}
+      {/* TAB 5: PRICING & MONETIZATION */}
+      {subTab === 'monetization' && (
+        <AdminPricingMonetization users={users} />
+      )}
+
+      {/* TAB 6: AUDIT LOGS */}
       {subTab === 'audit' && (
         <div className="bg-white rounded-2xl border border-[#E0DFDC] p-5 space-y-3">
           <div className="flex items-center gap-2 font-bold text-[#191919]">

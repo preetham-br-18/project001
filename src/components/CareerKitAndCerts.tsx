@@ -22,6 +22,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { dataService } from '../services/dataService';
 import { DynamicIcon } from './IconHelper';
 import { CertificateModal } from './OfferLetterAndGuideModals';
+import { StudentMonetizationSection } from './StudentMonetizationSection';
 
 export const CareerKitAndCerts: React.FC = () => {
   const { user, refreshUser } = useAuth();
@@ -35,7 +36,6 @@ export const CareerKitAndCerts: React.FC = () => {
   const [searchQ, setSearchQ] = useState('');
   const [activeCert, setActiveCert] = useState<CertificateRecord | null>(null);
   const [issuing, setIssuing] = useState(false);
-  const [unlocking, setUnlocking] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
   const [message, setMessage] = useState('');
 
@@ -80,7 +80,6 @@ export const CareerKitAndCerts: React.FC = () => {
   ];
 
   const isCompleted = Boolean(internship && internship.progress >= 100);
-  const hasPackage = Boolean(user?.hasPaidPackage);
 
   const handleIssueCertificates = async () => {
     if (!user || !internship) return;
@@ -94,27 +93,6 @@ export const CareerKitAndCerts: React.FC = () => {
       setMessage(err?.message || 'Unable to generate certificates right now.');
     } finally {
       setIssuing(false);
-    }
-  };
-
-  const handleUnlockPackage = async () => {
-    if (!user || !pkg) return;
-    setUnlocking(true);
-    setMessage('');
-    try {
-      await dataService.processReferralPurchase(user.uid, pkg.price);
-      await dataService.saveUser({
-        ...user,
-        hasPaidPackage: true,
-        paidPackageAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      });
-      await refreshUser();
-      setMessage('Completion Package unlocked! All career kit resources are now active.');
-    } catch (err: any) {
-      setMessage(err?.message || 'Could not activate package.');
-    } finally {
-      setUnlocking(false);
     }
   };
 
@@ -200,93 +178,64 @@ export const CareerKitAndCerts: React.FC = () => {
         )}
       </div>
 
-      {/* Completion Package & Referral */}
-      {pkg && (
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          <div className="lg:col-span-2 bg-white rounded-2xl border border-[#E0DFDC] p-6 space-y-5">
-            <div className="flex flex-wrap items-start justify-between gap-4">
-              <div>
-                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-indigo-50 text-indigo-700 text-xs font-bold">
-                  <Sparkles className="w-3.5 h-3.5" /> Career Accelerator
-                </span>
-                <h2 className="text-xl font-bold text-[#191919] mt-2">{pkg.title}</h2>
-                <p className="text-sm text-[#666666] mt-1">{pkg.description}</p>
-              </div>
-              <div className="text-right">
-                <div className="text-xs text-slate-400 line-through">
-                  {pkg.currency} {pkg.originalPrice}
-                </div>
-                <div className="text-2xl font-extrabold text-[#0A66C2]">
-                  {pkg.currency} {pkg.price}
-                </div>
-              </div>
-            </div>
+      {/* Dynamic Paid Offerings, Pricing, Coupons & Verified Checkout */}
+      <StudentMonetizationSection />
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              {benefits.map((b) => (
-                <div
-                  key={b.id}
-                  className="p-3.5 rounded-xl border border-[#E0DFDC] bg-slate-50/50 flex items-start gap-3"
-                >
-                  <div className="w-9 h-9 rounded-lg bg-blue-50 text-[#0A66C2] flex items-center justify-center shrink-0">
-                    <DynamicIcon name={b.icon} className="w-4 h-4" />
-                  </div>
-                  <div>
-                    <p className="text-sm font-bold text-[#191919]">{b.title}</p>
-                    <p className="text-xs text-[#666666] mt-0.5">{b.description}</p>
-                  </div>
-                </div>
-              ))}
-            </div>
-
-            {!hasPackage ? (
-              <button
-                type="button"
-                disabled={unlocking}
-                onClick={handleUnlockPackage}
-                className="px-6 py-2.5 rounded-full bg-[#0A66C2] hover:bg-[#004182] text-white text-sm font-semibold cursor-pointer"
-              >
-                {unlocking
-                  ? 'Activating...'
-                  : `Unlock Completion Package (${pkg.currency} ${pkg.price})`}
-              </button>
-            ) : (
-              <div className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-emerald-50 border border-emerald-200 text-[#057642] text-xs font-bold">
-                <CheckCircle2 className="w-4 h-4" />
-                Completion Package Active on Your Account
-              </div>
-            )}
+      {/* Package Included Benefits & Referral Rewards */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        <div className="lg:col-span-2 bg-white rounded-2xl border border-[#E0DFDC] p-6 space-y-4">
+          <div className="flex items-center gap-2">
+            <Sparkles className="w-4 h-4 text-[#0A66C2]" />
+            <h3 className="font-bold text-base text-[#191919]">
+              {pkg?.title || 'Career Kit Deliverables & Benefits'}
+            </h3>
           </div>
-
-          {/* Referral Card */}
-          <div className="bg-white rounded-2xl border border-[#E0DFDC] p-6 space-y-4">
-            <div className="flex items-center gap-2.5">
-              <Gift className="w-5 h-5 text-[#0A66C2]" />
-              <h3 className="font-bold text-base text-[#191919]">Referral Rewards</h3>
-            </div>
-            <p className="text-xs text-[#666666] leading-relaxed">
-              Share your unique VirIntern referral code with peers. Earn a 10% reward when referred
-              students unlock the completion package.
-            </p>
-            <div className="flex items-center justify-between gap-2 p-3 rounded-xl bg-slate-50 border border-[#E0DFDC]">
-              <span className="font-mono font-bold text-sm text-[#191919]">
-                {user?.referralCode || 'VIR000'}
-              </span>
-              <button
-                type="button"
-                onClick={copyReferral}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-[#E0DFDC] text-xs font-semibold text-[#0A66C2] cursor-pointer"
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {benefits.map((b) => (
+              <div
+                key={b.id}
+                className="p-3.5 rounded-xl border border-[#E0DFDC] bg-slate-50/50 flex items-start gap-3"
               >
-                {copiedCode ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                {copiedCode ? 'Copied' : 'Copy'}
-              </button>
-            </div>
-            <div className="text-xs text-[#666666]">
-              Total Referrals: <span className="font-bold text-[#191919]">{referrals.length}</span>
-            </div>
+                <div className="w-9 h-9 rounded-lg bg-blue-50 text-[#0A66C2] flex items-center justify-center shrink-0">
+                  <DynamicIcon name={b.icon} className="w-4 h-4" />
+                </div>
+                <div>
+                  <p className="text-sm font-bold text-[#191919]">{b.title}</p>
+                  <p className="text-xs text-[#666666] mt-0.5">{b.description}</p>
+                </div>
+              </div>
+            ))}
           </div>
         </div>
-      )}
+
+        {/* Referral Card */}
+        <div className="bg-white rounded-2xl border border-[#E0DFDC] p-6 space-y-4">
+          <div className="flex items-center gap-2.5">
+            <Gift className="w-5 h-5 text-[#0A66C2]" />
+            <h3 className="font-bold text-base text-[#191919]">Referral Rewards</h3>
+          </div>
+          <p className="text-xs text-[#666666] leading-relaxed">
+            Share your unique VirIntern referral code with peers. Earn a 10% reward when referred
+            students unlock a paid package.
+          </p>
+          <div className="flex items-center justify-between gap-2 p-3 rounded-xl bg-slate-50 border border-[#E0DFDC]">
+            <span className="font-mono font-bold text-sm text-[#191919]">
+              {user?.referralCode || 'VIR000'}
+            </span>
+            <button
+              type="button"
+              onClick={copyReferral}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-[#E0DFDC] text-xs font-semibold text-[#0A66C2] cursor-pointer"
+            >
+              {copiedCode ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+              {copiedCode ? 'Copied' : 'Copy'}
+            </button>
+          </div>
+          <div className="text-xs text-[#666666]">
+            Total Referrals: <span className="font-bold text-[#191919]">{referrals.length}</span>
+          </div>
+        </div>
+      </div>
 
       {/* Interview Question Bank */}
       <div className="bg-white rounded-2xl border border-[#E0DFDC] p-6 space-y-5">

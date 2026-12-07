@@ -637,4 +637,138 @@ describe('VirIntern Production Firestore Security Rules', () => {
     await assertFails(updateDoc(doc(adminDb(), 'auditLogs', 'audit_init_1'), { action: 'ALTERED' }));
     await assertFails(deleteDoc(doc(adminDb(), 'auditLogs', 'audit_init_1')));
   });
+
+  // =========================================================================
+  // 5. DYNAMIC PRICING, OFFERS & PURCHASES SECURITY
+  // =========================================================================
+  it('enforces admin-only writes and valid pricing bounds on paidProducts and offers', async () => {
+    const aDb = internADb();
+    const admDb = adminDb();
+
+    await assertSucceeds(
+      setDoc(doc(admDb, 'paidProducts', 'prod_career_kit'), {
+        id: 'prod_career_kit',
+        name: 'Career Accelerator Kit',
+        category: 'Career Kit',
+        originalPrice: 999,
+        sellingPrice: 199,
+        discountPercentage: 80,
+        isActive: true,
+        isVisible: true,
+        displayOrder: 1,
+        createdAt: NOW_ISO,
+        updatedAt: NOW_ISO,
+      })
+    );
+
+    // Invalid pricing (sellingPrice > originalPrice or negative) must fail even for admin
+    await assertFails(
+      setDoc(doc(admDb, 'paidProducts', 'prod_invalid_price'), {
+        id: 'prod_invalid_price',
+        name: 'Invalid Product',
+        category: 'Course',
+        originalPrice: 100,
+        sellingPrice: 200,
+        isActive: true,
+        isVisible: true,
+      })
+    );
+
+    // Student cannot create or tamper with paidProducts or offers
+    await assertFails(
+      updateDoc(doc(aDb, 'paidProducts', 'prod_career_kit'), { sellingPrice: 1 })
+    );
+    await assertFails(
+      setDoc(doc(aDb, 'offers', 'offer_free'), {
+        id: 'offer_free',
+        title: 'Hacked 100%',
+        discountType: 'percentage',
+        discountValue: 100,
+        couponCode: 'FREE100',
+        isActive: true,
+      })
+    );
+
+    // Admin creates valid offer and hidden product
+    await assertSucceeds(
+      setDoc(doc(admDb, 'offers', 'offer_launch20'), {
+        id: 'offer_launch20',
+        title: 'Launch 20% Off',
+        discountType: 'percentage',
+        discountValue: 20,
+        couponCode: 'LAUNCH20',
+        minPurchaseAmount: 99,
+        usedCount: 0,
+        isActive: true,
+        createdAt: NOW_ISO,
+        updatedAt: NOW_ISO,
+      })
+    );
+
+    // Active product readable by authenticated student
+    await assertSucceeds(getDoc(doc(aDb, 'paidProducts', 'prod_career_kit')));
+    await assertSucceeds(getDoc(doc(aDb, 'offers', 'offer_launch20')));
+  });
+
+  it('prevents students from forging successful purchases or reading other students purchases', async () => {
+    const aDb = internADb();
+    const bDb = internBDb();
+    const admDb = adminDb();
+
+    // Student cannot self-create a successful purchase or granted access
+    await assertFails(
+      setDoc(doc(aDb, 'purchases', `pur_${INTERN_A_UID}_fake`), {
+        id: `pur_${INTERN_A_UID}_fake`,
+        orderId: 'ord_fake_1',
+        userId: INTERN_A_UID,
+        productId: 'prod_career_kit',
+        productName: 'Career Accelerator Kit',
+        originalPrice: 999,
+        sellingPriceAtPurchase: 199,
+        finalAmount: 0,
+        status: 'successful',
+        accessStatus: 'granted',
+        createdAt: NOW_ISO,
+      })
+    );
+
+    // Student can create pending purchase only
+    await assertSucceeds(
+      setDoc(doc(aDb, 'purchases', `pur_${INTERN_A_UID}_1`), {
+        id: `pur_${INTERN_A_UID}_1`,
+        orderId: 'ord_1',
+        userId: INTERN_A_UID,
+        productId: 'prod_career_kit',
+        productName: 'Career Accelerator Kit',
+        originalPrice: 999,
+        sellingPriceAtPurchase: 199,
+        finalAmount: 199,
+        status: 'pending',
+        accessStatus: 'none',
+        createdAt: NOW_ISO,
+        updatedAt: NOW_ISO,
+      })
+    );
+
+    // Student cannot self-approve pending -> successful
+    await assertFails(
+      updateDoc(doc(aDb, 'purchases', `pur_${INTERN_A_UID}_1`), {
+        status: 'successful',
+        accessStatus: 'granted',
+      })
+    );
+
+    // Intern B cannot read Intern A's purchase
+    await assertFails(getDoc(doc(bDb, 'purchases', `pur_${INTERN_A_UID}_1`)));
+
+    // Admin can verify/grant purchase access
+    await assertSucceeds(
+      updateDoc(doc(admDb, 'purchases', `pur_${INTERN_A_UID}_1`), {
+        status: 'successful',
+        accessStatus: 'granted',
+        verifiedAt: NOW_ISO,
+        updatedAt: NOW_ISO,
+      })
+    );
+  });
 });
