@@ -405,6 +405,103 @@ service cloud.firestore {
         (!('submittedAt' in data) || (data.submittedAt is string && data.submittedAt.size() <= 64));
     }
 
+    function isValidOpportunity(data, opportunityId) {
+      return data.keys().hasAll([
+          'id', 'companyId', 'companyName', 'title', 'description',
+          'locationType', 'deadline', 'approvalStatus', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'companyId', 'companyName', 'companyLogoUrl', 'companyVerified',
+          'companyDescription', 'companyIndustry', 'companyWebsite',
+          'title', 'domainId', 'domainName', 'employmentType',
+          'requiredSkills', 'responsibilities', 'qualifications',
+          'description', 'locationType', 'location', 'stipendOrSalary',
+          'duration', 'workingHours', 'selectionProcess', 'openPositions',
+          'applicationMethod', 'externalApplicationUrl', 'deadline',
+          'approvalStatus', 'isActive', 'adminNotes', 'reviewedBy',
+          'reviewedByUid', 'reviewedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == opportunityId && data.id.size() <= 128 &&
+        data.companyId is string && data.companyId.size() >= 1 && data.companyId.size() <= 128 &&
+        data.companyName is string && data.companyName.size() >= 1 && data.companyName.size() <= 200 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        data.description is string && data.description.size() >= 1 && data.description.size() <= 5000 &&
+        data.locationType is string && data.locationType in ['Remote', 'Hybrid', 'On-site'] &&
+        data.deadline is string && data.deadline.size() >= 4 && data.deadline.size() <= 64 &&
+        data.approvalStatus is string && data.approvalStatus in ['pending', 'approved', 'rejected', 'suspended'] &&
+        data.createdAt is string && data.createdAt.size() <= 64 &&
+        data.updatedAt is string && data.updatedAt.size() <= 64 &&
+        (!('companyLogoUrl' in data) || (data.companyLogoUrl is string && data.companyLogoUrl.size() <= 2048)) &&
+        (!('companyVerified' in data) || data.companyVerified is bool) &&
+        (!('companyDescription' in data) || (data.companyDescription is string && data.companyDescription.size() <= 4000)) &&
+        (!('companyIndustry' in data) || (data.companyIndustry is string && data.companyIndustry.size() <= 120)) &&
+        (!('companyWebsite' in data) || (data.companyWebsite is string && data.companyWebsite.size() <= 512)) &&
+        (!('domainId' in data) || (data.domainId is string && data.domainId.size() <= 128)) &&
+        (!('domainName' in data) || (data.domainName is string && data.domainName.size() <= 160)) &&
+        (!('employmentType' in data) || (data.employmentType is string && data.employmentType in ['Internship', 'Full-time', 'Part-time', 'Contract', 'Internship-to-Hire'])) &&
+        (!('requiredSkills' in data) || (data.requiredSkills is list && data.requiredSkills.size() <= 30 && (data.requiredSkills.size() == 0 || data.requiredSkills[0] is string))) &&
+        (!('responsibilities' in data) || (data.responsibilities is list && data.responsibilities.size() <= 30 && (data.responsibilities.size() == 0 || data.responsibilities[0] is string))) &&
+        (!('qualifications' in data) || (data.qualifications is list && data.qualifications.size() <= 30 && (data.qualifications.size() == 0 || data.qualifications[0] is string))) &&
+        (!('location' in data) || (data.location is string && data.location.size() <= 160)) &&
+        (!('stipendOrSalary' in data) || (data.stipendOrSalary is string && data.stipendOrSalary.size() <= 120)) &&
+        (!('duration' in data) || (data.duration is string && data.duration.size() <= 120)) &&
+        (!('workingHours' in data) || (data.workingHours is string && data.workingHours.size() <= 120)) &&
+        (!('selectionProcess' in data) || (data.selectionProcess is string && data.selectionProcess.size() <= 1500)) &&
+        (!('openPositions' in data) || (data.openPositions is number && data.openPositions >= 1 && data.openPositions <= 10000)) &&
+        (!('applicationMethod' in data) || (data.applicationMethod is string && data.applicationMethod in ['internal', 'external', 'both'])) &&
+        (!('externalApplicationUrl' in data) || (data.externalApplicationUrl is string && data.externalApplicationUrl.size() <= 2048 && (data.externalApplicationUrl.size() == 0 || startsWith(data.externalApplicationUrl, 'https://') || startsWith(data.externalApplicationUrl, 'http://')))) &&
+        (!('isActive' in data) || data.isActive is bool) &&
+        (!('adminNotes' in data) || data.adminNotes == null || (data.adminNotes is string && data.adminNotes.size() <= 1000)) &&
+        (!('reviewedBy' in data) || (data.reviewedBy is string && data.reviewedBy.size() <= 150)) &&
+        (!('reviewedByUid' in data) || (data.reviewedByUid is string && data.reviewedByUid.size() <= 128)) &&
+        (!('reviewedAt' in data) || (data.reviewedAt is string && data.reviewedAt.size() <= 64));
+    }
+
+    function isValidJobApplication(data, applicationId) {
+      return data.keys().hasAll([
+          'id', 'opportunityId', 'opportunityTitle', 'companyId', 'companyName',
+          'studentId', 'studentName', 'studentEmail', 'coverMessage',
+          'status', 'appliedAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'opportunityId', 'opportunityTitle', 'companyId', 'companyName',
+          'studentId', 'studentName', 'studentEmail', 'studentPhone',
+          'studentDomain', 'studentSkills', 'studentBio', 'internshipStatus', 'progress',
+          'resumeUrl', 'resumeFileName', 'portfolioUrl', 'githubProfileUrl', 'linkedinProfileUrl',
+          'coverMessage', 'status', 'companyNotes', 'interviewDetails', 'interviewScheduledAt',
+          'reviewedBy', 'reviewedByUid', 'appliedAt', 'reviewedAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == applicationId && data.id.size() <= 128 &&
+        data.opportunityId is string && isValidId(data.opportunityId) &&
+        data.opportunityTitle is string && data.opportunityTitle.size() >= 1 && data.opportunityTitle.size() <= 200 &&
+        data.companyId is string && data.companyId.size() >= 1 && data.companyId.size() <= 128 &&
+        data.companyName is string && data.companyName.size() >= 1 && data.companyName.size() <= 200 &&
+        data.studentId is string && data.studentId.size() >= 1 && data.studentId.size() <= 128 &&
+        data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 150 &&
+        data.studentEmail is string && data.studentEmail.size() >= 3 && data.studentEmail.size() <= 254 &&
+        data.coverMessage is string && data.coverMessage.size() >= 1 && data.coverMessage.size() <= 4000 &&
+        data.status is string && data.status in ['Applied', 'Under Review', 'Shortlisted', 'Interview Scheduled', 'Selected', 'Rejected'] &&
+        data.appliedAt is string && data.appliedAt.size() <= 64 &&
+        data.updatedAt is string && data.updatedAt.size() <= 64 &&
+        (!('studentPhone' in data) || (data.studentPhone is string && data.studentPhone.size() <= 32)) &&
+        (!('studentDomain' in data) || (data.studentDomain is string && data.studentDomain.size() <= 160)) &&
+        (!('studentSkills' in data) || (data.studentSkills is list && data.studentSkills.size() <= 30 && (data.studentSkills.size() == 0 || data.studentSkills[0] is string))) &&
+        (!('studentBio' in data) || (data.studentBio is string && data.studentBio.size() <= 2000)) &&
+        (!('internshipStatus' in data) || (data.internshipStatus is string && data.internshipStatus.size() <= 64)) &&
+        (!('progress' in data) || (data.progress is number && data.progress >= 0 && data.progress <= 100)) &&
+        (!('resumeUrl' in data) || (data.resumeUrl is string && data.resumeUrl.size() <= 500000 && (data.resumeUrl.size() == 0 || startsWith(data.resumeUrl, 'https://') || startsWith(data.resumeUrl, 'http://') || startsWith(data.resumeUrl, 'data:application/pdf;base64,')))) &&
+        (!('resumeFileName' in data) || (data.resumeFileName is string && data.resumeFileName.size() <= 255)) &&
+        (!('portfolioUrl' in data) || (data.portfolioUrl is string && data.portfolioUrl.size() <= 1024 && (data.portfolioUrl.size() == 0 || startsWith(data.portfolioUrl, 'https://') || startsWith(data.portfolioUrl, 'http://')))) &&
+        (!('githubProfileUrl' in data) || (data.githubProfileUrl is string && data.githubProfileUrl.size() <= 512)) &&
+        (!('linkedinProfileUrl' in data) || (data.linkedinProfileUrl is string && data.linkedinProfileUrl.size() <= 512)) &&
+        (!('companyNotes' in data) || (data.companyNotes is string && data.companyNotes.size() <= 2000)) &&
+        (!('interviewDetails' in data) || (data.interviewDetails is string && data.interviewDetails.size() <= 2000)) &&
+        (!('interviewScheduledAt' in data) || (data.interviewScheduledAt is string && data.interviewScheduledAt.size() <= 64)) &&
+        (!('reviewedBy' in data) || (data.reviewedBy is string && data.reviewedBy.size() <= 150)) &&
+        (!('reviewedByUid' in data) || (data.reviewedByUid is string && data.reviewedByUid.size() <= 128)) &&
+        (!('reviewedAt' in data) || (data.reviewedAt is string && data.reviewedAt.size() <= 64));
+    }
+
     // =========================================================================
     // ADMIN ALLOWLIST COLLECTION
     // =========================================================================
@@ -722,7 +819,9 @@ service cloud.firestore {
       );
       allow list: if isAuthenticated() && (isAdmin() || resource.data.userId == request.auth.uid);
       allow create: if isAuthenticated() && isValidId(notificationId) && isValidNotification(incoming(), notificationId) && (
-        isAdmin() || incoming().userId == request.auth.uid
+        isAdmin() ||
+        incoming().userId == request.auth.uid ||
+        (isApprovedCompany(request.auth.uid) && incoming().type == 'application_status_updated')
       );
       allow update: if isAuthenticated() && isValidId(notificationId) && isValidNotification(incoming(), notificationId) && (
         isAdmin() ||
@@ -824,24 +923,89 @@ service cloud.firestore {
         (resource != null && (resource.data.approvalStatus == 'approved' || resource.data.companyId == request.auth.uid))
       );
       allow list: if isAuthenticated() && (isAdmin() || resource.data.approvalStatus == 'approved' || resource.data.companyId == request.auth.uid);
-      allow create: if isAuthenticated() && isValidId(opportunityId) && (
+      allow create: if isAuthenticated() && isValidId(opportunityId) && isValidOpportunity(incoming(), opportunityId) && (
         isAdmin() ||
         (
           incoming().companyId == request.auth.uid &&
           isApprovedCompany(request.auth.uid) &&
-          incoming().approvalStatus == 'pending'
+          incoming().approvalStatus == 'pending' &&
+          !('reviewedBy' in incoming()) &&
+          !('reviewedByUid' in incoming()) &&
+          !('reviewedAt' in incoming()) &&
+          !('adminNotes' in incoming())
         )
       );
-      allow update: if isAuthenticated() && isValidId(opportunityId) && (
+      allow update: if isAuthenticated() && isValidId(opportunityId) && isValidOpportunity(incoming(), opportunityId) && (
         isAdmin() ||
         (
           existing().companyId == request.auth.uid &&
           incoming().companyId == existing().companyId &&
           isApprovedCompany(request.auth.uid) &&
-          incoming().approvalStatus == existing().approvalStatus
+          incoming().approvalStatus == existing().approvalStatus &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'domainId', 'domainName', 'companyLogoUrl', 'companyDescription',
+            'companyIndustry', 'companyWebsite', 'employmentType', 'requiredSkills',
+            'responsibilities', 'qualifications', 'description', 'locationType',
+            'location', 'stipendOrSalary', 'duration', 'workingHours',
+            'selectionProcess', 'openPositions', 'applicationMethod',
+            'externalApplicationUrl', 'deadline', 'updatedAt'
+          ])
         )
       );
       allow delete: if isAdmin() && isValidId(opportunityId);
+    }
+
+    match /applications/{applicationId} {
+      allow get: if isAuthenticated() && isValidId(applicationId) && (
+        isAdmin() ||
+        (resource != null && (
+          resource.data.studentId == request.auth.uid ||
+          (resource.data.companyId == request.auth.uid && isApprovedCompany(request.auth.uid))
+        )) ||
+        (
+          resource == null &&
+          applicationId.size() > request.auth.uid.size() + 5 &&
+          applicationId[applicationId.size() - request.auth.uid.size() - 1 : applicationId.size()] == '_' + request.auth.uid
+        )
+      );
+      allow list: if isAuthenticated() && (
+        isAdmin() ||
+        resource.data.studentId == request.auth.uid ||
+        (resource.data.companyId == request.auth.uid && isApprovedCompany(request.auth.uid))
+      );
+      allow create: if isAuthenticated() && isValidId(applicationId) && isValidJobApplication(incoming(), applicationId) && (
+        isAdmin() ||
+        (
+          incoming().studentId == request.auth.uid &&
+          applicationId == ('app_' + incoming().opportunityId + '_' + request.auth.uid) &&
+          incoming().status == 'Applied' &&
+          !('companyNotes' in incoming()) &&
+          !('interviewDetails' in incoming()) &&
+          !('interviewScheduledAt' in incoming()) &&
+          !('reviewedBy' in incoming()) &&
+          !('reviewedByUid' in incoming()) &&
+          !('reviewedAt' in incoming()) &&
+          exists(/databases/$(database)/documents/opportunities/$(incoming().opportunityId)) &&
+          get(/databases/$(database)/documents/opportunities/$(incoming().opportunityId)).data.approvalStatus == 'approved' &&
+          get(/databases/$(database)/documents/opportunities/$(incoming().opportunityId)).data.companyId == incoming().companyId
+        )
+      );
+      allow update: if isAuthenticated() && isValidId(applicationId) && isValidJobApplication(incoming(), applicationId) && (
+        isAdmin() ||
+        (
+          existing().companyId == request.auth.uid &&
+          isApprovedCompany(request.auth.uid) &&
+          incoming().companyId == existing().companyId &&
+          incoming().opportunityId == existing().opportunityId &&
+          incoming().studentId == existing().studentId &&
+          incoming().appliedAt == existing().appliedAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'companyNotes', 'interviewDetails', 'interviewScheduledAt',
+            'reviewedBy', 'reviewedByUid', 'reviewedAt', 'updatedAt'
+          ])
+        )
+      );
+      allow delete: if isAdmin() && isValidId(applicationId);
     }
 
     match /shortlists/{shortlistId} {

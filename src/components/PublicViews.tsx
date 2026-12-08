@@ -3,7 +3,6 @@ import {
   Search,
   Award,
   CheckCircle2,
-  Briefcase,
   Sparkles,
   ArrowRight,
   ShieldCheck,
@@ -11,11 +10,13 @@ import {
   Trophy,
   User as UserIcon,
 } from 'lucide-react';
-import { CertificateRecord, DomainItem, RecruitmentOpportunity } from '../types';
+import { CertificateRecord, DomainItem } from '../types';
 import { dataService } from '../services/dataService';
 import { useAuth } from '../contexts/AuthContext';
 import { DynamicIcon } from './IconHelper';
 import { CertificateModal } from './OfferLetterAndGuideModals';
+import { OpportunitiesPortal } from './OpportunitiesPortal';
+import { normalizeAndValidateExternalUrl } from '../utils/urlValidation';
 
 export const LandingView: React.FC<{
   onOpenAuth: (mode?: 'login' | 'register') => void;
@@ -328,79 +329,10 @@ export const CertificateVerifyView: React.FC = () => {
   );
 };
 
-export const OpportunitiesView: React.FC = () => {
-  const [opps, setOpps] = useState<RecruitmentOpportunity[]>([]);
-  const [loadError, setLoadError] = useState('');
-
-  useEffect(() => {
-    let active = true;
-    const unsub = dataService.subscribeOpportunities(
-      (list) => {
-        if (active) {
-          setOpps(list.filter((o) => o.approvalStatus === 'approved'));
-          setLoadError('');
-        }
-      },
-      {
-        approvedOnly: true,
-        onError: (err) => {
-          if (active) setLoadError(err?.message || 'Unable to load approved opportunities.');
-        },
-      }
-    );
-    return () => {
-      active = false;
-      unsub();
-    };
-  }, []);
-
-  return (
-    <div className="max-w-5xl mx-auto px-4 sm:px-6 py-8 space-y-6 animate-fadeIn">
-      <div className="bg-white rounded-2xl border border-[#E0DFDC] p-6">
-        <h1 className="text-2xl font-extrabold text-[#191919] flex items-center gap-2">
-          <Briefcase className="w-6 h-6 text-[#0A66C2]" />
-          Approved Partner Opportunities
-        </h1>
-        <p className="text-sm text-[#666666] mt-1">
-          Verified internship-to-hire and entry-level opportunities from VirIntern corporate partners
-        </p>
-      </div>
-
-      {loadError && (
-        <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700">
-          {loadError}
-        </div>
-      )}
-
-      {opps.length === 0 ? (
-        <div className="bg-white rounded-2xl border border-[#E0DFDC] p-12 text-center text-sm text-slate-500">
-          No approved partner opportunities are currently posted. Check back soon!
-        </div>
-      ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {opps.map((o) => (
-            <div
-              key={o.id}
-              className="bg-white rounded-2xl border border-[#E0DFDC] p-5 space-y-2 text-xs"
-            >
-              <div className="flex items-center justify-between">
-                <h3 className="font-bold text-base text-[#191919]">{o.title}</h3>
-                <span className="px-2.5 py-0.5 rounded-full bg-blue-50 text-[#0A66C2] font-semibold">
-                  {o.locationType}
-                </span>
-              </div>
-              <p className="font-semibold text-[#0A66C2]">{o.companyName}</p>
-              <p className="text-[#666666]">{o.description}</p>
-              <div className="pt-2 flex items-center justify-between text-slate-500">
-                <span>{o.stipendOrSalary || 'Competitive'}</span>
-                <span>Deadline: {o.deadline}</span>
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
-    </div>
-  );
+export const OpportunitiesView: React.FC<{
+  initialView?: 'browse' | 'applications';
+}> = ({ initialView }) => {
+  return <OpportunitiesPortal initialView={initialView} />;
 };
 
 export const ProfileSettingsView: React.FC = () => {
@@ -410,15 +342,28 @@ export const ProfileSettingsView: React.FC = () => {
   const [skillsText, setSkillsText] = useState((user?.skills || []).join(', '));
   const [githubProfileUrl, setGithubProfileUrl] = useState(user?.githubProfileUrl || '');
   const [linkedinProfileUrl, setLinkedinProfileUrl] = useState(user?.linkedinProfileUrl || '');
+  const [resumeUrl, setResumeUrl] = useState(user?.resumeUrl || '');
   const [consentShareProfile, setConsentShareProfile] = useState(
     user?.consentShareProfile !== false
   );
   const [saved, setSaved] = useState(false);
+  const [saveError, setSaveError] = useState('');
 
   if (!user) return null;
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    setSaveError('');
+    let validResume = '';
+    if (resumeUrl.trim()) {
+      const check = normalizeAndValidateExternalUrl(resumeUrl);
+      if (!check.valid || !check.normalizedUrl) {
+        setSaveError(check.reason || 'Resume link must be a valid https:// or http:// URL.');
+        return;
+      }
+      validResume = check.normalizedUrl;
+    }
+
     const updated = {
       ...user,
       name: name.trim() || user.name,
@@ -429,6 +374,7 @@ export const ProfileSettingsView: React.FC = () => {
         .filter(Boolean),
       githubProfileUrl: githubProfileUrl.trim(),
       linkedinProfileUrl: linkedinProfileUrl.trim(),
+      ...(validResume ? { resumeUrl: validResume } : { resumeUrl: '' }),
       consentShareProfile,
       updatedAt: new Date().toISOString(),
     };
@@ -452,6 +398,12 @@ export const ProfileSettingsView: React.FC = () => {
         {saved && (
           <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-semibold text-[#057642]">
             Profile updated successfully!
+          </div>
+        )}
+
+        {saveError && (
+          <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs font-semibold text-red-700">
+            {saveError}
           </div>
         )}
 
@@ -504,6 +456,18 @@ export const ProfileSettingsView: React.FC = () => {
               className="w-full px-3 py-2 rounded-xl border border-[#E0DFDC] text-xs"
             />
           </div>
+        </div>
+        <div>
+          <label className="block text-xs font-bold text-[#191919] mb-1">
+            Default Resume Link (https://)
+          </label>
+          <input
+            type="url"
+            value={resumeUrl}
+            onChange={(e) => setResumeUrl(e.target.value)}
+            placeholder="https://drive.google.com/file/d/..."
+            className="w-full px-3 py-2 rounded-xl border border-[#E0DFDC] text-xs"
+          />
         </div>
         <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
           <input

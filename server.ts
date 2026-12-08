@@ -11,6 +11,11 @@ import {
   sanitizeCustomerPhone,
   verifyCashfreeWebhookSignature,
 } from './src/utils/cashfreeUtils.ts';
+import {
+  buildDeterministicApplicationId,
+  normalizeAndValidateExternalUrl,
+  normalizeResumeInput,
+} from './src/utils/urlValidation.ts';
 
 dotenv.config();
 
@@ -299,16 +304,31 @@ interface OpportunityStoreItem {
   id: string;
   companyId: string;
   companyName: string;
+  companyLogoUrl?: string;
+  companyVerified?: boolean;
+  companyDescription?: string;
+  companyIndustry?: string;
+  companyWebsite?: string;
   title: string;
   domainId?: string;
   domainName?: string;
+  employmentType?: 'Internship' | 'Full-time' | 'Part-time' | 'Contract' | 'Internship-to-Hire';
   requiredSkills: string[];
+  responsibilities?: string[];
+  qualifications?: string[];
   description: string;
   locationType: 'Remote' | 'Hybrid' | 'On-site';
   location?: string;
   stipendOrSalary?: string;
+  duration?: string;
+  workingHours?: string;
+  selectionProcess?: string;
+  openPositions?: number;
+  applicationMethod?: 'internal' | 'external' | 'both';
+  externalApplicationUrl?: string;
   deadline: string;
-  approvalStatus: 'pending' | 'approved' | 'rejected';
+  approvalStatus: 'pending' | 'approved' | 'rejected' | 'suspended';
+  isActive?: boolean;
   adminNotes?: string;
   reviewedBy?: string;
   reviewedByUid?: string;
@@ -319,6 +339,42 @@ interface OpportunityStoreItem {
 
 const opportunitiesStore: Map<string, OpportunityStoreItem> = new Map(
   Object.entries(loadJsonFile<Record<string, OpportunityStoreItem>>('opportunities.json', {}))
+);
+
+interface ApplicationStoreItem {
+  id: string;
+  opportunityId: string;
+  opportunityTitle: string;
+  companyId: string;
+  companyName: string;
+  studentId: string;
+  studentName: string;
+  studentEmail: string;
+  studentPhone?: string;
+  studentDomain?: string;
+  studentSkills?: string[];
+  studentBio?: string;
+  internshipStatus?: string;
+  progress?: number;
+  resumeUrl?: string;
+  resumeFileName?: string;
+  portfolioUrl?: string;
+  githubProfileUrl?: string;
+  linkedinProfileUrl?: string;
+  coverMessage: string;
+  status: 'Applied' | 'Under Review' | 'Shortlisted' | 'Interview Scheduled' | 'Selected' | 'Rejected';
+  companyNotes?: string;
+  interviewDetails?: string;
+  interviewScheduledAt?: string;
+  reviewedBy?: string;
+  reviewedByUid?: string;
+  appliedAt: string;
+  reviewedAt?: string;
+  updatedAt: string;
+}
+
+const applicationsStore: Map<string, ApplicationStoreItem> = new Map(
+  Object.entries(loadJsonFile<Record<string, ApplicationStoreItem>>('applications.json', {}))
 );
 
 const auditLogsStore: AuditLogStoreItem[] = loadJsonFile<AuditLogStoreItem[]>('audit_logs.json', []);
@@ -3024,7 +3080,7 @@ app.get('/api/opportunities', (req, res) => {
       list = list.filter(o => o.companyId === String(companyId));
     }
     if (approvedOnly === 'true') {
-      list = list.filter(o => o.approvalStatus === 'approved');
+      list = list.filter(o => o.approvalStatus === 'approved' && o.isActive !== false);
     }
     return res.json({ success: true, opportunities: list });
   } catch (err: any) {
@@ -3041,36 +3097,74 @@ app.post('/api/opportunities', async (req, res) => {
     if (!data.companyId || !data.title || !data.description) {
       return res.status(400).json({ error: 'companyId, title, and description are required' });
     }
+    const comp = companiesStore.get(String(data.companyId));
     if (!isAdminCaller) {
-      const comp = companiesStore.get(authUser.uid);
       if (String(data.companyId) !== authUser.uid) {
         return res.status(403).json({ error: 'Company UID mismatch for job posting submission.' });
       }
-      // If server store has the company record and it is explicitly not approved, block it;
-      // if cold memory hasn't synced yet, rely on Firestore security rules (isApprovedCompany) or require existing record if not yet synced
       if (comp && comp.verificationStatus !== 'approved') {
         return res.status(403).json({ error: 'Company verification approval is required before posting opportunities.' });
       }
     }
+
+    let validatedExternalUrl: string | undefined;
+    if (data.externalApplicationUrl && String(data.externalApplicationUrl).trim()) {
+      const check = normalizeAndValidateExternalUrl(String(data.externalApplicationUrl));
+      if (!check.valid) {
+        return res.status(400).json({ error: check.reason || 'Invalid external application URL.' });
+      }
+      validatedExternalUrl = check.normalizedUrl;
+    }
+
     const requestedId = typeof data.id === 'string' && /^[a-zA-Z0-9_\-]{1,128}$/.test(data.id.trim())
       ? data.id.trim()
       : '';
     const id = requestedId || `opp_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
     const now = new Date().toISOString();
+    const toList = (val: any): string[] =>
+      Array.isArray(val) ? val.map((v) => String(v).trim()).filter(Boolean).slice(0, 30) : [];
+
     const item: OpportunityStoreItem = {
       id,
       companyId: String(data.companyId),
-      companyName: String(data.companyName || 'Corporate Partner'),
-      title: String(data.title).trim(),
-      domainId: data.domainId,
-      domainName: data.domainName,
-      requiredSkills: Array.isArray(data.requiredSkills) ? data.requiredSkills : [],
-      description: String(data.description).trim(),
+      companyName: String(data.companyName || comp?.name || 'Corporate Partner').trim().slice(0, 200),
+      ...(data.companyLogoUrl || comp?.logoUrl
+        ? { companyLogoUrl: String(data.companyLogoUrl || comp?.logoUrl).trim().slice(0, 2048) }
+        : {}),
+      companyVerified: Boolean(data.companyVerified ?? (comp?.verificationStatus === 'approved' || true)),
+      ...(data.companyDescription || comp?.description
+        ? { companyDescription: String(data.companyDescription || comp?.description).trim().slice(0, 4000) }
+        : {}),
+      ...(data.companyIndustry || comp?.industry
+        ? { companyIndustry: String(data.companyIndustry || comp?.industry).trim().slice(0, 120) }
+        : {}),
+      ...(data.companyWebsite || comp?.website
+        ? { companyWebsite: String(data.companyWebsite || comp?.website).trim().slice(0, 512) }
+        : {}),
+      title: String(data.title).trim().slice(0, 200),
+      ...(data.domainId ? { domainId: String(data.domainId).trim().slice(0, 128) } : {}),
+      ...(data.domainName ? { domainName: String(data.domainName).trim().slice(0, 160) } : {}),
+      ...(data.employmentType ? { employmentType: data.employmentType } : { employmentType: 'Internship' }),
+      requiredSkills: toList(data.requiredSkills),
+      responsibilities: toList(data.responsibilities),
+      qualifications: toList(data.qualifications),
+      description: String(data.description).trim().slice(0, 5000),
       locationType: data.locationType || 'Remote',
-      location: data.location,
-      stipendOrSalary: data.stipendOrSalary,
-      deadline: data.deadline || new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
+      ...(data.location ? { location: String(data.location).trim().slice(0, 160) } : {}),
+      ...(data.stipendOrSalary ? { stipendOrSalary: String(data.stipendOrSalary).trim().slice(0, 120) } : {}),
+      ...(data.duration ? { duration: String(data.duration).trim().slice(0, 120) } : {}),
+      ...(data.workingHours ? { workingHours: String(data.workingHours).trim().slice(0, 120) } : {}),
+      ...(data.selectionProcess ? { selectionProcess: String(data.selectionProcess).trim().slice(0, 1500) } : {}),
+      ...(Number.isFinite(Number(data.openPositions)) && Number(data.openPositions) >= 1
+        ? { openPositions: Math.min(10000, Math.floor(Number(data.openPositions))) }
+        : {}),
+      applicationMethod: validatedExternalUrl
+        ? (data.applicationMethod === 'external' ? 'external' : 'both')
+        : 'internal',
+      ...(validatedExternalUrl ? { externalApplicationUrl: validatedExternalUrl } : {}),
+      deadline: String(data.deadline || '').trim() || new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
       approvalStatus: 'pending',
+      isActive: true,
       createdAt: data.createdAt || now,
       updatedAt: data.updatedAt || now,
     };
@@ -3078,6 +3172,70 @@ app.post('/api/opportunities', async (req, res) => {
     saveJsonFile('opportunities.json', Object.fromEntries(opportunitiesStore));
     broadcastEvent('opportunity_updated', item);
     return res.json({ success: true, opportunity: item });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.put('/api/opportunities/:id', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser) return res.status(401).json({ error: 'Authentication required.' });
+    const id = String(req.params.id);
+    const existing = opportunitiesStore.get(id);
+    if (!existing) return res.status(404).json({ error: 'Opportunity not found' });
+    const isAdminCaller = isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified);
+    if (!isAdminCaller && existing.companyId !== authUser.uid) {
+      return res.status(403).json({ error: 'Only the owning company or an administrator can edit this opportunity.' });
+    }
+    const data = req.body || {};
+    let validatedExternalUrl = existing.externalApplicationUrl;
+    if (data.externalApplicationUrl !== undefined) {
+      const rawUrl = String(data.externalApplicationUrl || '').trim();
+      if (!rawUrl) {
+        validatedExternalUrl = undefined;
+      } else {
+        const check = normalizeAndValidateExternalUrl(rawUrl);
+        if (!check.valid) return res.status(400).json({ error: check.reason || 'Invalid external URL.' });
+        validatedExternalUrl = check.normalizedUrl;
+      }
+    }
+
+    const updated: OpportunityStoreItem = {
+      ...existing,
+      ...(data.title ? { title: String(data.title).trim().slice(0, 200) } : {}),
+      ...(data.description ? { description: String(data.description).trim().slice(0, 5000) } : {}),
+      ...(data.locationType ? { locationType: data.locationType } : {}),
+      ...(data.location !== undefined ? { location: String(data.location).trim().slice(0, 160) || undefined } : {}),
+      ...(data.stipendOrSalary !== undefined ? { stipendOrSalary: String(data.stipendOrSalary).trim().slice(0, 120) || undefined } : {}),
+      ...(data.employmentType ? { employmentType: data.employmentType } : {}),
+      ...(data.duration !== undefined ? { duration: String(data.duration).trim().slice(0, 120) || undefined } : {}),
+      ...(data.workingHours !== undefined ? { workingHours: String(data.workingHours).trim().slice(0, 120) || undefined } : {}),
+      ...(data.selectionProcess !== undefined ? { selectionProcess: String(data.selectionProcess).trim().slice(0, 1500) || undefined } : {}),
+      ...(data.openPositions !== undefined
+        ? {
+            openPositions:
+              Number.isFinite(Number(data.openPositions)) && Number(data.openPositions) >= 1
+                ? Math.min(10000, Math.floor(Number(data.openPositions)))
+                : undefined,
+          }
+        : {}),
+      ...(Array.isArray(data.requiredSkills) ? { requiredSkills: data.requiredSkills.map((s: any) => String(s).trim()).filter(Boolean).slice(0, 30) } : {}),
+      ...(Array.isArray(data.responsibilities) ? { responsibilities: data.responsibilities.map((s: any) => String(s).trim()).filter(Boolean).slice(0, 30) } : {}),
+      ...(Array.isArray(data.qualifications) ? { qualifications: data.qualifications.map((s: any) => String(s).trim()).filter(Boolean).slice(0, 30) } : {}),
+      externalApplicationUrl: validatedExternalUrl,
+      applicationMethod: validatedExternalUrl
+        ? (data.applicationMethod === 'external' ? 'external' : 'both')
+        : 'internal',
+      ...(data.deadline ? { deadline: String(data.deadline).trim().slice(0, 64) } : {}),
+      // Preserve existing moderation status unless admin
+      approvalStatus: existing.approvalStatus,
+      updatedAt: new Date().toISOString(),
+    };
+    opportunitiesStore.set(id, updated);
+    saveJsonFile('opportunities.json', Object.fromEntries(opportunitiesStore));
+    broadcastEvent('opportunity_updated', updated);
+    return res.json({ success: true, opportunity: updated });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
   }
@@ -3133,11 +3291,12 @@ app.post('/api/admin/opportunities/:id/review', async (req, res) => {
     if (!opp) {
       return res.status(404).json({ error: 'Opportunity not found' });
     }
-    if (!['pending', 'approved', 'rejected'].includes(status)) {
+    if (!['pending', 'approved', 'rejected', 'suspended'].includes(status)) {
       return res.status(400).json({ error: 'Invalid approval status' });
     }
     const now = new Date().toISOString();
     opp.approvalStatus = status;
+    opp.isActive = status === 'approved';
     if (adminNotes !== undefined) {
       opp.adminNotes = String(adminNotes || '').trim() || undefined;
     }
@@ -3150,6 +3309,222 @@ app.post('/api/admin/opportunities/:id/review', async (req, res) => {
     saveJsonFile('opportunities.json', Object.fromEntries(opportunitiesStore));
     broadcastEvent('opportunity_updated', opp);
     return res.json({ success: true, opportunity: opp });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/admin/opportunities/:id', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
+      return res.status(403).json({ error: 'Authorized administrator access required.' });
+    }
+    const id = String(req.params.id);
+    const existing = opportunitiesStore.get(id);
+    if (existing) {
+      opportunitiesStore.delete(id);
+      saveJsonFile('opportunities.json', Object.fromEntries(opportunitiesStore));
+    }
+    broadcastEvent('opportunity_deleted', { id, companyId: existing?.companyId || '' });
+    return res.json({ success: true, id });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// 14B. Job Applications Endpoints (Strictly Scoped by Role & Ownership)
+app.get('/api/applications', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser) return res.status(401).json({ error: 'Authentication required.' });
+    const isAdminCaller = isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified);
+    const { studentId, companyId, opportunityId } = req.query;
+
+    let list = Array.from(applicationsStore.values());
+    if (opportunityId) {
+      list = list.filter((a) => a.opportunityId === String(opportunityId));
+    }
+
+    if (isAdminCaller) {
+      if (studentId) list = list.filter((a) => a.studentId === String(studentId));
+      if (companyId) list = list.filter((a) => a.companyId === String(companyId));
+      return res.json({ success: true, applications: list });
+    }
+
+    // Company owner query
+    if (companyId && String(companyId) === authUser.uid) {
+      const comp = companiesStore.get(authUser.uid);
+      if (comp && comp.verificationStatus !== 'approved') {
+        return res.status(403).json({ error: 'Approved company verification required to view applicant records.' });
+      }
+      return res.json({
+        success: true,
+        applications: list.filter((a) => a.companyId === authUser.uid),
+      });
+    }
+
+    // Default: authenticated student can only read their own applications
+    return res.json({
+      success: true,
+      applications: list.filter((a) => a.studentId === authUser.uid),
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/applications', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser) return res.status(401).json({ error: 'Authentication required.' });
+    const data = req.body || {};
+    const opportunityId = String(data.opportunityId || '').trim();
+    const coverMessage = String(data.coverMessage || '').trim();
+    if (!opportunityId || !coverMessage) {
+      return res.status(400).json({ error: 'opportunityId and coverMessage are required.' });
+    }
+
+    const opp = opportunitiesStore.get(opportunityId) || (data.opportunitySnapshot as OpportunityStoreItem | undefined);
+    if (!opp || opp.approvalStatus !== 'approved' || opp.isActive === false) {
+      return res.status(403).json({ error: 'Applications are only accepted for approved active opportunities.' });
+    }
+
+    const deterministicId = buildDeterministicApplicationId(opportunityId, authUser.uid);
+    if (applicationsStore.has(deterministicId)) {
+      return res.status(409).json({ error: 'You have already applied to this opportunity.' });
+    }
+
+    let validatedResumeUrl: string | undefined;
+    if (data.resumeUrl && String(data.resumeUrl).trim()) {
+      const resumeCheck = normalizeResumeInput(String(data.resumeUrl));
+      if (!resumeCheck.valid) {
+        return res.status(400).json({ error: resumeCheck.reason || 'Invalid resume link or file.' });
+      }
+      validatedResumeUrl = resumeCheck.normalizedUrl;
+    }
+
+    let validatedPortfolioUrl: string | undefined;
+    if (data.portfolioUrl && String(data.portfolioUrl).trim()) {
+      const portCheck = normalizeAndValidateExternalUrl(String(data.portfolioUrl));
+      if (!portCheck.valid) {
+        return res.status(400).json({ error: portCheck.reason || 'Invalid portfolio URL.' });
+      }
+      validatedPortfolioUrl = portCheck.normalizedUrl;
+    }
+
+    const now = new Date().toISOString();
+    const item: ApplicationStoreItem = {
+      id: deterministicId,
+      opportunityId,
+      opportunityTitle: String(opp.title || data.opportunityTitle || 'Opportunity').slice(0, 200),
+      companyId: String(opp.companyId),
+      companyName: String(opp.companyName || data.companyName || 'Corporate Partner').slice(0, 200),
+      studentId: authUser.uid,
+      studentName: String(data.studentName || authUser.displayName || authUser.email || 'Student').trim().slice(0, 150),
+      studentEmail: String(data.studentEmail || authUser.email || '').trim().slice(0, 254),
+      ...(data.studentPhone ? { studentPhone: String(data.studentPhone).trim().slice(0, 32) } : {}),
+      ...(data.studentDomain ? { studentDomain: String(data.studentDomain).trim().slice(0, 160) } : {}),
+      ...(Array.isArray(data.studentSkills)
+        ? { studentSkills: data.studentSkills.map((s: any) => String(s).trim()).filter(Boolean).slice(0, 30) }
+        : {}),
+      ...(data.studentBio ? { studentBio: String(data.studentBio).trim().slice(0, 2000) } : {}),
+      ...(data.internshipStatus ? { internshipStatus: String(data.internshipStatus).trim().slice(0, 64) } : {}),
+      ...(Number.isFinite(Number(data.progress)) ? { progress: Math.max(0, Math.min(100, Number(data.progress))) } : {}),
+      ...(validatedResumeUrl ? { resumeUrl: validatedResumeUrl } : {}),
+      ...(data.resumeFileName ? { resumeFileName: String(data.resumeFileName).trim().slice(0, 255) } : {}),
+      ...(validatedPortfolioUrl ? { portfolioUrl: validatedPortfolioUrl } : {}),
+      ...(data.githubProfileUrl ? { githubProfileUrl: String(data.githubProfileUrl).trim().slice(0, 512) } : {}),
+      ...(data.linkedinProfileUrl ? { linkedinProfileUrl: String(data.linkedinProfileUrl).trim().slice(0, 512) } : {}),
+      coverMessage: coverMessage.slice(0, 4000),
+      status: 'Applied',
+      appliedAt: data.appliedAt || now,
+      updatedAt: data.updatedAt || now,
+    };
+
+    applicationsStore.set(deterministicId, item);
+    saveJsonFile('applications.json', Object.fromEntries(applicationsStore));
+    broadcastEvent('application_updated', item);
+    return res.json({ success: true, application: item });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/applications/sync', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser) return res.status(401).json({ error: 'Authentication required.' });
+    const isAdminCaller = isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified);
+    const incoming = Array.isArray(req.body?.applications) ? req.body.applications : [];
+    let syncedCount = 0;
+    for (const raw of incoming) {
+      if (!raw || !raw.id || !raw.opportunityId || !raw.studentId || !raw.companyId) continue;
+      if (!isAdminCaller && raw.studentId !== authUser.uid && raw.companyId !== authUser.uid) continue;
+      const id = String(raw.id);
+      const existing = applicationsStore.get(id);
+      const rawTime = Date.parse(raw.updatedAt || raw.appliedAt || '') || 0;
+      const existingTime = existing ? Date.parse(existing.updatedAt || existing.appliedAt || '') || 0 : -1;
+      if (!existing || rawTime > existingTime) {
+        applicationsStore.set(id, {
+          ...(existing || {}),
+          ...raw,
+          id,
+        });
+        syncedCount++;
+      }
+    }
+    if (syncedCount > 0) {
+      saveJsonFile('applications.json', Object.fromEntries(applicationsStore));
+    }
+    return res.json({ success: true, syncedCount });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/applications/:id/status', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser) return res.status(401).json({ error: 'Authentication required.' });
+    const id = String(req.params.id);
+    const isAdminCaller = isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified);
+    const { status, companyNotes, interviewDetails, interviewScheduledAt, reviewerName, applicationSnapshot } = req.body || {};
+
+    let appItem = applicationsStore.get(id);
+    if (!appItem && applicationSnapshot && typeof applicationSnapshot === 'object') {
+      appItem = { ...applicationSnapshot, id } as ApplicationStoreItem;
+    }
+    if (!appItem) {
+      return res.status(404).json({ error: 'Application record not found.' });
+    }
+    if (!isAdminCaller && appItem.companyId !== authUser.uid) {
+      return res.status(403).json({ error: 'Only the hiring company or an administrator can update application status.' });
+    }
+    if (!['Applied', 'Under Review', 'Shortlisted', 'Interview Scheduled', 'Selected', 'Rejected'].includes(status)) {
+      return res.status(400).json({ error: 'Invalid application status value.' });
+    }
+
+    const now = new Date().toISOString();
+    appItem.status = status;
+    if (companyNotes !== undefined) {
+      appItem.companyNotes = String(companyNotes || '').trim().slice(0, 2000) || undefined;
+    }
+    if (interviewDetails !== undefined) {
+      appItem.interviewDetails = String(interviewDetails || '').trim().slice(0, 2000) || undefined;
+    }
+    if (interviewScheduledAt !== undefined) {
+      appItem.interviewScheduledAt = String(interviewScheduledAt || '').trim().slice(0, 64) || undefined;
+    }
+    appItem.reviewedBy = String(reviewerName || authUser.displayName || authUser.email || appItem.companyName).slice(0, 150);
+    appItem.reviewedByUid = authUser.uid;
+    appItem.reviewedAt = now;
+    appItem.updatedAt = now;
+
+    applicationsStore.set(id, appItem);
+    saveJsonFile('applications.json', Object.fromEntries(applicationsStore));
+    broadcastEvent('application_updated', appItem);
+    return res.json({ success: true, application: appItem });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
   }

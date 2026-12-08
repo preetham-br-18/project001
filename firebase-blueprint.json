@@ -290,6 +290,85 @@
         "updatedAt": { "type": "string", "maxLength": 64 }
       },
       "required": ["id", "userId", "name", "officialEmail", "verificationStatus", "talentDiscoveryEnabled", "createdAt", "updatedAt"]
+    },
+    "RecruitmentOpportunity": {
+      "title": "RecruitmentOpportunity",
+      "description": "Verified corporate partner job or internship posting with moderation state",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "companyId": { "type": "string", "maxLength": 128 },
+        "companyName": { "type": "string", "maxLength": 200 },
+        "companyLogoUrl": { "type": "string", "maxLength": 2048 },
+        "companyVerified": { "type": "boolean" },
+        "companyDescription": { "type": "string", "maxLength": 4000 },
+        "companyIndustry": { "type": "string", "maxLength": 120 },
+        "companyWebsite": { "type": "string", "maxLength": 512 },
+        "title": { "type": "string", "maxLength": 200 },
+        "domainId": { "type": "string", "maxLength": 128 },
+        "domainName": { "type": "string", "maxLength": 160 },
+        "employmentType": { "type": "string", "enum": ["Internship", "Full-time", "Part-time", "Contract", "Internship-to-Hire"] },
+        "requiredSkills": { "type": "array" },
+        "responsibilities": { "type": "array" },
+        "qualifications": { "type": "array" },
+        "description": { "type": "string", "maxLength": 5000 },
+        "locationType": { "type": "string", "enum": ["Remote", "Hybrid", "On-site"] },
+        "location": { "type": "string", "maxLength": 160 },
+        "stipendOrSalary": { "type": "string", "maxLength": 120 },
+        "duration": { "type": "string", "maxLength": 120 },
+        "workingHours": { "type": "string", "maxLength": 120 },
+        "selectionProcess": { "type": "string", "maxLength": 1500 },
+        "openPositions": { "type": "number" },
+        "applicationMethod": { "type": "string", "enum": ["internal", "external", "both"] },
+        "externalApplicationUrl": { "type": "string", "maxLength": 2048 },
+        "deadline": { "type": "string", "maxLength": 64 },
+        "approvalStatus": { "type": "string", "enum": ["pending", "approved", "rejected", "suspended"] },
+        "isActive": { "type": "boolean" },
+        "adminNotes": { "type": "string", "maxLength": 1000 },
+        "reviewedBy": { "type": "string", "maxLength": 150 },
+        "reviewedByUid": { "type": "string", "maxLength": 128 },
+        "reviewedAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "companyId", "companyName", "title", "description", "locationType", "deadline", "approvalStatus", "createdAt", "updatedAt"]
+    },
+    "JobApplication": {
+      "title": "JobApplication",
+      "description": "Student job application linked to an approved opportunity and owning company",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "opportunityId": { "type": "string", "maxLength": 128 },
+        "opportunityTitle": { "type": "string", "maxLength": 200 },
+        "companyId": { "type": "string", "maxLength": 128 },
+        "companyName": { "type": "string", "maxLength": 200 },
+        "studentId": { "type": "string", "maxLength": 128 },
+        "studentName": { "type": "string", "maxLength": 150 },
+        "studentEmail": { "type": "string", "format": "email", "maxLength": 254 },
+        "studentPhone": { "type": "string", "maxLength": 32 },
+        "studentDomain": { "type": "string", "maxLength": 160 },
+        "studentSkills": { "type": "array" },
+        "studentBio": { "type": "string", "maxLength": 2000 },
+        "internshipStatus": { "type": "string", "maxLength": 64 },
+        "progress": { "type": "number" },
+        "resumeUrl": { "type": "string", "maxLength": 500000 },
+        "resumeFileName": { "type": "string", "maxLength": 255 },
+        "portfolioUrl": { "type": "string", "maxLength": 1024 },
+        "githubProfileUrl": { "type": "string", "maxLength": 512 },
+        "linkedinProfileUrl": { "type": "string", "maxLength": 512 },
+        "coverMessage": { "type": "string", "maxLength": 4000 },
+        "status": { "type": "string", "enum": ["Applied", "Under Review", "Shortlisted", "Interview Scheduled", "Selected", "Rejected"] },
+        "companyNotes": { "type": "string", "maxLength": 2000 },
+        "interviewDetails": { "type": "string", "maxLength": 2000 },
+        "interviewScheduledAt": { "type": "string", "maxLength": 64 },
+        "reviewedBy": { "type": "string", "maxLength": 150 },
+        "reviewedByUid": { "type": "string", "maxLength": 128 },
+        "appliedAt": { "type": "string", "maxLength": 64 },
+        "reviewedAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "opportunityId", "opportunityTitle", "companyId", "companyName", "studentId", "studentName", "studentEmail", "coverMessage", "status", "appliedAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -348,6 +427,14 @@
     "/companies/{companyId}": {
       "schema": { "$ref": "#/entities/CompanyProfile" },
       "description": "Registered corporate partner profiles and admin verification queue"
+    },
+    "/opportunities/{opportunityId}": {
+      "schema": { "$ref": "#/entities/RecruitmentOpportunity" },
+      "description": "Corporate partner job and internship opportunities with moderation status"
+    },
+    "/applications/{applicationId}": {
+      "schema": { "$ref": "#/entities/JobApplication" },
+      "description": "Student job applications isolated to owning student, owning approved company, and admins"
     }
   }
 }

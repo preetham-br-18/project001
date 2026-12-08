@@ -21,6 +21,7 @@ import { dataService } from './services/dataService';
 export default function App() {
   const { user, loading, isAdmin, authError, clearAuthError, refreshUser } = useAuth();
   const [activeTab, setActiveTab] = useState<ActiveTab>('home');
+  const [opportunitiesInitialView, setOpportunitiesInitialView] = useState<'browse' | 'applications'>('browse');
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
   const prevUserUidRef = useRef<string | null>(null);
@@ -151,10 +152,16 @@ export default function App() {
               <StudentDashboard
                 onNavigateDomains={() => setActiveTab('domains')}
                 onNavigateCareer={() => setActiveTab('career')}
+                onNavigateOpportunities={(view = 'browse') => {
+                  setOpportunitiesInitialView(view);
+                  setActiveTab('opportunities');
+                }}
               />
             )}
             {activeTab === 'career' && user && <CareerKitAndCerts />}
-            {activeTab === 'opportunities' && user && <OpportunitiesView />}
+            {activeTab === 'opportunities' && user && (
+              <OpportunitiesView initialView={opportunitiesInitialView} />
+            )}
             {activeTab === 'profile' && user && <ProfileSettingsView />}
             {activeTab === 'admin' && isAdmin && <AdminPortal />}
             {activeTab === 'company' && user?.role === 'company' && <CompanyPortal />}

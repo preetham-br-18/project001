@@ -17,15 +17,56 @@ import {
   MapPin,
   FileText,
   Lock,
+  Users,
+  Calendar,
+  ExternalLink,
+  Pencil,
+  Send,
+  GraduationCap,
 } from 'lucide-react';
 import {
   CandidateProfileView,
   CompanyProfile,
+  JobApplication,
+  JobApplicationStatus,
+  OpportunityApplicationMethod,
+  OpportunityEmploymentType,
   RecruitmentOpportunity,
   ShortlistRecord,
 } from '../types';
 import { useAuth } from '../contexts/AuthContext';
 import { dataService } from '../services/dataService';
+import {
+  getSafeExternalHref,
+  normalizeAndValidateExternalUrl,
+  normalizeResumeInput,
+} from '../utils/urlValidation';
+
+const APPLICATION_STATUS_OPTIONS: JobApplicationStatus[] = [
+  'Applied',
+  'Under Review',
+  'Shortlisted',
+  'Interview Scheduled',
+  'Selected',
+  'Rejected',
+];
+
+const getAppStatusBadgeClasses = (status: JobApplicationStatus): string => {
+  switch (status) {
+    case 'Selected':
+      return 'bg-emerald-100 text-[#057642]';
+    case 'Shortlisted':
+      return 'bg-blue-100 text-[#0A66C2]';
+    case 'Interview Scheduled':
+      return 'bg-indigo-100 text-indigo-700';
+    case 'Under Review':
+      return 'bg-amber-100 text-amber-800';
+    case 'Rejected':
+      return 'bg-red-100 text-red-700';
+    default:
+      return 'bg-slate-100 text-slate-700';
+  }
+};
 
 export const CompanyPortal: React.FC = () => {
   const { user, refreshUser } = useAuth();
@@ -37,7 +78,8 @@ export const CompanyPortal: React.FC = () => {
   const [candidates, setCandidates] = useState<CandidateProfileView[]>([]);
   const [shortlists, setShortlists] = useState<ShortlistRecord[]>([]);
   const [opportunities, setOpportunities] = useState<RecruitmentOpportunity[]>([]);
-  const [tab, setTab] = useState<'talent' | 'shortlists' | 'opportunities'>('talent');
+  const [applications, setApplications] = useState<JobApplication[]>([]);
+  const [tab, setTab] = useState<'talent' | 'applications' | 'opportunities' | 'shortlists'>('talent');
   const [search, setSearch] = useState('');
   const [minScore, setMinScore] = useState<number>(0);
 
@@ -49,6 +91,7 @@ export const CompanyPortal: React.FC = () => {
   const [registrationNumber, setRegistrationNumber] = useState('');
   const [companySize, setCompanySize] = useState('11-50 employees');
   const [website, setWebsite] = useState('');
+  const [logoUrl, setLogoUrl] = useState('');
   const [contactPerson, setContactPerson] = useState(user?.name || '');
   const [contactPhone, setContactPhone] = useState('');
   const [designation, setDesignation] = useState('Talent Acquisition Lead');
@@ -59,14 +102,41 @@ export const CompanyPortal: React.FC = () => {
   const [submitSuccess, setSubmitSuccess] = useState('');
   const [editingResubmit, setEditingResubmit] = useState(false);
 
-  // New Opportunity form
+  // New / Edit Opportunity form
+  const [editingOppId, setEditingOppId] = useState<string | null>(null);
   const [oppTitle, setOppTitle] = useState('');
   const [oppDesc, setOppDesc] = useState('');
   const [oppLocationType, setOppLocationType] = useState<'Remote' | 'Hybrid' | 'On-site'>('Remote');
+  const [oppLocation, setOppLocation] = useState('');
+  const [oppEmploymentType, setOppEmploymentType] = useState<OpportunityEmploymentType>('Internship');
   const [oppStipend, setOppStipend] = useState('');
+  const [oppDuration, setOppDuration] = useState('');
+  const [oppWorkingHours, setOppWorkingHours] = useState('');
+  const [oppDeadline, setOppDeadline] = useState(
+    new Date(Date.now() + 30 * 86400000).toISOString().split('T')[0]
+  );
+  const [oppOpenPositions, setOppOpenPositions] = useState('');
+  const [oppSkillsText, setOppSkillsText] = useState('');
+  const [oppResponsibilitiesText, setOppResponsibilitiesText] = useState('');
+  const [oppQualificationsText, setOppQualificationsText] = useState('');
+  const [oppSelectionProcess, setOppSelectionProcess] = useState('');
+  const [oppApplicationMethod, setOppApplicationMethod] = useState<OpportunityApplicationMethod>('internal');
+  const [oppExternalUrl, setOppExternalUrl] = useState('');
+  const [oppCompanyLogoUrl, setOppCompanyLogoUrl] = useState('');
   const [submittingOpp, setSubmittingOpp] = useState(false);
   const [actionError, setActionError] = useState('');
   const [actionNotice, setActionNotice] = useState('');
+
+  // Applications management state
+  const [appOppFilter, setAppOppFilter] = useState<string>('all');
+  const [appStatusFilter, setAppStatusFilter] = useState<string>('all');
+  const [appSearch, setAppSearch] = useState('');
+  const [selectedApp, setSelectedApp] = useState<JobApplication | null>(null);
+  const [reviewAppStatus, setReviewAppStatus] = useState<JobApplicationStatus>('Under Review');
+  const [reviewCompanyNotes, setReviewCompanyNotes] = useState('');
+  const [reviewInterviewAt, setReviewInterviewAt] = useState('');
+  const [reviewInterviewDetails, setReviewInterviewDetails] = useState('');
+  const [updatingAppStatus, setUpdatingAppStatus] = useState(false);
 
   useEffect(() => {
     if (!user?.email) return;
@@ -110,12 +180,13 @@ export const CompanyPortal: React.FC = () => {
   const isApprovedCompany = company?.verificationStatus === 'approved';
   const resolvedApprovedCompanyId = company?.id || stableCompanyId;
 
-  // Strictly gate candidate discovery, shortlists, and opportunities behind approved status
+  // Strictly gate candidate discovery, shortlists, opportunities, and applications behind approved status
   useEffect(() => {
     if (!user?.uid || !company || !isApprovedCompany || !resolvedApprovedCompanyId) {
       setCandidates([]);
       setShortlists([]);
       setOpportunities([]);
+      setApplications([]);
       return;
     }
 
@@ -138,12 +209,29 @@ export const CompanyPortal: React.FC = () => {
         },
       }
     );
+    const unsubApps = dataService.subscribeApplications(
+      (list) => {
+        if (!active) return;
+        setApplications(list);
+        setSelectedApp((prev) => {
+          if (!prev) return null;
+          return list.find((a) => a.id === prev.id) || prev;
+        });
+      },
+      {
+        companyId,
+        onError: (err) => {
+          if (active) setActionError(err?.message || 'Unable to sync student applications.');
+        },
+      }
+    );
 
     return () => {
       active = false;
       unsubCand();
       unsubShort();
       unsubOpp();
+      unsubApps();
     };
   }, [user?.uid, resolvedApprovedCompanyId, isApprovedCompany]);
 
@@ -155,6 +243,7 @@ export const CompanyPortal: React.FC = () => {
     setRegistrationNumber(existing.registrationNumber || '');
     setCompanySize(existing.companySize || '11-50 employees');
     setWebsite(existing.website || '');
+    setLogoUrl(existing.logoUrl || '');
     setContactPerson(existing.contactPerson || user?.name || '');
     setContactPhone(existing.contactPhone || '');
     setDesignation(existing.designation || 'Talent Acquisition Lead');
@@ -217,6 +306,7 @@ export const CompanyPortal: React.FC = () => {
         location: location.trim(),
         registrationNumber: registrationNumber.trim(),
         companySize,
+        logoUrl: logoUrl.trim() || undefined,
         verificationDocumentUrl: verificationDocumentUrl.trim() || undefined,
         description: description.trim(),
         hiringRequirements: [],
@@ -261,33 +351,197 @@ export const CompanyPortal: React.FC = () => {
     }
   };
 
-  const handleCreateOpp = async (e: React.FormEvent) => {
+  const resetOppForm = () => {
+    setEditingOppId(null);
+    setOppTitle('');
+    setOppDesc('');
+    setOppLocationType('Remote');
+    setOppLocation('');
+    setOppEmploymentType('Internship');
+    setOppStipend('');
+    setOppDuration('');
+    setOppWorkingHours('');
+    setOppDeadline(new Date(Date.now() + 30 * 86400000).toISOString().split('T')[0]);
+    setOppOpenPositions('');
+    setOppSkillsText('');
+    setOppResponsibilitiesText('');
+    setOppQualificationsText('');
+    setOppSelectionProcess('');
+    setOppApplicationMethod('internal');
+    setOppExternalUrl('');
+    setOppCompanyLogoUrl('');
+  };
+
+  const startEditOpp = (opp: RecruitmentOpportunity) => {
+    setEditingOppId(opp.id);
+    setOppTitle(opp.title || '');
+    setOppDesc(opp.description || '');
+    setOppLocationType(opp.locationType || 'Remote');
+    setOppLocation(opp.location || '');
+    setOppEmploymentType(opp.employmentType || 'Internship');
+    setOppStipend(opp.stipendOrSalary || '');
+    setOppDuration(opp.duration || '');
+    setOppWorkingHours(opp.workingHours || '');
+    setOppDeadline(opp.deadline || new Date(Date.now() + 30 * 86400000).toISOString().split('T')[0]);
+    setOppOpenPositions(opp.openPositions ? String(opp.openPositions) : '');
+    setOppSkillsText((opp.requiredSkills || []).join(', '));
+    setOppResponsibilitiesText((opp.responsibilities || []).join('\n'));
+    setOppQualificationsText((opp.qualifications || []).join('\n'));
+    setOppSelectionProcess(opp.selectionProcess || '');
+    setOppApplicationMethod(opp.applicationMethod || (opp.externalApplicationUrl ? 'both' : 'internal'));
+    setOppExternalUrl(opp.externalApplicationUrl || '');
+    setOppCompanyLogoUrl(opp.companyLogoUrl || '');
+    setActionError('');
+    setActionNotice('');
+  };
+
+  const handleCreateOrUpdateOpp = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!company || !isApprovedCompany || !oppTitle.trim() || !oppDesc.trim() || submittingOpp) {
       return;
     }
     setActionError('');
     setActionNotice('');
+
+    let validExternalUrl: string | undefined;
+    if (oppApplicationMethod !== 'internal' || oppExternalUrl.trim()) {
+      if (!oppExternalUrl.trim() && oppApplicationMethod === 'external') {
+        setActionError('Please enter a valid external application URL (https://...) or choose VirIntern internal applications.');
+        return;
+      }
+      if (oppExternalUrl.trim()) {
+        const check = normalizeAndValidateExternalUrl(oppExternalUrl);
+        if (!check.valid) {
+          setActionError(check.reason || 'External application URL must be a valid https:// or http:// link.');
+          return;
+        }
+        validExternalUrl = check.normalizedUrl;
+      }
+    }
+
+    let validLogoUrl: string | undefined;
+    if (oppCompanyLogoUrl.trim()) {
+      const logoCheck = normalizeAndValidateExternalUrl(oppCompanyLogoUrl);
+      if (!logoCheck.valid) {
+        setActionError(logoCheck.reason || 'Company logo URL must be a valid https:// link.');
+        return;
+      }
+      validLogoUrl = logoCheck.normalizedUrl;
+    }
+
+    const requiredSkills = oppSkillsText
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 30);
+    const responsibilities = oppResponsibilitiesText
+      .split('\n')
+      .map((s) => s.replace(/^[-•*]\s*/, '').trim())
+      .filter(Boolean)
+      .slice(0, 30);
+    const qualifications = oppQualificationsText
+      .split('\n')
+      .map((s) => s.replace(/^[-•*]\s*/, '').trim())
+      .filter(Boolean)
+      .slice(0, 30);
+    const parsedPositions = oppOpenPositions.trim() ? Number(oppOpenPositions.trim()) : undefined;
+
     setSubmittingOpp(true);
     try {
-      await dataService.createOpportunity({
-        companyId: company.id,
-        companyName: company.name,
-        title: oppTitle.trim(),
-        requiredSkills: [],
-        description: oppDesc.trim(),
-        locationType: oppLocationType,
-        stipendOrSalary: oppStipend.trim() || undefined,
-        deadline: new Date(Date.now() + 30 * 86400000).toISOString().split('T')[0],
-      });
-      setOppTitle('');
-      setOppDesc('');
-      setOppStipend('');
-      setActionNotice('Opportunity submitted for administrator moderation.');
+      if (editingOppId) {
+        await dataService.updateOpportunity(editingOppId, {
+          title: oppTitle.trim(),
+          description: oppDesc.trim(),
+          locationType: oppLocationType,
+          location: oppLocation.trim() || company.location || '',
+          employmentType: oppEmploymentType,
+          stipendOrSalary: oppStipend.trim() || undefined,
+          duration: oppDuration.trim() || undefined,
+          workingHours: oppWorkingHours.trim() || undefined,
+          deadline: oppDeadline.trim() || new Date(Date.now() + 30 * 86400000).toISOString().split('T')[0],
+          openPositions: parsedPositions && parsedPositions >= 1 ? Math.floor(parsedPositions) : undefined,
+          requiredSkills,
+          responsibilities,
+          qualifications,
+          selectionProcess: oppSelectionProcess.trim() || undefined,
+          applicationMethod: validExternalUrl ? oppApplicationMethod : 'internal',
+          externalApplicationUrl: validExternalUrl || '',
+        });
+        setActionNotice('Job posting updated successfully.');
+      } else {
+        await dataService.createOpportunity({
+          companyId: company.id,
+          companyName: company.name,
+          companyLogoUrl: validLogoUrl || company.logoUrl,
+          companyVerified: true,
+          companyDescription: company.description,
+          companyIndustry: company.industry,
+          companyWebsite: company.website,
+          title: oppTitle.trim(),
+          employmentType: oppEmploymentType,
+          requiredSkills,
+          responsibilities,
+          qualifications,
+          description: oppDesc.trim(),
+          locationType: oppLocationType,
+          location: oppLocation.trim() || company.location || undefined,
+          stipendOrSalary: oppStipend.trim() || undefined,
+          duration: oppDuration.trim() || undefined,
+          workingHours: oppWorkingHours.trim() || undefined,
+          selectionProcess: oppSelectionProcess.trim() || undefined,
+          openPositions: parsedPositions && parsedPositions >= 1 ? Math.floor(parsedPositions) : undefined,
+          applicationMethod: validExternalUrl ? oppApplicationMethod : 'internal',
+          externalApplicationUrl: validExternalUrl,
+          deadline: oppDeadline.trim() || new Date(Date.now() + 30 * 86400000).toISOString().split('T')[0],
+        });
+        setActionNotice('Opportunity submitted for administrator moderation.');
+      }
+      if (validLogoUrl && validLogoUrl !== company.logoUrl) {
+        const updatedComp = await dataService.updateCompany(company.id, { logoUrl: validLogoUrl }).catch(() => null);
+        if (updatedComp) setCompany(updatedComp);
+      }
+      resetOppForm();
     } catch (err: any) {
-      setActionError(err?.message || 'Unable to post opportunity.');
+      setActionError(err?.message || 'Unable to save opportunity.');
     } finally {
       setSubmittingOpp(false);
+    }
+  };
+
+  const openApplicantReview = (app: JobApplication) => {
+    setSelectedApp(app);
+    setReviewAppStatus(app.status);
+    setReviewCompanyNotes(app.companyNotes || '');
+    setReviewInterviewAt(app.interviewScheduledAt || '');
+    setReviewInterviewDetails(app.interviewDetails || '');
+    setActionError('');
+    setActionNotice('');
+  };
+
+  const handleUpdateApplicationStatus = async (
+    appId: string,
+    nextStatus: JobApplicationStatus,
+    withDetails = false
+  ) => {
+    setUpdatingAppStatus(true);
+    setActionError('');
+    setActionNotice('');
+    try {
+      const updated = await dataService.updateApplicationStatus(appId, nextStatus, {
+        companyNotes: withDetails ? reviewCompanyNotes : undefined,
+        interviewScheduledAt: withDetails ? reviewInterviewAt : undefined,
+        interviewDetails: withDetails ? reviewInterviewDetails : undefined,
+        reviewerName: company?.contactPerson || company?.name || user?.name || 'Hiring Team',
+      });
+      setSelectedApp(updated);
+      setReviewAppStatus(updated.status);
+      setActionNotice(
+        `Updated ${updated.studentName}'s application status to ${updated.status} and notified candidate.`
+      );
+    } catch (err: any) {
+      setActionError(err?.message || 'Unable to update application status.');
+    } finally {
+      setUpdatingAppStatus(false);
     }
   };
 
@@ -493,18 +747,33 @@ export const CompanyPortal: React.FC = () => {
             </div>
           </div>
 
-          <div className="text-xs">
-            <label className="block font-semibold text-slate-700 mb-1">
-              Supporting Document / LinkedIn Company Page URL (Optional)
-            </label>
-            <input
-              type="url"
-              maxLength={2048}
-              value={verificationDocumentUrl}
-              onChange={(e) => setVerificationDocumentUrl(e.target.value)}
-              placeholder="https://www.linkedin.com/company/your-company"
-              className="w-full px-3 py-2.5 rounded-xl border border-[#E0DFDC]"
-            />
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">
+                Company Logo URL (Optional)
+              </label>
+              <input
+                type="url"
+                maxLength={2048}
+                value={logoUrl}
+                onChange={(e) => setLogoUrl(e.target.value)}
+                placeholder="https://company.com/logo.png"
+                className="w-full px-3 py-2.5 rounded-xl border border-[#E0DFDC]"
+              />
+            </div>
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">
+                Supporting Document / LinkedIn Company Page URL (Optional)
+              </label>
+              <input
+                type="url"
+                maxLength={2048}
+                value={verificationDocumentUrl}
+                onChange={(e) => setVerificationDocumentUrl(e.target.value)}
+                placeholder="https://www.linkedin.com/company/your-company"
+                className="w-full px-3 py-2.5 rounded-xl border border-[#E0DFDC]"
+              />
+            </div>
           </div>
 
           <div className="text-xs">
@@ -630,13 +899,13 @@ export const CompanyPortal: React.FC = () => {
                 {company.contactPhone ? ` • ${company.contactPhone}` : ''}
               </span>
             </div>
-            {company.website && (
+            {getSafeExternalHref(company.website) && (
               <div className="flex items-center gap-2 text-slate-700 sm:col-span-2">
                 <Globe className="w-4 h-4 text-slate-400 shrink-0" />
                 <a
-                  href={company.website}
+                  href={getSafeExternalHref(company.website)}
                   target="_blank"
-                  rel="noreferrer"
+                  rel="noopener noreferrer"
                   className="text-[#0A66C2] hover:underline break-all"
                 >
                   {company.website}
@@ -739,49 +1008,103 @@ export const CompanyPortal: React.FC = () => {
     return matchesSearch && c.averageScore >= minScore;
   });
 
+  const filteredApplications = applications.filter((a) => {
+    if (appOppFilter !== 'all' && a.opportunityId !== appOppFilter) return false;
+    if (appStatusFilter !== 'all' && a.status !== appStatusFilter) return false;
+    if (appSearch.trim()) {
+      const q = appSearch.toLowerCase();
+      const match =
+        a.studentName.toLowerCase().includes(q) ||
+        a.studentEmail.toLowerCase().includes(q) ||
+        a.opportunityTitle.toLowerCase().includes(q) ||
+        (a.studentDomain || '').toLowerCase().includes(q) ||
+        (a.studentSkills || []).some((s) => s.toLowerCase().includes(q));
+      if (!match) return false;
+    }
+    return true;
+  });
+
+  const appCountByOpp = applications.reduce<Record<string, number>>((acc, item) => {
+    acc[item.opportunityId] = (acc[item.opportunityId] || 0) + 1;
+    return acc;
+  }, {});
+
+  const newAppsCount = applications.filter((a) => a.status === 'Applied').length;
+
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6 animate-fadeIn">
-      <div className="bg-white rounded-2xl border border-[#E0DFDC] p-5 sm:p-6 flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2 flex-wrap">
-            <h1 className="text-xl font-extrabold text-[#191919]">{company.name}</h1>
-            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase bg-emerald-100 text-[#057642]">
-              <CheckCircle2 className="w-3 h-3" /> Verified Partner
-            </span>
+      <div className="bg-white rounded-2xl border border-[#E0DFDC] p-5 sm:p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div className="flex items-center gap-3.5">
+          {getSafeExternalHref(company.logoUrl) ? (
+            <img
+              src={getSafeExternalHref(company.logoUrl)}
+              alt={company.name}
+              className="w-12 h-12 rounded-xl border border-[#E0DFDC] object-contain bg-white p-1 shrink-0"
+            />
+          ) : (
+            <div className="w-12 h-12 rounded-xl bg-[#EEF3F8] border border-[#DCE6F2] flex items-center justify-center text-[#0A66C2] font-extrabold text-base shrink-0">
+              {company.name.slice(0, 2).toUpperCase()}
+            </div>
+          )}
+          <div>
+            <div className="flex items-center gap-2 flex-wrap">
+              <h1 className="text-xl font-extrabold text-[#191919]">{company.name}</h1>
+              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase bg-emerald-100 text-[#057642]">
+                <CheckCircle2 className="w-3 h-3" /> Verified Partner
+              </span>
+            </div>
+            <p className="text-xs text-[#666666] mt-1">
+              {company.industry}
+              {company.location ? ` • ${company.location}` : ''} • {company.officialEmail}
+            </p>
           </div>
-          <p className="text-xs text-[#666666] mt-1">
-            {company.industry}
-            {company.location ? ` • ${company.location}` : ''} • {company.officialEmail}
-          </p>
         </div>
 
         <div className="flex flex-wrap gap-2">
           <button
             type="button"
             onClick={() => setTab('talent')}
-            className={`px-4 py-2 rounded-full text-xs font-semibold cursor-pointer ${
-              tab === 'talent' ? 'bg-[#0A66C2] text-white' : 'bg-slate-100 text-slate-700'
+            className={`px-3.5 py-2 rounded-full text-xs font-semibold cursor-pointer whitespace-nowrap ${
+              tab === 'talent' ? 'bg-[#0A66C2] text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
             }`}
           >
             Talent Discovery ({filteredCandidates.length})
           </button>
           <button
             type="button"
-            onClick={() => setTab('shortlists')}
-            className={`px-4 py-2 rounded-full text-xs font-semibold cursor-pointer ${
-              tab === 'shortlists' ? 'bg-[#0A66C2] text-white' : 'bg-slate-100 text-slate-700'
+            onClick={() => setTab('applications')}
+            className={`px-3.5 py-2 rounded-full text-xs font-semibold cursor-pointer whitespace-nowrap inline-flex items-center gap-1.5 ${
+              tab === 'applications'
+                ? 'bg-[#0A66C2] text-white'
+                : newAppsCount > 0
+                ? 'bg-blue-50 text-[#0A66C2] border border-[#B8D4F1]'
+                : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
             }`}
           >
-            Shortlists ({shortlists.length})
+            <Users className="w-3.5 h-3.5" />
+            Applications ({applications.length})
           </button>
           <button
             type="button"
             onClick={() => setTab('opportunities')}
-            className={`px-4 py-2 rounded-full text-xs font-semibold cursor-pointer ${
-              tab === 'opportunities' ? 'bg-[#0A66C2] text-white' : 'bg-slate-100 text-slate-700'
+            className={`px-3.5 py-2 rounded-full text-xs font-semibold cursor-pointer whitespace-nowrap ${
+              tab === 'opportunities'
+                ? 'bg-[#0A66C2] text-white'
+                : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
             }`}
           >
             Job Postings ({opportunities.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('shortlists')}
+            className={`px-3.5 py-2 rounded-full text-xs font-semibold cursor-pointer whitespace-nowrap ${
+              tab === 'shortlists'
+                ? 'bg-[#0A66C2] text-white'
+                : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+            }`}
+          >
+            Shortlists ({shortlists.length})
           </button>
         </div>
       </div>
@@ -838,7 +1161,7 @@ export const CompanyPortal: React.FC = () => {
                   <div className="space-y-2">
                     <div className="flex items-center justify-between">
                       <h3 className="font-bold text-base text-[#191919]">{c.displayName}</h3>
-                      <span className="px-2 py-0.5 rounded-full bg-blue-50 text-[#0A66C2] text-xs font-bold">
+                      <span className="px-2 py-0.5 rounded-full bg-blue-50 text-[#0A66C2] text-xs font-bold tabular-nums">
                         {c.progress}% Done
                       </span>
                     </div>
@@ -856,7 +1179,7 @@ export const CompanyPortal: React.FC = () => {
                     </div>
                   </div>
                   <div className="pt-3 border-t border-slate-100 flex items-center justify-between text-xs">
-                    <span className="font-semibold text-[#057642]">
+                    <span className="font-semibold text-[#057642] tabular-nums">
                       Avg Score: {c.averageScore}%
                     </span>
                     <button
@@ -871,6 +1194,354 @@ export const CompanyPortal: React.FC = () => {
               ))}
             </div>
           )}
+        </div>
+      )}
+
+      {tab === 'applications' && (
+        <div className="space-y-4">
+          <div className="bg-white rounded-2xl border border-[#E0DFDC] p-4 flex flex-wrap items-center gap-3">
+            <div className="relative flex-1 min-w-[200px]">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+              <input
+                type="text"
+                value={appSearch}
+                onChange={(e) => setAppSearch(e.target.value)}
+                placeholder="Search applicants by name, email, domain, or skill..."
+                className="w-full pl-9 pr-3 py-2 rounded-full border border-[#E0DFDC] text-xs"
+              />
+            </div>
+            <select
+              value={appOppFilter}
+              onChange={(e) => setAppOppFilter(e.target.value)}
+              className="px-3 py-2 rounded-full border border-[#E0DFDC] text-xs bg-white"
+            >
+              <option value="all">All Job Postings ({applications.length})</option>
+              {opportunities.map((o) => (
+                <option key={o.id} value={o.id}>
+                  {o.title} ({appCountByOpp[o.id] || 0})
+                </option>
+              ))}
+            </select>
+            <select
+              value={appStatusFilter}
+              onChange={(e) => setAppStatusFilter(e.target.value)}
+              className="px-3 py-2 rounded-full border border-[#E0DFDC] text-xs bg-white"
+            >
+              <option value="all">All Statuses</option>
+              {APPLICATION_STATUS_OPTIONS.map((st) => (
+                <option key={st} value={st}>
+                  {st}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+            <div className={`${selectedApp ? 'lg:col-span-6' : 'lg:col-span-12'} space-y-3`}>
+              {filteredApplications.length === 0 ? (
+                <div className="bg-white rounded-2xl border border-[#E0DFDC] p-10 text-center text-xs text-slate-500">
+                  {applications.length === 0
+                    ? 'No student applications received yet. Once your approved opportunities receive applications, they will appear here in real time.'
+                    : 'No applications match your current filter criteria.'}
+                </div>
+              ) : (
+                filteredApplications.map((app) => {
+                  const isSelected = selectedApp?.id === app.id;
+                  return (
+                    <div
+                      key={app.id}
+                      onClick={() => openApplicantReview(app)}
+                      className={`bg-white rounded-xl border p-4 space-y-2.5 text-xs cursor-pointer transition-colors ${
+                        isSelected
+                          ? 'border-[#0A66C2] ring-1 ring-[#0A66C2]/30 bg-blue-50/20'
+                          : 'border-[#E0DFDC] hover:border-slate-300'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <h3 className="font-bold text-sm text-[#191919]">{app.studentName}</h3>
+                            {app.studentDomain && (
+                              <span className="text-[11px] text-[#0A66C2] font-semibold">
+                                • {app.studentDomain}
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[#666666] mt-0.5">
+                            Applied for <strong className="text-[#191919]">{app.opportunityTitle}</strong>
+                          </p>
+                        </div>
+                        <span
+                          className={`px-2.5 py-0.5 rounded-full font-bold text-[10px] uppercase whitespace-nowrap ${getAppStatusBadgeClasses(
+                            app.status
+                          )}`}
+                        >
+                          {app.status}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-500">
+                        <span>{app.studentEmail}</span>
+                        {app.progress !== undefined && (
+                          <span className="font-semibold text-[#057642] tabular-nums">
+                            Track Progress: {app.progress}%
+                          </span>
+                        )}
+                        <span className="tabular-nums">
+                          Applied {new Date(app.appliedAt).toLocaleDateString()}
+                        </span>
+                      </div>
+
+                      <p className="text-slate-700 line-clamp-2">{app.coverMessage}</p>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
+                        <div className="flex flex-wrap gap-1.5" onClick={(e) => e.stopPropagation()}>
+                          {app.status !== 'Shortlisted' && app.status !== 'Selected' && (
+                            <button
+                              type="button"
+                              disabled={updatingAppStatus}
+                              onClick={() => handleUpdateApplicationStatus(app.id, 'Shortlisted')}
+                              className="px-2.5 py-1 rounded-full bg-[#0A66C2] hover:bg-[#004182] text-white font-semibold text-[11px] cursor-pointer"
+                            >
+                              Shortlist
+                            </button>
+                          )}
+                          {app.status !== 'Rejected' && (
+                            <button
+                              type="button"
+                              disabled={updatingAppStatus}
+                              onClick={() => handleUpdateApplicationStatus(app.id, 'Rejected')}
+                              className="px-2.5 py-1 rounded-full border border-red-200 text-red-700 hover:bg-red-50 font-semibold text-[11px] cursor-pointer"
+                            >
+                              Reject
+                            </button>
+                          )}
+                        </div>
+                        <span className="text-[11px] font-semibold text-[#0A66C2]">
+                          Inspect & Schedule →
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            {selectedApp && (
+              <div className="lg:col-span-6 bg-white rounded-2xl border border-[#E0DFDC] p-5 space-y-4 h-fit sticky top-20 text-xs">
+                <div className="flex items-start justify-between gap-3 pb-3 border-b border-slate-100">
+                  <div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h2 className="text-base font-extrabold text-[#191919]">
+                        {selectedApp.studentName}
+                      </h2>
+                      <span
+                        className={`px-2.5 py-0.5 rounded-full font-bold text-[10px] uppercase ${getAppStatusBadgeClasses(
+                          selectedApp.status
+                        )}`}
+                      >
+                        {selectedApp.status}
+                      </span>
+                    </div>
+                    <p className="text-[#666666] mt-0.5">
+                      {selectedApp.studentEmail}
+                      {selectedApp.studentPhone ? ` • ${selectedApp.studentPhone}` : ''}
+                    </p>
+                    <p className="text-[11px] text-[#0A66C2] font-semibold mt-0.5">
+                      Role: {selectedApp.opportunityTitle}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedApp(null)}
+                    className="text-slate-400 hover:text-slate-700 font-semibold cursor-pointer"
+                  >
+                    Close
+                  </button>
+                </div>
+
+                {/* Candidate background & links */}
+                <div className="bg-slate-50 rounded-xl border border-[#E0DFDC] p-3.5 space-y-2">
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-slate-700">
+                    {selectedApp.studentDomain && (
+                      <span className="inline-flex items-center gap-1 font-semibold">
+                        <GraduationCap className="w-3.5 h-3.5 text-[#0A66C2]" />
+                        {selectedApp.studentDomain}
+                      </span>
+                    )}
+                    {selectedApp.progress !== undefined && (
+                      <span className="font-semibold text-[#057642] tabular-nums">
+                        VirIntern Progress: {selectedApp.progress}%
+                      </span>
+                    )}
+                    <span className="tabular-nums text-slate-500">
+                      Submitted: {new Date(selectedApp.appliedAt).toLocaleString()}
+                    </span>
+                  </div>
+
+                  {selectedApp.studentBio && (
+                    <p className="text-slate-700 leading-relaxed">{selectedApp.studentBio}</p>
+                  )}
+
+                  {selectedApp.studentSkills && selectedApp.studentSkills.length > 0 && (
+                    <div className="flex flex-wrap gap-1 pt-1">
+                      {selectedApp.studentSkills.map((sk) => (
+                        <span
+                          key={sk}
+                          className="px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-700 text-[10px] font-medium"
+                        >
+                          {sk}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap gap-2 pt-2">
+                    {selectedApp.resumeUrl && (() => {
+                      const resCheck = normalizeResumeInput(selectedApp.resumeUrl);
+                      if (!resCheck.valid || !resCheck.normalizedUrl) return null;
+                      if (resCheck.isDataUri) {
+                        return (
+                          <a
+                            href={resCheck.normalizedUrl}
+                            download={selectedApp.resumeFileName || 'applicant-resume.pdf'}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-[#0A66C2] text-white font-semibold text-[11px]"
+                          >
+                            <FileText className="w-3.5 h-3.5" />
+                            Download Resume PDF
+                          </a>
+                        );
+                      }
+                      return (
+                        <a
+                          href={resCheck.normalizedUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-[#0A66C2] text-white font-semibold text-[11px]"
+                        >
+                          <FileText className="w-3.5 h-3.5" />
+                          View Resume <ExternalLink className="w-3 h-3" />
+                        </a>
+                      );
+                    })()}
+                    {getSafeExternalHref(selectedApp.portfolioUrl) && (
+                      <a
+                        href={getSafeExternalHref(selectedApp.portfolioUrl)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full border border-[#E0DFDC] bg-white hover:bg-slate-100 text-[#191919] font-semibold text-[11px]"
+                      >
+                        Portfolio <ExternalLink className="w-3 h-3" />
+                      </a>
+                    )}
+                    {getSafeExternalHref(selectedApp.githubProfileUrl) && (
+                      <a
+                        href={getSafeExternalHref(selectedApp.githubProfileUrl)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full border border-[#E0DFDC] bg-white hover:bg-slate-100 text-[#191919] font-semibold text-[11px]"
+                      >
+                        GitHub <ExternalLink className="w-3 h-3" />
+                      </a>
+                    )}
+                    {getSafeExternalHref(selectedApp.linkedinProfileUrl) && (
+                      <a
+                        href={getSafeExternalHref(selectedApp.linkedinProfileUrl)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full border border-[#E0DFDC] bg-white hover:bg-slate-100 text-[#191919] font-semibold text-[11px]"
+                      >
+                        LinkedIn <ExternalLink className="w-3 h-3" />
+                      </a>
+                    )}
+                  </div>
+                </div>
+
+                <div>
+                  <p className="font-bold text-[#191919] mb-1">Cover Message</p>
+                  <div className="p-3 rounded-xl bg-slate-50 border border-[#E0DFDC] text-slate-700 whitespace-pre-wrap leading-relaxed">
+                    {selectedApp.coverMessage}
+                  </div>
+                </div>
+
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    handleUpdateApplicationStatus(selectedApp.id, reviewAppStatus, true);
+                  }}
+                  className="space-y-3 pt-2 border-t border-slate-100"
+                >
+                  <p className="font-bold text-[#191919] flex items-center gap-1.5">
+                    <Calendar className="w-4 h-4 text-[#0A66C2]" />
+                    Update Status & Interview Schedule
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block font-semibold text-slate-700 mb-1">
+                        Application Status
+                      </label>
+                      <select
+                        value={reviewAppStatus}
+                        onChange={(e) => setReviewAppStatus(e.target.value as JobApplicationStatus)}
+                        className="w-full px-3 py-2 rounded-xl border border-[#E0DFDC] bg-white text-xs"
+                      >
+                        {APPLICATION_STATUS_OPTIONS.map((st) => (
+                          <option key={st} value={st}>
+                            {st}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-slate-700 mb-1">
+                        Interview Date & Time (Optional)
+                      </label>
+                      <input
+                        type="datetime-local"
+                        value={reviewInterviewAt}
+                        onChange={(e) => setReviewInterviewAt(e.target.value)}
+                        className="w-full px-3 py-2 rounded-xl border border-[#E0DFDC] text-xs"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-1">
+                      Interview Instructions / Meeting Link
+                    </label>
+                    <textarea
+                      rows={2}
+                      maxLength={2000}
+                      value={reviewInterviewDetails}
+                      onChange={(e) => setReviewInterviewDetails(e.target.value)}
+                      placeholder="Share interview round details, Google Meet/Zoom link, or preparation notes..."
+                      className="w-full px-3 py-2 rounded-xl border border-[#E0DFDC] text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-1">
+                      Feedback / Update Message to Candidate
+                    </label>
+                    <textarea
+                      rows={2}
+                      maxLength={2000}
+                      value={reviewCompanyNotes}
+                      onChange={(e) => setReviewCompanyNotes(e.target.value)}
+                      placeholder="Add feedback or next-step updates visible in the student's My Applications dashboard..."
+                      className="w-full px-3 py-2 rounded-xl border border-[#E0DFDC] text-xs"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={updatingAppStatus}
+                    className="w-full py-2.5 rounded-full bg-[#0A66C2] hover:bg-[#004182] disabled:opacity-60 text-white font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    {updatingAppStatus ? 'Saving & Notifying Candidate...' : 'Save Decision & Notify Student'}
+                  </button>
+                </form>
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -920,56 +1591,279 @@ export const CompanyPortal: React.FC = () => {
       )}
 
       {tab === 'opportunities' && (
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
           <form
-            onSubmit={handleCreateOpp}
-            className="bg-white rounded-2xl border border-[#E0DFDC] p-5 space-y-3 h-fit"
+            onSubmit={handleCreateOrUpdateOpp}
+            className="lg:col-span-5 bg-white rounded-2xl border border-[#E0DFDC] p-5 space-y-3 h-fit text-xs"
           >
-            <h2 className="font-bold text-base text-[#191919] flex items-center gap-2">
-              <Plus className="w-4 h-4 text-[#0A66C2]" /> Post Opportunity
-            </h2>
-            <input
-              type="text"
-              required
-              value={oppTitle}
-              onChange={(e) => setOppTitle(e.target.value)}
-              placeholder="Role Title (e.g. Frontend Engineering Intern)"
-              className="w-full px-3 py-2 rounded-xl border border-[#E0DFDC] text-xs"
-            />
-            <select
-              value={oppLocationType}
-              onChange={(e) => setOppLocationType(e.target.value as any)}
-              className="w-full px-3 py-2 rounded-xl border border-[#E0DFDC] text-xs"
-            >
-              <option value="Remote">Remote</option>
-              <option value="Hybrid">Hybrid</option>
-              <option value="On-site">On-site</option>
-            </select>
-            <input
-              type="text"
-              value={oppStipend}
-              onChange={(e) => setOppStipend(e.target.value)}
-              placeholder="Stipend / Salary (optional)"
-              className="w-full px-3 py-2 rounded-xl border border-[#E0DFDC] text-xs"
-            />
-            <textarea
-              rows={3}
-              required
-              value={oppDesc}
-              onChange={(e) => setOppDesc(e.target.value)}
-              placeholder="Role responsibilities & qualifications..."
-              className="w-full px-3 py-2 rounded-xl border border-[#E0DFDC] text-xs"
-            />
+            <div className="flex items-center justify-between">
+              <h2 className="font-bold text-base text-[#191919] flex items-center gap-2">
+                {editingOppId ? (
+                  <>
+                    <Pencil className="w-4 h-4 text-[#0A66C2]" /> Edit Job Posting
+                  </>
+                ) : (
+                  <>
+                    <Plus className="w-4 h-4 text-[#0A66C2]" /> Post Opportunity
+                  </>
+                )}
+              </h2>
+              {editingOppId && (
+                <button
+                  type="button"
+                  onClick={resetOppForm}
+                  className="text-xs font-semibold text-slate-600 hover:text-slate-900 cursor-pointer"
+                >
+                  Cancel Edit
+                </button>
+              )}
+            </div>
+
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">Role Title *</label>
+              <input
+                type="text"
+                required
+                maxLength={200}
+                value={oppTitle}
+                onChange={(e) => setOppTitle(e.target.value)}
+                placeholder="e.g. Frontend Engineering Intern"
+                className="w-full px-3 py-2 rounded-xl border border-[#E0DFDC]"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5">
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Employment Type</label>
+                <select
+                  value={oppEmploymentType}
+                  onChange={(e) => setOppEmploymentType(e.target.value as OpportunityEmploymentType)}
+                  className="w-full px-3 py-2 rounded-xl border border-[#E0DFDC] bg-white"
+                >
+                  <option value="Internship">Internship</option>
+                  <option value="Internship-to-Hire">Internship-to-Hire</option>
+                  <option value="Full-time">Full-time</option>
+                  <option value="Part-time">Part-time</option>
+                  <option value="Contract">Contract</option>
+                </select>
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Work Mode</label>
+                <select
+                  value={oppLocationType}
+                  onChange={(e) => setOppLocationType(e.target.value as any)}
+                  className="w-full px-3 py-2 rounded-xl border border-[#E0DFDC] bg-white"
+                >
+                  <option value="Remote">Remote</option>
+                  <option value="Hybrid">Hybrid</option>
+                  <option value="On-site">On-site</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5">
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">City / Location</label>
+                <input
+                  type="text"
+                  maxLength={160}
+                  value={oppLocation}
+                  onChange={(e) => setOppLocation(e.target.value)}
+                  placeholder={company.location || 'Bengaluru, India'}
+                  className="w-full px-3 py-2 rounded-xl border border-[#E0DFDC]"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Stipend / Salary</label>
+                <input
+                  type="text"
+                  maxLength={120}
+                  value={oppStipend}
+                  onChange={(e) => setOppStipend(e.target.value)}
+                  placeholder="e.g. ₹25,000 / month"
+                  className="w-full px-3 py-2 rounded-xl border border-[#E0DFDC]"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5">
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Duration</label>
+                <input
+                  type="text"
+                  maxLength={120}
+                  value={oppDuration}
+                  onChange={(e) => setOppDuration(e.target.value)}
+                  placeholder="e.g. 3 Months / Permanent"
+                  className="w-full px-3 py-2 rounded-xl border border-[#E0DFDC]"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Working Hours</label>
+                <input
+                  type="text"
+                  maxLength={120}
+                  value={oppWorkingHours}
+                  onChange={(e) => setOppWorkingHours(e.target.value)}
+                  placeholder="e.g. 40 hrs/week • Mon–Fri"
+                  className="w-full px-3 py-2 rounded-xl border border-[#E0DFDC]"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5">
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Application Deadline *</label>
+                <input
+                  type="date"
+                  required
+                  value={oppDeadline}
+                  onChange={(e) => setOppDeadline(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-[#E0DFDC]"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Open Positions (Optional)</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={10000}
+                  value={oppOpenPositions}
+                  onChange={(e) => setOppOpenPositions(e.target.value)}
+                  placeholder="e.g. 3"
+                  className="w-full px-3 py-2 rounded-xl border border-[#E0DFDC]"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">
+                Required Skills (comma-separated)
+              </label>
+              <input
+                type="text"
+                value={oppSkillsText}
+                onChange={(e) => setOppSkillsText(e.target.value)}
+                placeholder="React, TypeScript, REST APIs, Git"
+                className="w-full px-3 py-2 rounded-xl border border-[#E0DFDC]"
+              />
+            </div>
+
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">Job Description *</label>
+              <textarea
+                rows={3}
+                required
+                maxLength={5000}
+                value={oppDesc}
+                onChange={(e) => setOppDesc(e.target.value)}
+                placeholder="Describe the team, product mission, and what the candidate will work on..."
+                className="w-full px-3 py-2 rounded-xl border border-[#E0DFDC]"
+              />
+            </div>
+
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">
+                Roles & Responsibilities (one per line)
+              </label>
+              <textarea
+                rows={3}
+                value={oppResponsibilitiesText}
+                onChange={(e) => setOppResponsibilitiesText(e.target.value)}
+                placeholder={"Build reusable React UI components\nCollaborate with backend engineers on API specs"}
+                className="w-full px-3 py-2 rounded-xl border border-[#E0DFDC]"
+              />
+            </div>
+
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">
+                Qualifications & Eligibility (one per line)
+              </label>
+              <textarea
+                rows={2}
+                value={oppQualificationsText}
+                onChange={(e) => setOppQualificationsText(e.target.value)}
+                placeholder={"B.Tech / B.E. / MCA final-year students or recent graduates\nStrong TypeScript and Git fundamentals"}
+                className="w-full px-3 py-2 rounded-xl border border-[#E0DFDC]"
+              />
+            </div>
+
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">
+                Selection Process
+              </label>
+              <input
+                type="text"
+                maxLength={1500}
+                value={oppSelectionProcess}
+                onChange={(e) => setOppSelectionProcess(e.target.value)}
+                placeholder="Resume Screening → Technical Task → Interview"
+                className="w-full px-3 py-2 rounded-xl border border-[#E0DFDC]"
+              />
+            </div>
+
+            <div className="p-3 rounded-xl bg-slate-50 border border-[#E0DFDC] space-y-2.5">
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">
+                  Application Method
+                </label>
+                <select
+                  value={oppApplicationMethod}
+                  onChange={(e) => setOppApplicationMethod(e.target.value as OpportunityApplicationMethod)}
+                  className="w-full px-3 py-2 rounded-xl border border-[#E0DFDC] bg-white"
+                >
+                  <option value="internal">Apply via VirIntern Account Only</option>
+                  <option value="both">VirIntern Account + External Company Website</option>
+                  <option value="external">External Company Website Only</option>
+                </select>
+              </div>
+              {oppApplicationMethod !== 'internal' && (
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    External Application URL *
+                  </label>
+                  <input
+                    type="url"
+                    required={oppApplicationMethod === 'external'}
+                    maxLength={2048}
+                    value={oppExternalUrl}
+                    onChange={(e) => setOppExternalUrl(e.target.value)}
+                    placeholder="https://careers.company.com/apply/frontend-intern"
+                    className="w-full px-3 py-2 rounded-xl border border-[#E0DFDC] bg-white"
+                  />
+                </div>
+              )}
+              {!company.logoUrl && (
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Company Logo URL (Optional)
+                  </label>
+                  <input
+                    type="url"
+                    maxLength={2048}
+                    value={oppCompanyLogoUrl}
+                    onChange={(e) => setOppCompanyLogoUrl(e.target.value)}
+                    placeholder="https://company.com/logo.png"
+                    className="w-full px-3 py-2 rounded-xl border border-[#E0DFDC] bg-white"
+                  />
+                </div>
+              )}
+            </div>
+
             <button
               type="submit"
               disabled={submittingOpp}
               className="w-full py-2.5 rounded-full bg-[#0A66C2] hover:bg-[#004182] disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
             >
-              {submittingOpp ? 'Submitting to Moderation Queue...' : 'Submit for Admin Approval'}
+              {submittingOpp
+                ? 'Saving Opportunity...'
+                : editingOppId
+                ? 'Save Posting Updates'
+                : 'Submit for Admin Approval'}
             </button>
           </form>
 
-          <div className="lg:col-span-2 space-y-3">
+          <div className="lg:col-span-7 space-y-3">
             {opportunities.length === 0 ? (
               <div className="bg-white rounded-2xl border border-[#E0DFDC] p-8 text-center text-xs text-slate-500">
                 No job postings created yet. Use the form on the left to submit a role.
@@ -979,28 +1873,86 @@ export const CompanyPortal: React.FC = () => {
                 const statusBadge =
                   o.approvalStatus === 'approved'
                     ? 'bg-emerald-100 text-[#057642]'
-                    : o.approvalStatus === 'rejected'
+                    : o.approvalStatus === 'rejected' || o.approvalStatus === 'suspended'
                     ? 'bg-red-100 text-red-700'
                     : 'bg-amber-100 text-amber-800';
+                const oppAppsCount = appCountByOpp[o.id] || 0;
+                const safeExtUrl = getSafeExternalHref(o.externalApplicationUrl);
                 return (
                   <div
                     key={o.id}
-                    className="bg-white rounded-xl border border-[#E0DFDC] p-4 space-y-1.5 text-xs"
+                    className="bg-white rounded-xl border border-[#E0DFDC] p-4 space-y-2.5 text-xs"
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-bold text-sm text-[#191919] flex items-center gap-1.5">
-                        <Briefcase className="w-4 h-4 text-[#0A66C2]" />
-                        {o.title}
-                      </span>
-                      <span className={`px-2 py-0.5 rounded-full uppercase font-bold text-[10px] ${statusBadge}`}>
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <span className="font-bold text-sm text-[#191919] flex items-center gap-1.5">
+                          <Briefcase className="w-4 h-4 text-[#0A66C2] shrink-0" />
+                          {o.title}
+                        </span>
+                        <p className="text-[11px] text-slate-500 mt-0.5">
+                          {o.employmentType || 'Internship'} • {o.locationType}
+                          {o.location ? ` (${o.location})` : ''}
+                          {o.stipendOrSalary ? ` • ${o.stipendOrSalary}` : ''}
+                          {o.duration ? ` • ${o.duration}` : ''}
+                          {o.openPositions ? ` • ${o.openPositions} openings` : ''}
+                        </p>
+                      </div>
+                      <span className={`px-2 py-0.5 rounded-full uppercase font-bold text-[10px] whitespace-nowrap ${statusBadge}`}>
                         {o.approvalStatus}
                       </span>
                     </div>
-                    <p className="text-[#666666]">{o.description}</p>
-                    <p className="text-slate-500">
-                      {o.locationType} {o.stipendOrSalary ? `• ${o.stipendOrSalary}` : ''}{' '}
-                      {o.deadline ? `• Deadline: ${o.deadline}` : ''}
-                    </p>
+
+                    <p className="text-[#666666] line-clamp-3">{o.description}</p>
+
+                    {o.requiredSkills && o.requiredSkills.length > 0 && (
+                      <div className="flex flex-wrap gap-1">
+                        {o.requiredSkills.slice(0, 6).map((sk) => (
+                          <span
+                            key={sk}
+                            className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px]"
+                          >
+                            {sk}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
+                      <div className="flex items-center gap-3 text-[11px] text-slate-500">
+                        {o.deadline && <span>Deadline: {o.deadline}</span>}
+                        {safeExtUrl && (
+                          <a
+                            href={safeExtUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-[#0A66C2] hover:underline"
+                          >
+                            External Link <ExternalLink className="w-3 h-3" />
+                          </a>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAppOppFilter(o.id);
+                            setTab('applications');
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-blue-50 text-[#0A66C2] hover:bg-blue-100 font-semibold text-[11px] tabular-nums cursor-pointer"
+                        >
+                          <Users className="w-3 h-3" />
+                          {oppAppsCount} {oppAppsCount === 1 ? 'Applicant' : 'Applicants'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => startEditOpp(o)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-[#E0DFDC] hover:bg-slate-50 text-slate-700 font-semibold text-[11px] cursor-pointer"
+                        >
+                          <Pencil className="w-3 h-3" /> Edit
+                        </button>
+                      </div>
+                    </div>
+
                     {o.adminNotes && (
                       <p className="text-[11px] px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-200 text-slate-700">
                         <span className="font-semibold">Admin Review Note:</span> {o.adminNotes}

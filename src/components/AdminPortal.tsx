@@ -16,12 +16,15 @@ import {
   Clock,
   X,
   Briefcase,
+  Ban,
+  Trash2,
 } from 'lucide-react';
 import {
   AuditLogRecord,
   CompanyProfile,
   CompanyVerificationStatus,
   DomainItem,
+  JobApplication,
   RecruitmentOpportunity,
   TaskSubmission,
   UserProfile,
@@ -29,6 +32,7 @@ import {
 import { useAuth } from '../contexts/AuthContext';
 import { dataService } from '../services/dataService';
 import { exportToCsv } from '../utils/adminUtils';
+import { getSafeExternalHref } from '../utils/urlValidation';
 import { AdminPricingMonetization } from './AdminPricingMonetization';
 
 type AdminSubTab = 'queue' | 'roster' | 'domains' | 'companies' | 'monetization' | 'audit';
@@ -43,6 +47,7 @@ export const AdminPortal: React.FC = () => {
   const [domains, setDomains] = useState<DomainItem[]>([]);
   const [companies, setCompanies] = useState<CompanyProfile[]>([]);
   const [opportunities, setOpportunities] = useState<RecruitmentOpportunity[]>([]);
+  const [applications, setApplications] = useState<JobApplication[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogRecord[]>([]);
 
   // Review state per submission
@@ -70,9 +75,11 @@ export const AdminPortal: React.FC = () => {
 
   // Recruitment opportunities moderation queue state
   const [oppQueueError, setOppQueueError] = useState<string | null>(null);
-  const [oppFilter, setOppFilter] = useState<'all' | 'pending' | 'approved' | 'rejected'>('all');
+  const [oppFilter, setOppFilter] = useState<'all' | 'pending' | 'approved' | 'rejected' | 'suspended'>('all');
   const [moderatingOppId, setModeratingOppId] = useState<string | null>(null);
   const [syncingOpps, setSyncingOpps] = useState(false);
+  const [deleteTargetOpp, setDeleteTargetOpp] = useState<RecruitmentOpportunity | null>(null);
+  const [deleteReasonInput, setDeleteReasonInput] = useState('');
 
   useEffect(() => {
     if (loading || !user || !isAdmin) return;
@@ -138,6 +145,12 @@ export const AdminPortal: React.FC = () => {
     const unsubAudit = dataService.subscribeAuditLogs((list) => {
       if (active) setAuditLogs(list);
     });
+    const unsubApps = dataService.subscribeApplications(
+      (list) => {
+        if (active) setApplications(list);
+      },
+      { forceAdmin: isAdmin }
+    );
 
     return () => {
       active = false;
@@ -149,6 +162,7 @@ export const AdminPortal: React.FC = () => {
       unsubComps();
       unsubOpps();
       unsubAudit();
+      unsubApps();
     };
   }, [loading, user?.uid, isAdmin]);
 
@@ -305,7 +319,7 @@ export const AdminPortal: React.FC = () => {
 
   const handleModerateOpportunity = async (
     opp: RecruitmentOpportunity,
-    status: 'approved' | 'rejected'
+    status: 'approved' | 'rejected' | 'suspended'
   ) => {
     setModeratingOppId(opp.id);
     setActionMsg('');
@@ -316,6 +330,8 @@ export const AdminPortal: React.FC = () => {
         status,
         status === 'approved'
           ? 'Approved for public VirIntern partner opportunities listing.'
+          : status === 'suspended'
+          ? 'Suspended by VirIntern administrator pending policy or quality review.'
           : 'Rejected by VirIntern administrator during moderation review.',
         user?.name || user?.email || 'VirIntern Admin'
       );
@@ -329,9 +345,36 @@ export const AdminPortal: React.FC = () => {
     }
   };
 
+  const handleConfirmDeleteOpportunity = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!deleteTargetOpp) return;
+    setModeratingOppId(deleteTargetOpp.id);
+    setActionMsg('');
+    setOppQueueError(null);
+    try {
+      await dataService.deleteOpportunity(
+        deleteTargetOpp.id,
+        deleteReasonInput.trim() || `Removed opportunity "${deleteTargetOpp.title}" by administrator.`
+      );
+      setActionMsg(`Removed opportunity "${deleteTargetOpp.title}" (${deleteTargetOpp.companyName}).`);
+      setDeleteTargetOpp(null);
+      setDeleteReasonInput('');
+    } catch (err: any) {
+      setOppQueueError(err?.message || 'Could not delete opportunity posting.');
+    } finally {
+      setModeratingOppId(null);
+    }
+  };
+
   const pendingOppsCount = opportunities.filter((o) => o.approvalStatus === 'pending').length;
   const approvedOppsCount = opportunities.filter((o) => o.approvalStatus === 'approved').length;
   const rejectedOppsCount = opportunities.filter((o) => o.approvalStatus === 'rejected').length;
+  const suspendedOppsCount = opportunities.filter((o) => o.approvalStatus === 'suspended').length;
+
+  const applicationsByOppId = applications.reduce<Record<string, number>>((acc, item) => {
+    acc[item.opportunityId] = (acc[item.opportunityId] || 0) + 1;
+    return acc;
+  }, {});
 
   const filteredOpportunities = opportunities
     .filter((o) => {
@@ -1012,6 +1055,7 @@ export const AdminPortal: React.FC = () => {
                       ['pending', `Pending (${pendingOppsCount})`],
                       ['approved', `Approved (${approvedOppsCount})`],
                       ['rejected', `Rejected (${rejectedOppsCount})`],
+                      ['suspended', `Suspended (${suspendedOppsCount})`],
                     ] as const
                   ).map(([key, label]) => (
                     <button
@@ -1037,13 +1081,14 @@ export const AdminPortal: React.FC = () => {
                     setSyncingOpps(true);
                     setOppQueueError(null);
                     try {
-                      const list = await dataService.getOpportunities(
-                        undefined,
-                        false,
-                        isAdmin,
-                        (err) => setOppQueueError(err.message)
-                      );
+                      const [list, appList] = await Promise.all([
+                        dataService.getOpportunities(undefined, false, isAdmin, (err) =>
+                          setOppQueueError(err.message)
+                        ),
+                        dataService.getApplications({ forceAdmin: isAdmin }),
+                      ]);
                       setOpportunities(list);
+                      setApplications(appList);
                     } catch (err: any) {
                       setOppQueueError(err?.message || 'Failed to sync opportunities.');
                     } finally {
@@ -1078,27 +1123,45 @@ export const AdminPortal: React.FC = () => {
                   const statusColor =
                     opp.approvalStatus === 'approved'
                       ? 'bg-emerald-100 text-[#057642]'
-                      : opp.approvalStatus === 'rejected'
+                      : opp.approvalStatus === 'rejected' || opp.approvalStatus === 'suspended'
                       ? 'bg-red-100 text-red-700'
                       : 'bg-amber-100 text-amber-800';
+                  const appCount = applicationsByOppId[opp.id] || 0;
+                  const safeExtHref = getSafeExternalHref(opp.externalApplicationUrl);
                   return (
                     <div
                       key={opp.id}
-                      className="rounded-xl border border-[#E0DFDC] p-4 flex flex-wrap items-center justify-between gap-3 text-xs"
+                      className="rounded-xl border border-[#E0DFDC] p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs"
                     >
                       <div className="space-y-1 max-w-2xl">
-                        <p className="font-bold text-sm text-[#191919]">
-                          {opp.title} — {opp.companyName}
-                        </p>
-                        <p className="text-[#666666]">{opp.description}</p>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="font-bold text-sm text-[#191919]">
+                            {opp.title} — {opp.companyName}
+                          </p>
+                          <span className="px-2 py-0.5 rounded-full bg-blue-50 text-[#0A66C2] font-bold text-[10px] tabular-nums">
+                            {appCount} {appCount === 1 ? 'Application' : 'Applications'}
+                          </span>
+                        </div>
+                        <p className="text-[#666666] line-clamp-2">{opp.description}</p>
                         <p className="text-slate-500">
-                          {opp.locationType}
+                          {opp.employmentType || 'Internship'} • {opp.locationType}
+                          {opp.location ? ` (${opp.location})` : ''}
                           {opp.stipendOrSalary ? ` • ${opp.stipendOrSalary}` : ''}
                           {opp.deadline ? ` • Deadline: ${opp.deadline}` : ''}
                           {opp.createdAt ? ` • Submitted: ${new Date(opp.createdAt).toLocaleString()}` : ''}
                         </p>
+                        {safeExtHref && (
+                          <a
+                            href={safeExtHref}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-[#0A66C2] hover:underline font-semibold"
+                          >
+                            External URL: {safeExtHref} <ExternalLink className="w-3 h-3" />
+                          </a>
+                        )}
                       </div>
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span className={`px-2.5 py-0.5 rounded-full uppercase font-bold text-[10px] ${statusColor}`}>
                           {opp.approvalStatus}
                         </span>
@@ -1109,19 +1172,40 @@ export const AdminPortal: React.FC = () => {
                             onClick={() => handleModerateOpportunity(opp, 'approved')}
                             className="px-3 py-1.5 rounded-full bg-[#057642] hover:bg-[#045c34] disabled:opacity-50 text-white font-semibold cursor-pointer"
                           >
-                            {isBusy ? 'Saving...' : 'Approve'}
+                            {isBusy ? 'Saving...' : opp.approvalStatus === 'suspended' ? 'Reactivate' : 'Approve'}
                           </button>
                         )}
-                        {opp.approvalStatus !== 'rejected' && (
+                        {opp.approvalStatus === 'pending' && (
                           <button
                             type="button"
                             disabled={isBusy}
                             onClick={() => handleModerateOpportunity(opp, 'rejected')}
                             className="px-3 py-1.5 rounded-full bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white font-semibold cursor-pointer"
                           >
-                            {isBusy ? 'Saving...' : 'Reject'}
+                            Reject
                           </button>
                         )}
+                        {opp.approvalStatus === 'approved' && (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleModerateOpportunity(opp, 'suspended')}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white font-semibold cursor-pointer"
+                          >
+                            <Ban className="w-3 h-3" /> Suspend
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => {
+                            setDeleteTargetOpp(opp);
+                            setDeleteReasonInput('');
+                          }}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full border border-red-200 text-red-700 hover:bg-red-50 disabled:opacity-50 font-semibold cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" /> Remove
+                        </button>
                       </div>
                     </div>
                   );
@@ -1201,13 +1285,13 @@ export const AdminPortal: React.FC = () => {
                 </div>
               </div>
 
-              {selectedCompanyDetail.website && (
+              {getSafeExternalHref(selectedCompanyDetail.website) && (
                 <div>
                   <span className="text-slate-500 block mb-1">Website</span>
                   <a
-                    href={selectedCompanyDetail.website}
+                    href={getSafeExternalHref(selectedCompanyDetail.website)}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="text-[#0A66C2] hover:underline inline-flex items-center gap-1 break-all"
                   >
                     {selectedCompanyDetail.website} <ExternalLink className="w-3 h-3" />
@@ -1215,13 +1299,13 @@ export const AdminPortal: React.FC = () => {
                 </div>
               )}
 
-              {selectedCompanyDetail.verificationDocumentUrl && (
+              {getSafeExternalHref(selectedCompanyDetail.verificationDocumentUrl) && (
                 <div>
                   <span className="text-slate-500 block mb-1">Supporting Document / LinkedIn</span>
                   <a
-                    href={selectedCompanyDetail.verificationDocumentUrl}
+                    href={getSafeExternalHref(selectedCompanyDetail.verificationDocumentUrl)}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="text-[#0A66C2] hover:underline inline-flex items-center gap-1 break-all"
                   >
                     {selectedCompanyDetail.verificationDocumentUrl}{' '}
@@ -1338,6 +1422,60 @@ export const AdminPortal: React.FC = () => {
                   {verifyingCompanyId === rejectTargetCompany.id
                     ? 'Rejecting...'
                     : 'Confirm Rejection'}
+                </button>
+                </div>
+              </form>
+            </div>
+          </div>
+      )}
+
+      {/* Opportunity Delete Confirmation Modal */}
+      {deleteTargetOpp && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-[#E0DFDC] shadow-2xl w-full max-w-md overflow-hidden">
+            <div className="px-6 py-4 border-b border-[#E0DFDC] flex items-center justify-between bg-red-50">
+              <h3 className="font-bold text-sm text-red-900">
+                Remove Opportunity: {deleteTargetOpp.title}
+              </h3>
+              <button
+                type="button"
+                onClick={() => {
+                  setDeleteTargetOpp(null);
+                  setDeleteReasonInput('');
+                }}
+                className="p-1 rounded-lg text-red-700 hover:bg-red-100 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleConfirmDeleteOpportunity} className="p-6 space-y-4 text-xs">
+              <p className="text-[#666666]">
+                Removing this opportunity permanently deletes the listing from public discovery. Existing audit records will log this action.
+              </p>
+              <textarea
+                rows={3}
+                value={deleteReasonInput}
+                onChange={(e) => setDeleteReasonInput(e.target.value)}
+                placeholder="Optional audit reason (e.g. Duplicate posting, misleading terms, expired role)"
+                className="w-full px-3 py-2.5 rounded-xl border border-[#E0DFDC]"
+              />
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDeleteTargetOpp(null);
+                    setDeleteReasonInput('');
+                  }}
+                  className="px-4 py-2 rounded-full border border-[#E0DFDC] font-semibold text-slate-700 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={moderatingOppId === deleteTargetOpp.id}
+                  className="px-4 py-2 rounded-full bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white font-semibold cursor-pointer"
+                >
+                  {moderatingOppId === deleteTargetOpp.id ? 'Removing...' : 'Confirm Remove'}
                 </button>
               </div>
             </form>

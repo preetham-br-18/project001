@@ -25,6 +25,8 @@ import {
   ShortlistStatus,
   RecruitmentOpportunity,
   OpportunityApprovalStatus,
+  JobApplication,
+  JobApplicationStatus,
   CandidateProfileView,
   AdminUserRecord,
   AdminPermission,
@@ -43,6 +45,11 @@ import {
   validateOfferDraft,
   validateProductDraft
 } from '../utils/pricingUtils';
+import {
+  buildDeterministicApplicationId,
+  normalizeAndValidateExternalUrl,
+  normalizeResumeInput
+} from '../utils/urlValidation';
 
 export const FULL_ADMIN_PERMISSIONS: AdminPermission[] = [
   'manage_students',
@@ -1184,9 +1191,55 @@ class DataService {
             this.emitLocal(`opps_${payload.companyId}`, mergedComp);
           }
 
-          const approved = mergedAll.filter((o) => o.approvalStatus === 'approved');
+          const approved = mergedAll.filter((o) => o.approvalStatus === 'approved' && o.isActive !== false);
           this.setLocal('approved_opportunities', approved);
           this.emitLocal('approved_opportunities', approved);
+        }
+      });
+
+      es.addEventListener('opportunity_deleted', (evt) => {
+        const payload = parsePayload(evt as MessageEvent) as { id?: string; companyId?: string } | null;
+        if (payload?.id) {
+          const curAll = this.getLocal<RecruitmentOpportunity[]>('all_opportunities', []).filter(
+            (o) => o.id !== payload.id
+          );
+          this.setLocal('all_opportunities', curAll);
+          this.emitLocal('all_opportunities', curAll);
+
+          if (payload.companyId) {
+            const curComp = this.getLocal<RecruitmentOpportunity[]>(`opps_${payload.companyId}`, []).filter(
+              (o) => o.id !== payload.id
+            );
+            this.setLocal(`opps_${payload.companyId}`, curComp);
+            this.emitLocal(`opps_${payload.companyId}`, curComp);
+          }
+
+          const approved = curAll.filter((o) => o.approvalStatus === 'approved' && o.isActive !== false);
+          this.setLocal('approved_opportunities', approved);
+          this.emitLocal('approved_opportunities', approved);
+        }
+      });
+
+      es.addEventListener('application_updated', (evt) => {
+        const payload = parsePayload(evt as MessageEvent) as JobApplication | null;
+        if (payload?.id) {
+          const curAll = this.getLocal<JobApplication[]>('all_applications', []);
+          const mergedAll = this.mergeApplicationsList(curAll, [payload]);
+          this.setLocal('all_applications', mergedAll);
+          this.emitLocal('all_applications', mergedAll);
+
+          if (payload.studentId) {
+            const curStu = this.getLocal<JobApplication[]>(`apps_student_${payload.studentId}`, []);
+            const mergedStu = this.mergeApplicationsList(curStu, [payload]);
+            this.setLocal(`apps_student_${payload.studentId}`, mergedStu);
+            this.emitLocal(`apps_student_${payload.studentId}`, mergedStu);
+          }
+          if (payload.companyId) {
+            const curComp = this.getLocal<JobApplication[]>(`apps_company_${payload.companyId}`, []);
+            const mergedComp = this.mergeApplicationsList(curComp, [payload]);
+            this.setLocal(`apps_company_${payload.companyId}`, mergedComp);
+            this.emitLocal(`apps_company_${payload.companyId}`, mergedComp);
+          }
         }
       });
 
@@ -6345,7 +6398,7 @@ class DataService {
 
     const filtered = merged.filter((o) => {
       if (companyId && o.companyId !== companyId) return false;
-      if (approvedOnly && o.approvalStatus !== 'approved') return false;
+      if (approvedOnly && (o.approvalStatus !== 'approved' || o.isActive === false)) return false;
       return true;
     });
 
@@ -6353,7 +6406,7 @@ class DataService {
     if (!companyId && !approvedOnly) {
       this.setLocal(
         'approved_opportunities',
-        filtered.filter((o) => o.approvalStatus === 'approved')
+        filtered.filter((o) => o.approvalStatus === 'approved' && o.isActive !== false)
       );
     }
     return filtered;
@@ -6376,38 +6429,78 @@ class DataService {
       throw new Error('Company ID, job title, and role description are required.');
     }
 
+    let comp: CompanyProfile | null = null;
     if (!adminCaller) {
-      const comp = await this.getCompany(uid);
+      comp = await this.getCompany(uid);
       if (!comp || comp.verificationStatus !== 'approved') {
         throw new Error(
           'Your company must be verified and approved by an administrator before posting job opportunities.'
         );
       }
+    } else {
+      comp = await this.getCompany(targetCompanyId).catch(() => null);
     }
+
+    let validatedExternalUrl: string | undefined;
+    if (data.externalApplicationUrl && String(data.externalApplicationUrl).trim()) {
+      const check = normalizeAndValidateExternalUrl(data.externalApplicationUrl);
+      if (!check.valid) {
+        throw new Error(check.reason || 'External application URL must be a valid https:// or http:// link.');
+      }
+      validatedExternalUrl = check.normalizedUrl;
+    }
+
+    const toStringList = (items?: string[]): string[] =>
+      Array.isArray(items)
+        ? items.map((s) => String(s).trim()).filter(Boolean).slice(0, 30)
+        : [];
 
     const id = `opp_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
     const now = new Date().toISOString();
+    const companyLogo = String(data.companyLogoUrl || comp?.logoUrl || '').trim().slice(0, 2048);
+    const companyDesc = String(data.companyDescription || comp?.description || '').trim().slice(0, 4000);
+    const companyInd = String(data.companyIndustry || comp?.industry || '').trim().slice(0, 120);
+    const companyWeb = String(data.companyWebsite || comp?.website || '').trim().slice(0, 512);
+    const parsedPositions = Number(data.openPositions);
+
     const record: RecruitmentOpportunity = {
       id,
       companyId: targetCompanyId,
-      companyName: String(data.companyName || 'Corporate Partner').trim().slice(0, 200),
+      companyName: String(data.companyName || comp?.name || 'Corporate Partner').trim().slice(0, 200),
+      ...(companyLogo ? { companyLogoUrl: companyLogo } : {}),
+      companyVerified: Boolean(data.companyVerified ?? (comp ? comp.verificationStatus === 'approved' : true)),
+      ...(companyDesc ? { companyDescription: companyDesc } : {}),
+      ...(companyInd ? { companyIndustry: companyInd } : {}),
+      ...(companyWeb ? { companyWebsite: companyWeb } : {}),
       title,
       ...(data.domainId ? { domainId: String(data.domainId).trim().slice(0, 128) } : {}),
       ...(data.domainName ? { domainName: String(data.domainName).trim().slice(0, 160) } : {}),
-      requiredSkills: Array.isArray(data.requiredSkills)
-        ? data.requiredSkills.map((s) => String(s).trim()).filter(Boolean).slice(0, 30)
-        : [],
+      employmentType: data.employmentType || 'Internship',
+      requiredSkills: toStringList(data.requiredSkills),
+      responsibilities: toStringList(data.responsibilities),
+      qualifications: toStringList(data.qualifications),
       description,
       locationType: data.locationType || 'Remote',
       ...(data.location ? { location: String(data.location).trim().slice(0, 160) } : {}),
       ...(data.stipendOrSalary
         ? { stipendOrSalary: String(data.stipendOrSalary).trim().slice(0, 120) }
         : {}),
+      ...(data.duration ? { duration: String(data.duration).trim().slice(0, 120) } : {}),
+      ...(data.workingHours ? { workingHours: String(data.workingHours).trim().slice(0, 120) } : {}),
+      ...(data.selectionProcess ? { selectionProcess: String(data.selectionProcess).trim().slice(0, 1500) } : {}),
+      ...(Number.isFinite(parsedPositions) && parsedPositions >= 1
+        ? { openPositions: Math.min(10000, Math.floor(parsedPositions)) }
+        : {}),
+      applicationMethod: validatedExternalUrl
+        ? (data.applicationMethod === 'external' ? 'external' : 'both')
+        : 'internal',
+      ...(validatedExternalUrl ? { externalApplicationUrl: validatedExternalUrl } : {}),
       deadline:
         String(data.deadline || '').trim() ||
         new Date(Date.now() + 30 * 86400000).toISOString().split('T')[0],
       // Strictly force pending moderation status; verified companies cannot self-approve
       approvalStatus: 'pending',
+      isActive: true,
       createdAt: now,
       updatedAt: now,
     };
@@ -6467,7 +6560,6 @@ class DataService {
       serverErrMsg = srvErr?.message || 'Unable to reach server API';
     }
 
-    // Never swallow a Firestore failure unless Cloud Firestore is explicitly disabled and backend saved cleanly
     const fsClassified = lastFsErr ? classifyFirestoreError(lastFsErr) : null;
     if (fsAuthed && !savedInFirestore) {
       if (fsClassified?.code !== 'service-disabled' || !serverOpp) {
@@ -6510,13 +6602,128 @@ class DataService {
     return finalRecord;
   }
 
+  public async updateOpportunity(
+    id: string,
+    updates: Partial<Omit<RecruitmentOpportunity, 'id' | 'companyId' | 'approvalStatus' | 'createdAt'>>
+  ): Promise<RecruitmentOpportunity> {
+    if (!id) throw new Error('Opportunity ID is required.');
+    const uid = auth?.currentUser?.uid;
+    if (!uid) throw new Error('Authentication required.');
+
+    let validatedExternalUrl: string | undefined;
+    if (updates.externalApplicationUrl !== undefined) {
+      const rawUrl = String(updates.externalApplicationUrl || '').trim();
+      if (rawUrl) {
+        const check = normalizeAndValidateExternalUrl(rawUrl);
+        if (!check.valid) throw new Error(check.reason || 'Invalid external application URL.');
+        validatedExternalUrl = check.normalizedUrl;
+      } else {
+        validatedExternalUrl = '';
+      }
+    }
+
+    const fsAuthed = await canQueryFirestoreWithAuth();
+    let existing = this.getLocal<RecruitmentOpportunity[]>('all_opportunities', []).find((o) => o.id === id);
+    if (!existing && fsAuthed) {
+      const snap = await withTimeout(getDoc(doc(db, 'opportunities', id)), 5000).catch(() => null);
+      if (snap?.exists()) {
+        existing = { ...(snap.data() as RecruitmentOpportunity), id: snap.id };
+      }
+    }
+    if (!existing) throw new Error('Opportunity not found.');
+
+    const now = new Date().toISOString();
+    const patchPayload: Record<string, any> = {
+      updatedAt: now,
+    };
+    const copyIfDefined = (key: string, val: any) => {
+      if (val !== undefined) patchPayload[key] = val;
+    };
+    copyIfDefined('title', updates.title ? String(updates.title).trim().slice(0, 200) : undefined);
+    copyIfDefined('description', updates.description ? String(updates.description).trim().slice(0, 5000) : undefined);
+    copyIfDefined('locationType', updates.locationType);
+    copyIfDefined('location', updates.location !== undefined ? String(updates.location).trim().slice(0, 160) : undefined);
+    copyIfDefined('stipendOrSalary', updates.stipendOrSalary !== undefined ? String(updates.stipendOrSalary).trim().slice(0, 120) : undefined);
+    copyIfDefined('employmentType', updates.employmentType);
+    copyIfDefined('duration', updates.duration !== undefined ? String(updates.duration).trim().slice(0, 120) : undefined);
+    copyIfDefined('workingHours', updates.workingHours !== undefined ? String(updates.workingHours).trim().slice(0, 120) : undefined);
+    copyIfDefined('selectionProcess', updates.selectionProcess !== undefined ? String(updates.selectionProcess).trim().slice(0, 1500) : undefined);
+    copyIfDefined('deadline', updates.deadline ? String(updates.deadline).trim().slice(0, 64) : undefined);
+    if (updates.openPositions !== undefined) {
+      const n = Number(updates.openPositions);
+      if (Number.isFinite(n) && n >= 1) {
+        patchPayload.openPositions = Math.min(10000, Math.floor(n));
+      }
+    }
+    if (Array.isArray(updates.requiredSkills)) {
+      patchPayload.requiredSkills = updates.requiredSkills.map((s) => String(s).trim()).filter(Boolean).slice(0, 30);
+    }
+    if (Array.isArray(updates.responsibilities)) {
+      patchPayload.responsibilities = updates.responsibilities.map((s) => String(s).trim()).filter(Boolean).slice(0, 30);
+    }
+    if (Array.isArray(updates.qualifications)) {
+      patchPayload.qualifications = updates.qualifications.map((s) => String(s).trim()).filter(Boolean).slice(0, 30);
+    }
+    if (validatedExternalUrl !== undefined) {
+      patchPayload.externalApplicationUrl = validatedExternalUrl;
+      patchPayload.applicationMethod = validatedExternalUrl
+        ? (updates.applicationMethod === 'external' ? 'external' : 'both')
+        : 'internal';
+    } else if (updates.applicationMethod) {
+      patchPayload.applicationMethod = updates.applicationMethod;
+    }
+
+    if (fsAuthed) {
+      await withTimeout(updateDoc(doc(db, 'opportunities', id), cleanFirestoreData(patchPayload)), 6000);
+    }
+
+    try {
+      const headers = await this.getAuthHeaders();
+      await fetchWithTimeout(
+        `/api/opportunities/${encodeURIComponent(id)}`,
+        {
+          method: 'PUT',
+          headers,
+          body: JSON.stringify(patchPayload),
+        },
+        4000
+      );
+    } catch {}
+
+    const updated: RecruitmentOpportunity = {
+      ...existing,
+      ...patchPayload,
+      id,
+      approvalStatus: existing.approvalStatus,
+    };
+
+    const allList = this.mergeOpportunitiesList(this.getLocal<RecruitmentOpportunity[]>('all_opportunities', []), [updated]);
+    this.setLocal('all_opportunities', allList);
+    this.emit('all_opportunities', allList);
+
+    if (updated.companyId) {
+      const compList = this.mergeOpportunitiesList(
+        this.getLocal<RecruitmentOpportunity[]>(`opps_${updated.companyId}`, []),
+        [updated]
+      );
+      this.setLocal(`opps_${updated.companyId}`, compList);
+      this.emit(`opps_${updated.companyId}`, compList);
+    }
+
+    const approved = allList.filter((o) => o.approvalStatus === 'approved' && o.isActive !== false);
+    this.setLocal('approved_opportunities', approved);
+    this.emit('approved_opportunities', approved);
+
+    return updated;
+  }
+
   public async reviewOpportunity(
     id: string,
     status: OpportunityApprovalStatus,
     adminNotes?: string,
     reviewerName?: string
   ): Promise<RecruitmentOpportunity> {
-    if (!id || !['pending', 'approved', 'rejected'].includes(status)) {
+    if (!id || !['pending', 'approved', 'rejected', 'suspended'].includes(status)) {
       throw new Error('Valid opportunity ID and moderation status are required.');
     }
 
@@ -6554,6 +6761,7 @@ class DataService {
       ...target,
       id,
       approvalStatus: status,
+      isActive: status === 'approved',
       ...(cleanNotes ? { adminNotes: cleanNotes } : {}),
       reviewedBy: resolvedReviewer.slice(0, 150),
       ...(adminUid ? { reviewedByUid: adminUid.slice(0, 128) } : {}),
@@ -6576,6 +6784,7 @@ class DataService {
             doc(db, 'opportunities', id),
             cleanFirestoreData({
               approvalStatus: status,
+              isActive: status === 'approved',
               ...(cleanNotes !== undefined ? { adminNotes: cleanNotes || null } : {}),
               reviewedBy: updated.reviewedBy,
               reviewedByUid: updated.reviewedByUid,
@@ -6671,7 +6880,7 @@ class DataService {
     this.setLocal('all_opportunities', all);
     this.emit('all_opportunities', all);
 
-    const approved = all.filter((o) => o.approvalStatus === 'approved');
+    const approved = all.filter((o) => o.approvalStatus === 'approved' && o.isActive !== false);
     this.setLocal('approved_opportunities', approved);
     this.emit('approved_opportunities', approved);
 
@@ -6688,12 +6897,18 @@ class DataService {
         title:
           status === 'approved'
             ? 'Job Opportunity Approved'
+            : status === 'suspended'
+            ? 'Job Opportunity Suspended'
             : status === 'rejected'
             ? 'Job Opportunity Rejected'
             : 'Job Opportunity Status Updated',
         message:
           status === 'approved'
             ? `Your job posting "${finalUpdated.title}" is now approved and live for students.`
+            : status === 'suspended'
+            ? `Your job posting "${finalUpdated.title}" was suspended by an administrator.${
+                cleanNotes ? ` Notes: ${cleanNotes}` : ''
+              }`
             : status === 'rejected'
             ? `Your job posting "${finalUpdated.title}" was not approved.${
                 cleanNotes ? ` Notes: ${cleanNotes}` : ''
@@ -6704,6 +6919,59 @@ class DataService {
     }
 
     return finalUpdated;
+  }
+
+  public async deleteOpportunity(id: string, reason?: string): Promise<void> {
+    if (!id) throw new Error('Opportunity ID is required.');
+    const adminUid = auth?.currentUser?.uid || '';
+    const fsAuthed = await canQueryFirestoreWithAuth();
+    const target = this.getLocal<RecruitmentOpportunity[]>('all_opportunities', []).find((o) => o.id === id);
+
+    if (fsAuthed) {
+      await withTimeout(deleteDoc(doc(db, 'opportunities', id)), 6000);
+      if (adminUid) {
+        const logId = `audit_opp_del_${Date.now()}`;
+        await withTimeout(
+          setDoc(
+            doc(db, 'auditLogs', logId),
+            cleanFirestoreData({
+              id: logId,
+              adminId: adminUid,
+              adminEmail: auth?.currentUser?.email || '',
+              action: 'ADMIN_OPPORTUNITY_DELETED',
+              targetType: 'OPPORTUNITY',
+              targetId: id,
+              reason: reason || `Removed opportunity ${target?.title || id}`,
+              timestamp: new Date().toISOString(),
+            })
+          ),
+          4000
+        ).catch(() => {});
+      }
+    }
+
+    try {
+      const headers = await this.getAuthHeaders();
+      await fetchWithTimeout(
+        `/api/admin/opportunities/${encodeURIComponent(id)}`,
+        { method: 'DELETE', headers },
+        5000
+      );
+    } catch {}
+
+    const nextAll = this.getLocal<RecruitmentOpportunity[]>('all_opportunities', []).filter((o) => o.id !== id);
+    this.setLocal('all_opportunities', nextAll);
+    this.emit('all_opportunities', nextAll);
+
+    if (target?.companyId) {
+      const nextComp = this.getLocal<RecruitmentOpportunity[]>(`opps_${target.companyId}`, []).filter((o) => o.id !== id);
+      this.setLocal(`opps_${target.companyId}`, nextComp);
+      this.emit(`opps_${target.companyId}`, nextComp);
+    }
+
+    const approved = nextAll.filter((o) => o.approvalStatus === 'approved' && o.isActive !== false);
+    this.setLocal('approved_opportunities', approved);
+    this.emit('approved_opportunities', approved);
   }
 
   public subscribeOpportunities(
@@ -6733,7 +7001,7 @@ class DataService {
     const filterList = (list: RecruitmentOpportunity[]) =>
       (list || []).filter((o) => {
         if (companyId && o.companyId !== companyId) return false;
-        if (approvedOnly && o.approvalStatus !== 'approved') return false;
+        if (approvedOnly && (o.approvalStatus !== 'approved' || o.isActive === false)) return false;
         return true;
       });
 
@@ -6804,7 +7072,7 @@ class DataService {
         if (!companyId && !approvedOnly) {
           this.setLocal(
             'approved_opportunities',
-            merged.filter((o) => o.approvalStatus === 'approved')
+            merged.filter((o) => o.approvalStatus === 'approved' && o.isActive !== false)
           );
         }
         callback(merged);
@@ -6839,6 +7107,706 @@ class DataService {
       unsubScoped();
       unsubFs();
     };
+  }
+
+  // =========================================================================
+  // JOB APPLICATIONS (Firestore collection: applications/{applicationId})
+  // =========================================================================
+  private mergeApplicationsList(
+    existing: JobApplication[],
+    incoming: JobApplication[]
+  ): JobApplication[] {
+    const map = new Map<string, JobApplication>();
+    for (const item of existing || []) {
+      if (item?.id) map.set(item.id, item);
+    }
+    for (const item of incoming || []) {
+      if (!item?.id) continue;
+      const prev = map.get(item.id);
+      if (!prev) {
+        map.set(item.id, item);
+        continue;
+      }
+      const prevTime = Date.parse(prev.updatedAt || prev.appliedAt || '') || 0;
+      const itemTime = Date.parse(item.updatedAt || item.appliedAt || '') || 0;
+      map.set(item.id, itemTime >= prevTime ? { ...prev, ...item } : { ...item, ...prev });
+    }
+    return Array.from(map.values()).sort(
+      (a, b) =>
+        (Date.parse(b.appliedAt || b.updatedAt || '') || 0) -
+        (Date.parse(a.appliedAt || a.updatedAt || '') || 0)
+    );
+  }
+
+  public async checkExistingApplication(
+    opportunityId: string,
+    studentId: string
+  ): Promise<JobApplication | null> {
+    if (!opportunityId || !studentId) return null;
+    const appId = buildDeterministicApplicationId(opportunityId, studentId);
+
+    const localMatch = this.getLocal<JobApplication[]>(`apps_student_${studentId}`, []).find(
+      (a) => a.id === appId || (a.opportunityId === opportunityId && a.studentId === studentId)
+    );
+    if (localMatch) return localMatch;
+
+    if (await canQueryFirestoreWithAuth()) {
+      try {
+        const snap = await withTimeout(getDoc(doc(db, 'applications', appId)), 4500);
+        if (snap.exists()) {
+          return { ...(snap.data() as JobApplication), id: snap.id };
+        }
+      } catch {}
+    }
+
+    try {
+      const headers = await this.getAuthHeaders();
+      const res = await fetchWithTimeout(
+        `/api/applications?opportunityId=${encodeURIComponent(opportunityId)}`,
+        { headers },
+        4000
+      );
+      if (res.ok) {
+        const data = await res.json();
+        const found = Array.isArray(data?.applications)
+          ? (data.applications as JobApplication[]).find(
+              (a) => a.opportunityId === opportunityId && a.studentId === studentId
+            )
+          : undefined;
+        if (found) return found;
+      }
+    } catch {}
+
+    return null;
+  }
+
+  public async getApplications(options?: {
+    studentId?: string;
+    companyId?: string;
+    opportunityId?: string;
+    forceAdmin?: boolean;
+    onFirestoreError?: (err: Error) => void;
+  }): Promise<JobApplication[]> {
+    const { studentId, companyId, opportunityId, forceAdmin = false, onFirestoreError } = options || {};
+    const adminCaller = forceAdmin || isAuthorizedAdmin(auth?.currentUser?.uid, auth?.currentUser?.email);
+    const cacheKey = studentId
+      ? `apps_student_${studentId}`
+      : companyId
+      ? `apps_company_${companyId}`
+      : 'all_applications';
+
+    let merged = this.getLocal<JobApplication[]>(cacheKey, []);
+
+    try {
+      const q = new URLSearchParams();
+      if (studentId) q.set('studentId', studentId);
+      if (companyId) q.set('companyId', companyId);
+      if (opportunityId) q.set('opportunityId', opportunityId);
+      const headers = await this.getAuthHeaders();
+      const res = await fetchWithTimeout(`/api/applications?${q.toString()}`, { headers }, 4500);
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data?.applications)) {
+          merged = this.mergeApplicationsList(merged, data.applications as JobApplication[]);
+        }
+      }
+    } catch {}
+
+    try {
+      if (await canQueryFirestoreWithAuth()) {
+        const fsQuery = studentId
+          ? query(collection(db, 'applications'), where('studentId', '==', studentId))
+          : companyId
+          ? query(collection(db, 'applications'), where('companyId', '==', companyId))
+          : adminCaller
+          ? collection(db, 'applications')
+          : auth?.currentUser?.uid
+          ? query(collection(db, 'applications'), where('studentId', '==', auth.currentUser.uid))
+          : null;
+
+        if (fsQuery) {
+          logDbDiagnostic('info', 'Query started', {
+            operation: 'getApplications',
+            path: 'applications',
+            extra: { studentId: studentId || null, companyId: companyId || null, adminCaller },
+          });
+          const snap = await withTimeout(getDocs(fsQuery), 6000);
+          const fsList: JobApplication[] = [];
+          snap.forEach((d) => {
+            const item = d.data() as JobApplication;
+            if (item) fsList.push({ ...item, id: item.id || d.id });
+          });
+          merged = this.mergeApplicationsList(merged, fsList);
+          logDbDiagnostic('info', 'Query completed', {
+            operation: 'getApplications',
+            path: 'applications',
+            extra: { count: fsList.length },
+          });
+        }
+      }
+    } catch (err: any) {
+      const classified = classifyFirestoreError(err);
+      logDbDiagnostic('error', 'Error', {
+        operation: 'getApplications',
+        path: 'applications',
+        errorCode: classified.code,
+        errorMessage: classified.message,
+      });
+      if (onFirestoreError && classified.code !== 'service-disabled') {
+        onFirestoreError(
+          new Error(`Firestore applications read (${classified.code}): ${classified.message}`)
+        );
+      }
+    }
+
+    const filtered = merged.filter((a) => {
+      if (studentId && a.studentId !== studentId) return false;
+      if (companyId && a.companyId !== companyId) return false;
+      if (opportunityId && a.opportunityId !== opportunityId) return false;
+      return true;
+    });
+
+    this.setLocal(cacheKey, filtered);
+    return filtered;
+  }
+
+  public subscribeApplications(
+    callback: (apps: JobApplication[]) => void,
+    options?: {
+      studentId?: string;
+      companyId?: string;
+      opportunityId?: string;
+      forceAdmin?: boolean;
+      onError?: (err: Error) => void;
+    }
+  ): () => void {
+    this.ensureLiveEvents();
+    const { studentId, companyId, opportunityId, forceAdmin = false, onError } = options || {};
+    const adminCaller = forceAdmin || isAuthorizedAdmin(auth?.currentUser?.uid, auth?.currentUser?.email);
+    const cacheKey = studentId
+      ? `apps_student_${studentId}`
+      : companyId
+      ? `apps_company_${companyId}`
+      : 'all_applications';
+
+    const filterList = (list: JobApplication[]) =>
+      (list || []).filter((a) => {
+        if (studentId && a.studentId !== studentId) return false;
+        if (companyId && a.companyId !== companyId) return false;
+        if (opportunityId && a.opportunityId !== opportunityId) return false;
+        return true;
+      });
+
+    const cached = this.getLocal<JobApplication[]>(cacheKey, []);
+    if (cached.length > 0) {
+      callback(filterList(cached));
+    }
+
+    let disposed = false;
+    this.getApplications({
+      studentId,
+      companyId,
+      opportunityId,
+      forceAdmin,
+      onFirestoreError: (err) => {
+        if (!disposed && onError) onError(err);
+      },
+    })
+      .then((list) => {
+        if (!disposed) callback(list);
+      })
+      .catch((err) => {
+        if (!disposed && onError) onError(err);
+      });
+
+    const unsubScoped = this.on(cacheKey, (list) => {
+      if (!disposed) callback(filterList(list));
+    });
+    const unsubAll =
+      cacheKey !== 'all_applications'
+        ? this.on('all_applications', (list) => {
+            if (!disposed) callback(filterList(list));
+          })
+        : () => {};
+
+    const sharedKey = studentId
+      ? `applications_student:${studentId}`
+      : companyId
+      ? `applications_company:${companyId}`
+      : adminCaller
+      ? 'applications_all_admin'
+      : `applications_student:${auth?.currentUser?.uid || 'none'}`;
+
+    const unsubFs = this.subscribeSharedFirestore(
+      sharedKey,
+      () => {
+        if (studentId) {
+          return query(collection(db, 'applications'), where('studentId', '==', studentId));
+        }
+        if (companyId) {
+          return query(collection(db, 'applications'), where('companyId', '==', companyId));
+        }
+        if (adminCaller) {
+          return collection(db, 'applications');
+        }
+        if (auth?.currentUser?.uid) {
+          return query(collection(db, 'applications'), where('studentId', '==', auth.currentUser.uid));
+        }
+        return null;
+      },
+      (snap) => {
+        if (disposed) return;
+        const fsApps: JobApplication[] = [];
+        snap.forEach((d: any) => {
+          const item = d.data() as JobApplication;
+          if (item) fsApps.push({ ...item, id: item.id || d.id });
+        });
+        const prev = this.getLocal<JobApplication[]>(cacheKey, []);
+        const merged = filterList(this.mergeApplicationsList(prev, fsApps));
+        this.setLocal(cacheKey, merged);
+        callback(merged);
+
+        if (fsApps.length > 0 && (adminCaller || studentId || companyId)) {
+          this.getAuthHeaders()
+            .then((headers) =>
+              fetch('/api/applications/sync', {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({ applications: fsApps }),
+              })
+            )
+            .catch(() => {});
+        }
+      },
+      (err) => {
+        if (!disposed && onError) {
+          const classified = classifyFirestoreError(err);
+          onError(
+            new Error(`Firestore applications listener (${classified.code}): ${classified.message}`)
+          );
+        }
+      }
+    );
+
+    return () => {
+      disposed = true;
+      unsubScoped();
+      unsubAll();
+      unsubFs();
+    };
+  }
+
+  public async submitJobApplication(input: {
+    opportunity: RecruitmentOpportunity;
+    student: UserProfile;
+    studentPhone?: string;
+    resumeUrl?: string;
+    resumeFileName?: string;
+    portfolioUrl?: string;
+    githubProfileUrl?: string;
+    linkedinProfileUrl?: string;
+    coverMessage: string;
+    progress?: number;
+  }): Promise<JobApplication> {
+    const uid = auth?.currentUser?.uid;
+    if (!uid || uid !== input.student.uid) {
+      throw new Error('You must be signed in with your VirIntern student account to apply.');
+    }
+
+    const opp = input.opportunity;
+    if (!opp?.id || opp.approvalStatus !== 'approved' || opp.isActive === false) {
+      throw new Error('This opportunity is not currently accepting applications.');
+    }
+
+    const coverMessage = String(input.coverMessage || '').trim().slice(0, 4000);
+    if (!coverMessage) {
+      throw new Error('Please include a short cover message explaining your interest and background.');
+    }
+
+    let normalizedResumeUrl: string | undefined;
+    if (input.resumeUrl && String(input.resumeUrl).trim()) {
+      const check = normalizeResumeInput(input.resumeUrl);
+      if (!check.valid) {
+        throw new Error(check.reason || 'Invalid resume link or file.');
+      }
+      normalizedResumeUrl = check.normalizedUrl;
+    }
+
+    let normalizedPortfolioUrl: string | undefined;
+    if (input.portfolioUrl && String(input.portfolioUrl).trim()) {
+      const check = normalizeAndValidateExternalUrl(input.portfolioUrl);
+      if (!check.valid) {
+        throw new Error(check.reason || 'Invalid portfolio URL.');
+      }
+      normalizedPortfolioUrl = check.normalizedUrl;
+    }
+
+    const appId = buildDeterministicApplicationId(opp.id, uid);
+    const existing = await this.checkExistingApplication(opp.id, uid);
+    if (existing) {
+      throw new Error('You have already applied to this opportunity. Check My Applications for updates.');
+    }
+
+    const now = new Date().toISOString();
+    const record: JobApplication = {
+      id: appId,
+      opportunityId: opp.id,
+      opportunityTitle: String(opp.title).trim().slice(0, 200),
+      companyId: String(opp.companyId).trim(),
+      companyName: String(opp.companyName).trim().slice(0, 200),
+      studentId: uid,
+      studentName: String(input.student.name || 'Student').trim().slice(0, 150),
+      studentEmail: String(input.student.email || auth?.currentUser?.email || '').trim().slice(0, 254),
+      ...(input.studentPhone ? { studentPhone: String(input.studentPhone).trim().slice(0, 32) } : {}),
+      ...(input.student.selectedDomain
+        ? { studentDomain: String(input.student.selectedDomain).trim().slice(0, 160) }
+        : {}),
+      ...(Array.isArray(input.student.skills)
+        ? { studentSkills: input.student.skills.map((s) => String(s).trim()).filter(Boolean).slice(0, 30) }
+        : {}),
+      ...(input.student.bio ? { studentBio: String(input.student.bio).trim().slice(0, 2000) } : {}),
+      ...(input.student.internshipStatus ? { internshipStatus: input.student.internshipStatus } : {}),
+      ...(Number.isFinite(Number(input.progress ?? input.student.progress))
+        ? { progress: Math.max(0, Math.min(100, Number(input.progress ?? input.student.progress))) }
+        : {}),
+      ...(normalizedResumeUrl ? { resumeUrl: normalizedResumeUrl } : {}),
+      ...(input.resumeFileName ? { resumeFileName: String(input.resumeFileName).trim().slice(0, 255) } : {}),
+      ...(normalizedPortfolioUrl ? { portfolioUrl: normalizedPortfolioUrl } : {}),
+      ...(input.githubProfileUrl || input.student.githubProfileUrl
+        ? {
+            githubProfileUrl: String(input.githubProfileUrl || input.student.githubProfileUrl)
+              .trim()
+              .slice(0, 512),
+          }
+        : {}),
+      ...(input.linkedinProfileUrl || input.student.linkedinProfileUrl
+        ? {
+            linkedinProfileUrl: String(input.linkedinProfileUrl || input.student.linkedinProfileUrl)
+              .trim()
+              .slice(0, 512),
+          }
+        : {}),
+      coverMessage,
+      status: 'Applied',
+      appliedAt: now,
+      updatedAt: now,
+    };
+
+    const fsAuthed = await canQueryFirestoreWithAuth();
+    let savedInFirestore = false;
+    let lastFsErr: any = null;
+
+    if (fsAuthed) {
+      try {
+        logDbDiagnostic('info', 'Write started', {
+          operation: 'submitJobApplication',
+          path: `applications/${appId}`,
+          uid,
+        });
+        await withTimeout(setDoc(doc(db, 'applications', appId), cleanFirestoreData(record)), 6500);
+        savedInFirestore = true;
+        logDbDiagnostic('info', 'Write acknowledged', {
+          operation: 'submitJobApplication',
+          path: `applications/${appId}`,
+          uid,
+        });
+      } catch (fsErr: any) {
+        lastFsErr = fsErr;
+        const classified = classifyFirestoreError(fsErr);
+        logDbDiagnostic('error', 'Error', {
+          operation: 'submitJobApplication',
+          path: `applications/${appId}`,
+          uid,
+          errorCode: classified.code,
+          errorMessage: classified.message,
+        });
+      }
+    }
+
+    let serverSaved: JobApplication | null = null;
+    let serverErrMsg = '';
+    try {
+      const headers = await this.getAuthHeaders();
+      const res = await fetchWithTimeout(
+        '/api/applications',
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            ...record,
+            opportunitySnapshot: opp,
+          }),
+        },
+        5000
+      );
+      if (res.ok) {
+        const d = await res.json().catch(() => ({}));
+        if (d?.application) serverSaved = d.application as JobApplication;
+      } else {
+        const errData = await res.json().catch(() => ({}));
+        serverErrMsg = errData?.error || `Server error (${res.status})`;
+        if (res.status === 409) {
+          throw new Error(errData?.error || 'You have already applied to this opportunity.');
+        }
+      }
+    } catch (srvErr: any) {
+      if (String(srvErr?.message || '').toLowerCase().includes('already applied')) {
+        throw srvErr;
+      }
+      serverErrMsg = srvErr?.message || 'Unable to sync application with backend.';
+    }
+
+    const fsClassified = lastFsErr ? classifyFirestoreError(lastFsErr) : null;
+    if (fsAuthed && !savedInFirestore) {
+      if (fsClassified?.code !== 'service-disabled' || !serverSaved) {
+        throw new Error(
+          fsClassified?.code === 'permission-denied'
+            ? 'Application blocked by security rules: either you already applied or this posting is no longer active.'
+            : `Unable to submit application (${fsClassified?.code || 'unknown'}): ${
+                fsClassified?.message || serverErrMsg || 'Write failed'
+              }`
+        );
+      }
+    }
+
+    if (!savedInFirestore && !serverSaved) {
+      throw new Error(serverErrMsg || 'Unable to submit job application.');
+    }
+
+    const finalRecord = serverSaved || record;
+
+    // Persist resumeUrl to student's profile if provided and non-data-uri
+    if (normalizedResumeUrl && normalizedResumeUrl.startsWith('http') && input.student.resumeUrl !== normalizedResumeUrl) {
+      this.saveUser({
+        ...input.student,
+        resumeUrl: normalizedResumeUrl,
+        updatedAt: now,
+      }).catch(() => {});
+    }
+
+    const stuList = this.mergeApplicationsList(
+      this.getLocal<JobApplication[]>(`apps_student_${uid}`, []),
+      [finalRecord]
+    );
+    this.setLocal(`apps_student_${uid}`, stuList);
+    this.emit(`apps_student_${uid}`, stuList);
+
+    const compList = this.mergeApplicationsList(
+      this.getLocal<JobApplication[]>(`apps_company_${opp.companyId}`, []),
+      [finalRecord]
+    );
+    this.setLocal(`apps_company_${opp.companyId}`, compList);
+    this.emit(`apps_company_${opp.companyId}`, compList);
+
+    const allList = this.mergeApplicationsList(
+      this.getLocal<JobApplication[]>('all_applications', []),
+      [finalRecord]
+    );
+    this.setLocal('all_applications', allList);
+    this.emit('all_applications', allList);
+
+    await this.addNotification({
+      userId: uid,
+      title: 'Application Submitted',
+      message: `Your application for "${opp.title}" at ${opp.companyName} has been submitted.`,
+      type: 'application_submitted',
+    }).catch(() => {});
+
+    return finalRecord;
+  }
+
+  public async updateApplicationStatus(
+    applicationId: string,
+    status: JobApplicationStatus,
+    options?: {
+      companyNotes?: string;
+      interviewDetails?: string;
+      interviewScheduledAt?: string;
+      reviewerName?: string;
+    }
+  ): Promise<JobApplication> {
+    if (
+      !applicationId ||
+      !['Applied', 'Under Review', 'Shortlisted', 'Interview Scheduled', 'Selected', 'Rejected'].includes(status)
+    ) {
+      throw new Error('Valid application ID and status are required.');
+    }
+
+    const reviewerUid = auth?.currentUser?.uid || '';
+    const resolvedReviewer =
+      options?.reviewerName || auth?.currentUser?.displayName || auth?.currentUser?.email || 'Hiring Team';
+
+    let target: JobApplication | undefined =
+      this.getLocal<JobApplication[]>('all_applications', []).find((a) => a.id === applicationId) ||
+      this.getLocal<JobApplication[]>(`apps_company_${reviewerUid}`, []).find((a) => a.id === applicationId);
+
+    const fsAuthed = await canQueryFirestoreWithAuth();
+    if (!target && fsAuthed) {
+      try {
+        const snap = await withTimeout(getDoc(doc(db, 'applications', applicationId)), 5000);
+        if (snap.exists()) {
+          target = { ...(snap.data() as JobApplication), id: snap.id };
+        }
+      } catch {}
+    }
+
+    if (!target) {
+      throw new Error('Application record not found.');
+    }
+
+    const now = new Date().toISOString();
+    const cleanNotes =
+      options?.companyNotes !== undefined
+        ? String(options.companyNotes).trim().slice(0, 2000)
+        : target.companyNotes;
+    const cleanInterviewDetails =
+      options?.interviewDetails !== undefined
+        ? String(options.interviewDetails).trim().slice(0, 2000)
+        : target.interviewDetails;
+    const cleanInterviewScheduledAt =
+      options?.interviewScheduledAt !== undefined
+        ? String(options.interviewScheduledAt).trim().slice(0, 64)
+        : target.interviewScheduledAt;
+
+    const updated: JobApplication = {
+      ...target,
+      id: applicationId,
+      status,
+      ...(cleanNotes ? { companyNotes: cleanNotes } : {}),
+      ...(cleanInterviewDetails ? { interviewDetails: cleanInterviewDetails } : {}),
+      ...(cleanInterviewScheduledAt ? { interviewScheduledAt: cleanInterviewScheduledAt } : {}),
+      reviewedBy: resolvedReviewer.slice(0, 150),
+      ...(reviewerUid ? { reviewedByUid: reviewerUid.slice(0, 128) } : {}),
+      reviewedAt: now,
+      updatedAt: now,
+    };
+
+    let savedInFirestore = false;
+    let lastFsErr: any = null;
+    if (fsAuthed) {
+      try {
+        logDbDiagnostic('info', 'Write started', {
+          operation: 'updateApplicationStatus',
+          path: `applications/${applicationId}`,
+          uid: reviewerUid,
+          extra: { status },
+        });
+        await withTimeout(
+          updateDoc(
+            doc(db, 'applications', applicationId),
+            cleanFirestoreData({
+              status,
+              ...(cleanNotes ? { companyNotes: cleanNotes } : {}),
+              ...(cleanInterviewDetails ? { interviewDetails: cleanInterviewDetails } : {}),
+              ...(cleanInterviewScheduledAt ? { interviewScheduledAt: cleanInterviewScheduledAt } : {}),
+              reviewedBy: updated.reviewedBy,
+              reviewedByUid: updated.reviewedByUid,
+              reviewedAt: now,
+              updatedAt: now,
+            })
+          ),
+          6000
+        );
+        savedInFirestore = true;
+        logDbDiagnostic('info', 'Write acknowledged', {
+          operation: 'updateApplicationStatus',
+          path: `applications/${applicationId}`,
+          uid: reviewerUid,
+        });
+      } catch (fsErr: any) {
+        lastFsErr = fsErr;
+        const classified = classifyFirestoreError(fsErr);
+        logDbDiagnostic('error', 'Error', {
+          operation: 'updateApplicationStatus',
+          path: `applications/${applicationId}`,
+          uid: reviewerUid,
+          errorCode: classified.code,
+          errorMessage: classified.message,
+        });
+      }
+    }
+
+    let serverSaved: JobApplication | null = null;
+    try {
+      const headers = await this.getAuthHeaders();
+      const res = await fetchWithTimeout(
+        `/api/applications/${encodeURIComponent(applicationId)}/status`,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            status,
+            companyNotes: cleanNotes,
+            interviewDetails: cleanInterviewDetails,
+            interviewScheduledAt: cleanInterviewScheduledAt,
+            reviewerName: resolvedReviewer,
+            applicationSnapshot: updated,
+          }),
+        },
+        5000
+      );
+      if (res.ok) {
+        const d = await res.json().catch(() => ({}));
+        if (d?.application) serverSaved = d.application as JobApplication;
+      }
+    } catch {}
+
+    const fsClassified = lastFsErr ? classifyFirestoreError(lastFsErr) : null;
+    if (fsAuthed && !savedInFirestore) {
+      if (fsClassified?.code !== 'service-disabled' || !serverSaved) {
+        throw new Error(
+          `Unable to update application status (${fsClassified?.code || 'unknown'}): ${
+            fsClassified?.message || 'Firestore write failed'
+          }`
+        );
+      }
+    }
+
+    if (!savedInFirestore && !serverSaved) {
+      throw new Error('Unable to save application status update.');
+    }
+
+    const finalUpdated = serverSaved || updated;
+
+    const stuList = this.mergeApplicationsList(
+      this.getLocal<JobApplication[]>(`apps_student_${finalUpdated.studentId}`, []),
+      [finalUpdated]
+    );
+    this.setLocal(`apps_student_${finalUpdated.studentId}`, stuList);
+    this.emit(`apps_student_${finalUpdated.studentId}`, stuList);
+
+    const compList = this.mergeApplicationsList(
+      this.getLocal<JobApplication[]>(`apps_company_${finalUpdated.companyId}`, []),
+      [finalUpdated]
+    );
+    this.setLocal(`apps_company_${finalUpdated.companyId}`, compList);
+    this.emit(`apps_company_${finalUpdated.companyId}`, compList);
+
+    const allList = this.mergeApplicationsList(
+      this.getLocal<JobApplication[]>('all_applications', []),
+      [finalUpdated]
+    );
+    this.setLocal('all_applications', allList);
+    this.emit('all_applications', allList);
+
+    // Notify student of status or interview update
+    if (finalUpdated.studentId) {
+      const scheduleSuffix =
+        status === 'Interview Scheduled' && cleanInterviewScheduledAt
+          ? ` Scheduled for: ${new Date(cleanInterviewScheduledAt).toLocaleString()}.`
+          : '';
+      const detailsSuffix = cleanInterviewDetails ? ` Details: ${cleanInterviewDetails}` : '';
+      const notesSuffix = cleanNotes && !cleanInterviewDetails ? ` Note: ${cleanNotes}` : '';
+
+      await this.addNotification({
+        userId: finalUpdated.studentId,
+        title: `Application Update: ${status}`,
+        message: `${finalUpdated.companyName} updated your application for "${finalUpdated.opportunityTitle}" to ${status}.${scheduleSuffix}${detailsSuffix}${notesSuffix}`,
+        type: 'application_status_updated',
+      }).catch(() => {});
+    }
+
+    return finalUpdated;
   }
 
   // =========================================================================

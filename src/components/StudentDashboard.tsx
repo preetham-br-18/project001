@@ -18,6 +18,7 @@ import {
   ShieldCheck,
   RefreshCw,
   Award,
+  Briefcase,
 } from 'lucide-react';
 import {
   DomainItem,
@@ -38,11 +39,13 @@ import { validateTaskSubmissionInput } from '../utils/submissionValidation';
 interface StudentDashboardProps {
   onNavigateDomains?: () => void;
   onNavigateCareer?: () => void;
+  onNavigateOpportunities?: (view?: 'browse' | 'applications') => void;
 }
 
 export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   onNavigateDomains,
   onNavigateCareer,
+  onNavigateOpportunities,
 }) => {
   const { user, refreshUser, updateLocalUser } = useAuth();
   const [domains, setDomains] = useState<DomainItem[]>([]);
@@ -637,6 +640,16 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                 >
                   <Award className="w-3.5 h-3.5" />
                   {internship.progress >= 100 ? 'Claim Certificate & Kit' : 'Paid Packages & Career Kit'}
+                </button>
+              )}
+              {onNavigateOpportunities && (
+                <button
+                  type="button"
+                  onClick={() => onNavigateOpportunities('applications')}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#E0DFDC] bg-slate-50 hover:bg-slate-100 text-[#191919] text-xs font-semibold transition-colors cursor-pointer"
+                >
+                  <Briefcase className="w-3.5 h-3.5 text-[#0A66C2]" />
+                  Jobs & My Applications
                 </button>
               )}
             </div>

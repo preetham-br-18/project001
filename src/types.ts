@@ -324,7 +324,7 @@ export interface AuditLog {
   actorId: string;
   actorEmail?: string;
   action: string;
-  targetType: 'assignment' | 'task' | 'domain' | 'submission' | 'certificate' | 'user' | 'product' | 'offer' | 'purchase' | 'TASK' | 'USER' | 'DOMAIN' | 'SUBMISSION' | 'CERTIFICATE' | 'PRICING' | 'OFFER' | 'PURCHASE';
+  targetType: 'assignment' | 'task' | 'domain' | 'submission' | 'certificate' | 'user' | 'product' | 'offer' | 'purchase' | 'opportunity' | 'application' | 'TASK' | 'USER' | 'DOMAIN' | 'SUBMISSION' | 'CERTIFICATE' | 'PRICING' | 'OFFER' | 'PURCHASE' | 'OPPORTUNITY' | 'APPLICATION';
   targetId: string;
   reason?: string;
   metadata?: Record<string, any>;
@@ -457,7 +457,7 @@ export interface AppNotification {
   userId: string;
   title: string;
   message: string;
-  type: 'task_unlocked' | 'submission_received' | 'submission_approved' | 'submission_rejected' | 'deadline' | 'completed' | 'reward' | 'internship_started';
+  type: 'task_unlocked' | 'submission_received' | 'submission_approved' | 'submission_rejected' | 'deadline' | 'completed' | 'reward' | 'internship_started' | 'application_submitted' | 'application_status_updated';
   isRead: boolean;
   createdAt: string;
   link?: string;
@@ -487,7 +487,7 @@ export interface AuditLogRecord {
   adminId: string;
   adminEmail?: string;
   action: string;
-  targetType: 'SUBMISSION' | 'EVALUATION' | 'LEADERBOARD' | 'USER' | 'TASK' | 'PRICING' | 'OFFER' | 'PURCHASE';
+  targetType: 'SUBMISSION' | 'EVALUATION' | 'LEADERBOARD' | 'USER' | 'TASK' | 'PRICING' | 'OFFER' | 'PURCHASE' | 'OPPORTUNITY' | 'APPLICATION';
   targetId: string;
   previousScore?: number;
   newScore?: number;
@@ -580,27 +580,91 @@ export interface ShortlistRecord {
   updatedAt: string;
 }
 
-export type OpportunityApprovalStatus = 'pending' | 'approved' | 'rejected';
+export type OpportunityApprovalStatus = 'pending' | 'approved' | 'rejected' | 'suspended';
+
+export type OpportunityEmploymentType =
+  | 'Internship'
+  | 'Full-time'
+  | 'Part-time'
+  | 'Contract'
+  | 'Internship-to-Hire';
+
+export type OpportunityApplicationMethod = 'internal' | 'external' | 'both';
 
 export interface RecruitmentOpportunity {
   id: string;
   companyId: string;
   companyName: string;
+  companyLogoUrl?: string;
+  companyVerified?: boolean;
+  companyDescription?: string;
+  companyIndustry?: string;
+  companyWebsite?: string;
   title: string;
   domainId?: string;
   domainName?: string;
+  employmentType?: OpportunityEmploymentType;
   requiredSkills: string[];
+  responsibilities?: string[];
+  qualifications?: string[];
   description: string;
   locationType: 'Remote' | 'Hybrid' | 'On-site';
   location?: string;
   stipendOrSalary?: string;
+  duration?: string;
+  workingHours?: string;
+  selectionProcess?: string;
+  openPositions?: number;
+  applicationMethod?: OpportunityApplicationMethod;
+  externalApplicationUrl?: string;
   deadline: string;
   approvalStatus: OpportunityApprovalStatus;
+  isActive?: boolean;
   adminNotes?: string;
   reviewedBy?: string;
   reviewedByUid?: string;
   reviewedAt?: string;
   createdAt: string;
+  updatedAt: string;
+}
+
+export type JobApplicationStatus =
+  | 'Applied'
+  | 'Under Review'
+  | 'Shortlisted'
+  | 'Interview Scheduled'
+  | 'Selected'
+  | 'Rejected';
+
+export interface JobApplication {
+  id: string;
+  opportunityId: string;
+  opportunityTitle: string;
+  companyId: string;
+  companyName: string;
+  studentId: string;
+  studentName: string;
+  studentEmail: string;
+  studentPhone?: string;
+  studentDomain?: string;
+  studentSkills?: string[];
+  studentBio?: string;
+  internshipStatus?: string;
+  progress?: number;
+  resumeUrl?: string;
+  resumeFileName?: string;
+  portfolioUrl?: string;
+  githubProfileUrl?: string;
+  linkedinProfileUrl?: string;
+  coverMessage: string;
+  status: JobApplicationStatus;
+  companyNotes?: string;
+  interviewDetails?: string;
+  interviewScheduledAt?: string;
+  reviewedBy?: string;
+  reviewedByUid?: string;
+  appliedAt: string;
+  reviewedAt?: string;
   updatedAt: string;
 }
 
