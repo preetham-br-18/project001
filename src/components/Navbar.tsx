@@ -176,12 +176,19 @@ export const Navbar: React.FC<NavbarProps> = ({
                     key={item.id}
                     type="button"
                     onClick={() => onSelectTab(item.id)}
-                    className={`flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+                    className={`relative flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                       active
-                        ? 'bg-slate-100 text-[#0A66C2]'
+                        ? 'text-[#0A66C2]'
                         : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
                     }`}
                   >
+                    {active && (
+                      <motion.span
+                        layoutId="navbar-active-indicator"
+                        transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+                        className="absolute inset-0 rounded-lg bg-slate-100 -z-10"
+                      />
+                    )}
                     {item.icon}
                     <span>{item.label}</span>
                   </button>

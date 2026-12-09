@@ -23,6 +23,12 @@ import { dataService } from '../services/dataService';
 import { DynamicIcon } from './IconHelper';
 import { CertificateModal } from './OfferLetterAndGuideModals';
 import { StudentMonetizationSection } from './StudentMonetizationSection';
+import {
+  AnimatedCounter,
+  StaggerGrid,
+  StaggerItem,
+  TiltCard3D,
+} from './MotionPrimitives';
 
 export const CareerKitAndCerts: React.FC = () => {
   const { user, refreshUser } = useAuth();
@@ -150,31 +156,32 @@ export const CareerKitAndCerts: React.FC = () => {
         </div>
 
         {certs.length > 0 && (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <StaggerGrid className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {certs.map((c) => (
-              <div
-                key={c.certificateId}
-                className="vi-card-interactive rounded-xl p-4 flex items-center justify-between gap-4 bg-slate-50/70"
-              >
-                <div>
-                  <span className="text-[11px] font-bold uppercase tracking-wider text-[#0A66C2]">
-                    Certificate of {c.type}
-                  </span>
-                  <h3 className="font-bold text-sm text-slate-900 mt-0.5">
-                    {c.internshipDomain}
-                  </h3>
-                  <p className="text-xs font-mono text-slate-500 mt-1">{c.certificateId}</p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setActiveCert(c)}
-                  className="px-3.5 py-2 rounded-full bg-[#0A66C2] text-white text-xs font-semibold hover:bg-[#004182] transition-colors shrink-0 cursor-pointer"
-                >
-                  View / Print
-                </button>
-              </div>
+              <StaggerItem key={c.certificateId}>
+                <TiltCard3D maxTilt={3} className="h-full rounded-xl">
+                  <div className="vi-card-interactive rounded-xl p-4 flex items-center justify-between gap-4 bg-slate-50/70 h-full">
+                    <div>
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-[#0A66C2]">
+                        Certificate of {c.type}
+                      </span>
+                      <h3 className="font-bold text-sm text-slate-900 mt-0.5">
+                        {c.internshipDomain}
+                      </h3>
+                      <p className="text-xs font-mono text-slate-500 mt-1">{c.certificateId}</p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setActiveCert(c)}
+                      className="px-3.5 py-2 rounded-full bg-[#0A66C2] text-white text-xs font-semibold hover:bg-[#004182] transition-colors shrink-0 cursor-pointer"
+                    >
+                      View / Print
+                    </button>
+                  </div>
+                </TiltCard3D>
+              </StaggerItem>
             ))}
-          </div>
+          </StaggerGrid>
         )}
       </div>
 
@@ -190,22 +197,21 @@ export const CareerKitAndCerts: React.FC = () => {
               {pkg?.title || 'Career Kit Deliverables & Benefits'}
             </h3>
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <StaggerGrid className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             {benefits.map((b) => (
-              <div
-                key={b.id}
-                className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/60 flex items-start gap-3"
-              >
-                <div className="w-9 h-9 rounded-lg bg-blue-50 border border-blue-100 text-[#0A66C2] flex items-center justify-center shrink-0">
-                  <DynamicIcon name={b.icon} className="w-4 h-4" />
+              <StaggerItem key={b.id}>
+                <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/60 flex items-start gap-3 h-full hover:border-[#0A66C2]/40 transition-colors">
+                  <div className="w-9 h-9 rounded-lg bg-blue-50 border border-blue-100 text-[#0A66C2] flex items-center justify-center shrink-0">
+                    <DynamicIcon name={b.icon} className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <p className="text-sm font-bold text-slate-900">{b.title}</p>
+                    <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">{b.description}</p>
+                  </div>
                 </div>
-                <div>
-                  <p className="text-sm font-bold text-slate-900">{b.title}</p>
-                  <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">{b.description}</p>
-                </div>
-              </div>
+              </StaggerItem>
             ))}
-          </div>
+          </StaggerGrid>
         </div>
 
         {/* Referral Card */}
@@ -232,7 +238,10 @@ export const CareerKitAndCerts: React.FC = () => {
             </button>
           </div>
           <div className="text-xs text-slate-600 tabular-nums">
-            Total Referrals: <span className="font-bold text-slate-900">{referrals.length}</span>
+            Total Referrals:{' '}
+            <span className="font-bold text-slate-900">
+              <AnimatedCounter value={referrals.length} />
+            </span>
           </div>
         </div>
       </div>

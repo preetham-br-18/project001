@@ -4,6 +4,7 @@ import { DomainItem, LeaderboardRecord } from '../types';
 import { dataService } from '../services/dataService';
 import { useAuth } from '../contexts/AuthContext';
 import { UserAvatar } from './UserAvatar';
+import { AnimatedCounter, StaggerGrid, StaggerItem, TiltCard3D } from './MotionPrimitives';
 
 export const LeaderboardView: React.FC = () => {
   const { user } = useAuth();
@@ -99,7 +100,7 @@ export const LeaderboardView: React.FC = () => {
       </div>
 
       {topThree.length >= 3 && (
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <StaggerGrid className="grid grid-cols-1 md:grid-cols-3 gap-4">
           {topThree.map((entry, idx) => {
             const rankNum = entry.rank || idx + 1;
             const accent =
@@ -109,50 +110,49 @@ export const LeaderboardView: React.FC = () => {
                 ? 'border-slate-200 bg-gradient-to-b from-slate-50 to-white'
                 : 'border-orange-200/80 bg-gradient-to-b from-orange-50/40 to-white';
             return (
-              <div
-                key={entry.userId}
-                className={`rounded-2xl border p-5 space-y-3 shadow-2xs ${accent}`}
-              >
-                <div className="flex items-center justify-between">
-                  <span className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-700 tabular-nums">
-                    <Medal
-                      className={`w-4 h-4 ${
-                        rankNum === 1
-                          ? 'text-amber-500'
-                          : rankNum === 2
-                          ? 'text-slate-400'
-                          : 'text-amber-700'
-                      }`}
-                    />
-                    Rank #{rankNum}
-                  </span>
-                  <span className="text-sm font-extrabold text-[#0A66C2] tabular-nums">
-                    {entry.totalPoints} pts
-                  </span>
-                </div>
-                <div className="flex items-center gap-3">
-                  <UserAvatar
-                    name={entry.userName}
-                    photoURL={entry.userPhoto}
-                    size="md"
-                  />
-                  <div className="min-w-0">
-                    <p className="font-bold text-sm text-slate-900 truncate">
-                      {entry.userName}
-                    </p>
-                    <p className="text-xs text-slate-500 truncate">
-                      {entry.domainName || entry.domainId || 'Virtual Internship'}
-                    </p>
+              <StaggerItem key={entry.userId}>
+                <TiltCard3D className={`h-full rounded-2xl border p-5 space-y-3 shadow-2xs ${accent}`}>
+                  <div className="flex items-center justify-between">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-700 tabular-nums">
+                      <Medal
+                        className={`w-4 h-4 ${
+                          rankNum === 1
+                            ? 'text-amber-500'
+                            : rankNum === 2
+                            ? 'text-slate-400'
+                            : 'text-amber-700'
+                        }`}
+                      />
+                      Rank #{rankNum}
+                    </span>
+                    <span className="text-sm font-extrabold text-[#0A66C2] tabular-nums">
+                      <AnimatedCounter value={entry.totalPoints} suffix=" pts" />
+                    </span>
                   </div>
-                </div>
-                <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-xs text-slate-600 tabular-nums">
-                  <span>{entry.tasksCompleted}/5 tasks</span>
-                  <span className="font-bold text-[#057642]">{entry.averageScore}% avg</span>
-                </div>
-              </div>
+                  <div className="flex items-center gap-3">
+                    <UserAvatar
+                      name={entry.userName}
+                      photoURL={entry.userPhoto}
+                      size="md"
+                    />
+                    <div className="min-w-0">
+                      <p className="font-bold text-sm text-slate-900 truncate">
+                        {entry.userName}
+                      </p>
+                      <p className="text-xs text-slate-500 truncate">
+                        {entry.domainName || entry.domainId || 'Virtual Internship'}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-xs text-slate-600 tabular-nums">
+                    <span>{entry.tasksCompleted}/5 tasks</span>
+                    <span className="font-bold text-[#057642]">{entry.averageScore}% avg</span>
+                  </div>
+                </TiltCard3D>
+              </StaggerItem>
             );
           })}
-        </div>
+        </StaggerGrid>
       )}
 
       <div className="vi-card rounded-2xl overflow-hidden">

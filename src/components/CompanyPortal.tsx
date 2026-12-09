@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
 import {
   Building2,
   Search,
@@ -44,6 +45,13 @@ import {
 } from '../utils/urlValidation';
 import { UserAvatar } from './UserAvatar';
 import { ProfilePhotoModal } from './ProfilePhotoUploader';
+import {
+  AnimatedCounter,
+  StaggerGrid,
+  StaggerItem,
+  TiltCard3D,
+  VIRINTERN_EASE,
+} from './MotionPrimitives';
 
 const APPLICATION_STATUS_OPTIONS: JobApplicationStatus[] = [
   'Applied',
@@ -1083,51 +1091,83 @@ export const CompanyPortal: React.FC = () => {
         </div>
 
         <div className="flex flex-wrap gap-2">
-          <button
-            type="button"
-            onClick={() => setTab('talent')}
-            className={`px-3.5 py-2 rounded-full text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
-              tab === 'talent' ? 'bg-[#0A66C2] text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-            }`}
-          >
-            Talent Discovery ({filteredCandidates.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab('applications')}
-            className={`px-3.5 py-2 rounded-full text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 transition-colors ${
-              tab === 'applications'
-                ? 'bg-[#0A66C2] text-white'
-                : newAppsCount > 0
-                ? 'bg-blue-50 text-[#0A66C2] border border-[#B8D4F1]'
-                : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-            }`}
-          >
-            <Users className="w-3.5 h-3.5" />
-            Applications ({applications.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab('opportunities')}
-            className={`px-3.5 py-2 rounded-full text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
-              tab === 'opportunities'
-                ? 'bg-[#0A66C2] text-white'
-                : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-            }`}
-          >
-            Job Postings ({opportunities.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab('shortlists')}
-            className={`px-3.5 py-2 rounded-full text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
-              tab === 'shortlists'
-                ? 'bg-[#0A66C2] text-white'
-                : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-            }`}
-          >
-            Shortlists ({shortlists.length})
-          </button>
+          {(
+            [
+              { id: 'talent', label: `Talent Discovery (${filteredCandidates.length})` },
+              {
+                id: 'applications',
+                label: `Applications (${applications.length})`,
+                icon: <Users className="w-3.5 h-3.5" />,
+                highlight: newAppsCount > 0,
+              },
+              { id: 'opportunities', label: `Job Postings (${opportunities.length})` },
+              { id: 'shortlists', label: `Shortlists (${shortlists.length})` },
+            ] as const
+          ).map((item) => {
+            const active = tab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setTab(item.id)}
+                className={`relative px-3.5 py-2 rounded-full text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 transition-colors ${
+                  active
+                    ? 'text-white'
+                    : 'highlight' in item && item.highlight
+                    ? 'bg-blue-50 text-[#0A66C2] border border-[#B8D4F1]'
+                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                }`}
+              >
+                {active && (
+                  <motion.span
+                    layoutId="company-portal-tab"
+                    transition={{ type: 'spring', stiffness: 420, damping: 34 }}
+                    className="absolute inset-0 rounded-full bg-[#0A66C2]"
+                    aria-hidden="true"
+                  />
+                )}
+                {'icon' in item && item.icon && <span className="relative z-10">{item.icon}</span>}
+                <span className="relative z-10">{item.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Real-Data Recruiter Summary Strip */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+        <div className="vi-card rounded-2xl p-4">
+          <p className="text-[11px] font-semibold text-slate-500">Verified Candidates</p>
+          <p className="text-2xl font-extrabold text-slate-900 mt-1 tabular-nums">
+            <AnimatedCounter value={candidates.length} />
+          </p>
+          <p className="text-[11px] text-[#0A66C2] font-semibold mt-1">Portfolio-verified interns</p>
+        </div>
+        <div className="vi-card rounded-2xl p-4">
+          <p className="text-[11px] font-semibold text-slate-500">Applications Received</p>
+          <p className="text-2xl font-extrabold text-slate-900 mt-1 tabular-nums">
+            <AnimatedCounter value={applications.length} />
+          </p>
+          <p className="text-[11px] text-[#057642] font-semibold mt-1 tabular-nums">
+            <AnimatedCounter value={newAppsCount} suffix=" new to review" />
+          </p>
+        </div>
+        <div className="vi-card rounded-2xl p-4">
+          <p className="text-[11px] font-semibold text-slate-500">Active Job Postings</p>
+          <p className="text-2xl font-extrabold text-slate-900 mt-1 tabular-nums">
+            <AnimatedCounter
+              value={opportunities.filter((o) => o.approvalStatus === 'approved').length}
+            />{' '}
+            <span className="text-xs font-semibold text-slate-500">/ {opportunities.length}</span>
+          </p>
+          <p className="text-[11px] text-slate-600 font-medium mt-1">Approved live roles</p>
+        </div>
+        <div className="vi-card rounded-2xl p-4">
+          <p className="text-[11px] font-semibold text-slate-500">Shortlisted Talent</p>
+          <p className="text-2xl font-extrabold text-[#0A66C2] mt-1 tabular-nums">
+            <AnimatedCounter value={shortlists.length} />
+          </p>
+          <p className="text-[11px] text-slate-600 font-medium mt-1">Saved to recruitment pipeline</p>
         </div>
       </div>
 
@@ -1174,52 +1214,53 @@ export const CompanyPortal: React.FC = () => {
               No verified talent profiles match your filters yet.
             </div>
           ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            <StaggerGrid className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
               {filteredCandidates.map((c) => (
-                <div
-                  key={c.studentId}
-                  className="vi-card-interactive rounded-2xl p-5 space-y-3 flex flex-col justify-between"
-                >
-                  <div className="space-y-2.5">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <UserAvatar name={c.displayName} photoURL={c.photoURL} size="md" shape="circle" />
-                        <div className="min-w-0">
-                          <h3 className="font-bold text-sm text-slate-900 truncate">{c.displayName}</h3>
-                          <p className="text-xs font-semibold text-[#0A66C2] truncate">{c.domainName}</p>
+                <StaggerItem key={c.studentId}>
+                  <TiltCard3D maxTilt={2.5} className="h-full rounded-2xl">
+                    <div className="vi-card-interactive rounded-2xl p-5 space-y-3 flex flex-col justify-between h-full">
+                      <div className="space-y-2.5">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <UserAvatar name={c.displayName} photoURL={c.photoURL} size="md" shape="circle" />
+                            <div className="min-w-0">
+                              <h3 className="font-bold text-sm text-slate-900 truncate">{c.displayName}</h3>
+                              <p className="text-xs font-semibold text-[#0A66C2] truncate">{c.domainName}</p>
+                            </div>
+                          </div>
+                          <span className="px-2 py-0.5 rounded-full bg-blue-50 text-[#0A66C2] text-[11px] font-bold tabular-nums shrink-0">
+                            {c.progress}%
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-600 line-clamp-2 leading-relaxed">{c.bio}</p>
+                        <div className="flex flex-wrap gap-1 pt-0.5">
+                          {c.skills.slice(0, 5).map((s) => (
+                            <span
+                              key={s}
+                              className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-medium"
+                            >
+                              {s}
+                            </span>
+                          ))}
                         </div>
                       </div>
-                      <span className="px-2 py-0.5 rounded-full bg-blue-50 text-[#0A66C2] text-[11px] font-bold tabular-nums shrink-0">
-                        {c.progress}%
-                      </span>
-                    </div>
-                    <p className="text-xs text-slate-600 line-clamp-2 leading-relaxed">{c.bio}</p>
-                    <div className="flex flex-wrap gap-1 pt-0.5">
-                      {c.skills.slice(0, 5).map((s) => (
-                        <span
-                          key={s}
-                          className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-medium"
-                        >
-                          {s}
+                      <div className="pt-3 border-t border-slate-100 flex items-center justify-between text-xs">
+                        <span className="font-semibold text-[#057642] tabular-nums">
+                          Avg Score: {c.averageScore}%
                         </span>
-                      ))}
+                        <button
+                          type="button"
+                          onClick={() => handleShortlist(c)}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-[#0A66C2] hover:bg-[#004182] text-white font-semibold transition-colors cursor-pointer"
+                        >
+                          <BookmarkCheck className="w-3.5 h-3.5" /> Shortlist
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                  <div className="pt-3 border-t border-slate-100 flex items-center justify-between text-xs">
-                    <span className="font-semibold text-[#057642] tabular-nums">
-                      Avg Score: {c.averageScore}%
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => handleShortlist(c)}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-[#0A66C2] hover:bg-[#004182] text-white font-semibold transition-colors cursor-pointer"
-                    >
-                      <BookmarkCheck className="w-3.5 h-3.5" /> Shortlist
-                    </button>
-                  </div>
-                </div>
+                  </TiltCard3D>
+                </StaggerItem>
               ))}
-            </div>
+            </StaggerGrid>
           )}
         </div>
       )}
@@ -1354,8 +1395,16 @@ export const CompanyPortal: React.FC = () => {
               )}
             </div>
 
-            {selectedApp && (
-              <div className="lg:col-span-6 bg-white rounded-2xl border border-[#E0DFDC] p-5 space-y-4 h-fit sticky top-20 text-xs">
+            <AnimatePresence mode="wait">
+              {selectedApp && (
+                <motion.div
+                  key={selectedApp.id}
+                  initial={{ opacity: 0, y: 8 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -6 }}
+                  transition={{ duration: 0.2, ease: VIRINTERN_EASE }}
+                  className="lg:col-span-6 bg-white rounded-2xl border border-[#E0DFDC] p-5 space-y-4 h-fit sticky top-20 text-xs"
+                >
                 <div className="flex items-start justify-between gap-3 pb-3 border-b border-slate-100">
                   <div>
                     <div className="flex items-center gap-2 flex-wrap">
@@ -1566,8 +1615,9 @@ export const CompanyPortal: React.FC = () => {
                     {updatingAppStatus ? 'Saving & Notifying Candidate...' : 'Save Decision & Notify Student'}
                   </button>
                 </form>
-              </div>
-            )}
+                </motion.div>
+              )}
+            </AnimatePresence>
           </div>
         </div>
       )}

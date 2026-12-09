@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { motion } from 'framer-motion';
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
 import {
   Clock,
   BookOpen,
@@ -39,6 +39,15 @@ import { OfferLetterModal, TasksGuideModal } from './OfferLetterAndGuideModals';
 import { validateTaskSubmissionInput } from '../utils/submissionValidation';
 import { UserAvatar } from './UserAvatar';
 import { ProfilePhotoModal } from './ProfilePhotoUploader';
+import {
+  AnimatedCounter,
+  StaggerGrid,
+  StaggerItem,
+  TiltCard3D,
+  VIRINTERN_EASE,
+} from './MotionPrimitives';
+
+const LazySection3DShowcase = lazy(() => import('./3d/Section3DShowcase'));
 
 interface StudentDashboardProps {
   onNavigateDomains?: () => void;
@@ -635,7 +644,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
               </span>
               <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border border-emerald-200 bg-emerald-50 text-[#057642] text-xs font-semibold tabular-nums">
                 <Clock className="w-3.5 h-3.5" />
-                {daysLeft} Days Left
+                <AnimatedCounter value={daysLeft} suffix=" Days Left" />
               </span>
             </div>
 
@@ -726,7 +735,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                   />
                 </svg>
                 <span className="absolute text-[11px] font-extrabold text-slate-900 tabular-nums">
-                  {clampedProgress}%
+                  <AnimatedCounter value={clampedProgress} suffix="%" />
                 </span>
               </div>
               <div>
@@ -735,7 +744,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
               </div>
             </div>
             <span className="px-3.5 py-1 rounded-full bg-indigo-600 text-white text-xs font-bold tabular-nums shrink-0">
-              {clampedProgress}% Completed
+              <AnimatedCounter value={clampedProgress} suffix="% Completed" />
             </span>
           </div>
 
@@ -774,6 +783,53 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         </div>
       </div>
 
+      {/* Interactive 3D Credential Milestone Card upon 100% Completion */}
+      {clampedProgress >= 100 && (
+        <div className="rounded-2xl vi-navy-stage border border-sky-400/20 p-5 sm:p-6 grid grid-cols-1 lg:grid-cols-12 gap-5 items-center text-white">
+          <div className="lg:col-span-6 space-y-3">
+            <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-sky-300">
+              <Award className="w-3.5 h-3.5" /> 100% Verified Milestone Unlocked
+            </span>
+            <h2 className="text-xl sm:text-2xl font-extrabold tracking-tight">
+              Your Official {internship.domainName} Credential is Ready
+            </h2>
+            <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
+              Every project milestone and verification check is approved. Generate and inspect your
+              official Completion & Appreciation Certificates or unlock your Career Kit deliverables.
+            </p>
+            {onNavigateCareer && (
+              <button
+                type="button"
+                onClick={onNavigateCareer}
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-full bg-[#06B6D4] hover:bg-cyan-400 text-slate-950 font-bold text-xs transition-colors cursor-pointer"
+              >
+                Open Certificates & Career Kit <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+          <div className="lg:col-span-6">
+            <Suspense
+              fallback={
+                <div className="h-[220px] rounded-2xl vi-navy-glass border border-sky-400/20 flex items-center justify-center text-xs text-sky-200">
+                  Loading 3D credential preview...
+                </div>
+              }
+            >
+              <LazySection3DShowcase
+                kind="certificate"
+                ariaLabel={`3D verified internship certificate preview for ${user.name}`}
+                className="h-[220px] sm:h-[240px]"
+                certificateMeta={{
+                  recipient: user.name,
+                  domain: internship.domainName,
+                  certId: 'VERIFIED-100',
+                }}
+              />
+            </Suspense>
+          </div>
+        </div>
+      )}
+
       {/* Progression & Level Milestones Grid */}
       <div className="vi-card rounded-2xl p-5 sm:p-6 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -791,7 +847,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
           </span>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
+        <StaggerGrid className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
           {levelCards.map((card) => {
             const done = completedTasks.includes(card.taskNum);
             const unlocked = isTaskUnlocked(card.taskNum);
@@ -799,65 +855,80 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
             const sub = getTaskSubmission(card.taskNum);
 
             return (
-              <button
-                key={card.taskNum}
-                type="button"
-                onClick={() => setSelectedTaskNum(card.taskNum)}
-                className={`text-left rounded-2xl border p-4 space-y-3 transition-all cursor-pointer ${
-                  selected
-                    ? 'border-[#0A66C2] bg-blue-50/35 ring-2 ring-blue-100 shadow-xs'
-                    : unlocked
-                    ? 'vi-card-interactive'
-                    : 'border-slate-200 bg-slate-50/60 opacity-80'
-                }`}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-bold uppercase tracking-wider text-[#0A66C2]">
-                    {card.weekLabel}
-                  </span>
-                  {done ? (
-                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-100 text-[#057642] text-[11px] font-bold">
-                      <CheckCircle2 className="w-3 h-3" /> Verified
-                    </span>
-                  ) : unlocked ? (
-                    <span className="px-2.5 py-0.5 rounded-full bg-blue-100 text-[#0A66C2] text-[11px] font-bold">
-                      {sub?.status === 'submitted' ? 'In Review' : 'Ready'}
-                    </span>
-                  ) : (
-                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-slate-200/70 text-slate-600 text-[11px] font-semibold">
-                      <Lock className="w-3 h-3" /> Locked
-                    </span>
-                  )}
-                </div>
-
-                <div>
-                  <h3 className="font-bold text-sm text-slate-900">{card.title}</h3>
-                  <p className="text-xs text-slate-600 truncate mt-0.5">{card.subtitle}</p>
-                </div>
-
-                <div className="pt-1 border-t border-slate-100 flex items-center justify-between text-xs">
-                  <span className="text-slate-500">{unlocked ? 'Status:' : 'Unlocks after:'}</span>
-                  <span className="font-bold text-slate-900">
-                    {done ? 'Approved' : card.unlockLabel}
-                  </span>
-                </div>
-
-                <div className="w-full h-1.5 rounded-full bg-slate-200 overflow-hidden">
-                  <div
-                    className={`h-full rounded-full transition-all duration-300 ${
-                      done ? 'bg-[#057642] w-full' : unlocked ? 'bg-[#0A66C2] w-1/3' : 'w-0'
+              <StaggerItem key={card.taskNum}>
+                <TiltCard3D maxTilt={2.5} className="h-full rounded-2xl">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedTaskNum(card.taskNum)}
+                    className={`w-full h-full text-left rounded-2xl border p-4 space-y-3 transition-all cursor-pointer ${
+                      selected
+                        ? 'border-[#0A66C2] bg-blue-50/35 ring-2 ring-blue-100 shadow-xs'
+                        : unlocked
+                        ? 'vi-card-interactive'
+                        : 'border-slate-200 bg-slate-50/60 opacity-80'
                     }`}
-                  />
-                </div>
-              </button>
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-[#0A66C2]">
+                        {card.weekLabel}
+                      </span>
+                      {done ? (
+                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-100 text-[#057642] text-[11px] font-bold">
+                          <CheckCircle2 className="w-3 h-3" /> Verified
+                        </span>
+                      ) : unlocked ? (
+                        <span className="px-2.5 py-0.5 rounded-full bg-blue-100 text-[#0A66C2] text-[11px] font-bold">
+                          {sub?.status === 'submitted' ? 'In Review' : 'Ready'}
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-slate-200/70 text-slate-600 text-[11px] font-semibold">
+                          <Lock className="w-3 h-3" /> Locked
+                        </span>
+                      )}
+                    </div>
+
+                    <div>
+                      <h3 className="font-bold text-sm text-slate-900">{card.title}</h3>
+                      <p className="text-xs text-slate-600 truncate mt-0.5">{card.subtitle}</p>
+                    </div>
+
+                    <div className="pt-1 border-t border-slate-100 flex items-center justify-between text-xs">
+                      <span className="text-slate-500">{unlocked ? 'Status:' : 'Unlocks after:'}</span>
+                      <span className="font-bold text-slate-900">
+                        {done ? 'Approved' : card.unlockLabel}
+                      </span>
+                    </div>
+
+                    <div className="w-full h-1.5 rounded-full bg-slate-200 overflow-hidden">
+                      <motion.div
+                        initial={{ scaleX: 0 }}
+                        animate={{ scaleX: done ? 1 : unlocked ? 0.34 : 0 }}
+                        transition={{ duration: 0.45, ease: VIRINTERN_EASE }}
+                        style={{ originX: 0 }}
+                        className={`h-full w-full rounded-full ${
+                          done ? 'bg-[#057642]' : unlocked ? 'bg-[#0A66C2]' : 'bg-transparent'
+                        }`}
+                      />
+                    </div>
+                  </button>
+                </TiltCard3D>
+              </StaggerItem>
             );
           })}
-        </div>
+        </StaggerGrid>
       </div>
 
       {/* Active Task Workspace */}
-      {activeTask && (
-        <div className="vi-card rounded-2xl p-5 sm:p-6 space-y-5">
+      <AnimatePresence mode="wait">
+        {activeTask && (
+          <motion.div
+            key={activeTask.taskNumber}
+            initial={{ opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -6 }}
+            transition={{ duration: 0.22, ease: VIRINTERN_EASE }}
+            className="vi-card rounded-2xl p-5 sm:p-6 space-y-5"
+          >
           <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-200 pb-4">
             <div>
               <div className="flex flex-wrap items-center gap-2">
@@ -1159,8 +1230,9 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
               )}
             </div>
           </div>
-        </div>
-      )}
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Domain Cohort Standing */}
       {cohortLeaderboard.length > 0 && (

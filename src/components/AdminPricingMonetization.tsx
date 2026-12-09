@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { motion } from 'framer-motion';
 import {
   BarChart3,
   Package,
@@ -42,6 +43,7 @@ import {
 } from '../utils/pricingUtils';
 import { exportToCsv } from '../utils/adminUtils';
 import { useAuth } from '../contexts/AuthContext';
+import { AnimatedCounter, VIRINTERN_EASE } from './MotionPrimitives';
 
 type MonetizationSection = 'analytics' | 'products' | 'offers' | 'purchases';
 
@@ -609,19 +611,27 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                 key={item.id}
                 type="button"
                 onClick={() => setSection(item.id)}
-                className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold transition-colors cursor-pointer ${
+                className={`relative w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold transition-colors cursor-pointer ${
                   active
-                    ? 'bg-[#EEF3F8] text-[#0A66C2]'
+                    ? 'text-[#0A66C2]'
                     : 'text-slate-900 hover:bg-slate-50'
                 }`}
               >
-                <span className="flex items-center gap-2.5">
+                {active && (
+                  <motion.span
+                    layoutId="monetization-nav-active"
+                    transition={{ type: 'spring', stiffness: 420, damping: 34 }}
+                    className="absolute inset-0 rounded-xl bg-[#EEF3F8]"
+                    aria-hidden="true"
+                  />
+                )}
+                <span className="relative z-10 flex items-center gap-2.5">
                   {item.icon}
                   <span>{item.label}</span>
                 </span>
                 {typeof item.count === 'number' && (
                   <span
-                    className={`px-2 py-0.5 rounded-md text-[11px] font-bold tabular-nums ${
+                    className={`relative z-10 px-2 py-0.5 rounded-md text-[11px] font-bold tabular-nums ${
                       active ? 'bg-white text-[#0A66C2]' : 'bg-slate-100 text-slate-600'
                     }`}
                   >
@@ -674,7 +684,7 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                 <div className="vi-card rounded-2xl p-4">
                   <p className="text-xs font-medium text-slate-500">Successful Purchases</p>
                   <p className="text-2xl font-extrabold text-[#057642] mt-1 tabular-nums">
-                    {analytics.successfulPurchases}
+                    <AnimatedCounter value={analytics.successfulPurchases} />
                   </p>
                   <p className="text-[11px] text-slate-600 mt-1 tabular-nums">
                     {analytics.activeProductsCount} active offerings
@@ -684,7 +694,8 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                 <div className="vi-card rounded-2xl p-4">
                   <p className="text-xs font-medium text-slate-500">Pending / Failed</p>
                   <p className="text-2xl font-extrabold text-slate-900 mt-1 tabular-nums">
-                    {analytics.pendingPurchases} / {analytics.failedPurchases}
+                    <AnimatedCounter value={analytics.pendingPurchases} /> /{' '}
+                    <AnimatedCounter value={analytics.failedPurchases} />
                   </p>
                   <p className="text-[11px] text-slate-600 mt-1 tabular-nums">
                     {analytics.refundedPurchases} refunded
@@ -694,7 +705,7 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                 <div className="vi-card rounded-2xl p-4">
                   <p className="text-xs font-medium text-slate-500">Active Offers & Coupons</p>
                   <p className="text-2xl font-extrabold text-[#0A66C2] mt-1 tabular-nums">
-                    {analytics.activeOffersCount}
+                    <AnimatedCounter value={analytics.activeOffersCount} />
                   </p>
                   <p className="text-[11px] text-slate-600 mt-1 tabular-nums">
                     {analytics.expiredOffersCount} expired campaigns
@@ -756,9 +767,12 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                                   </span>
                                 </div>
                                 <div className="w-full h-2 rounded-full bg-slate-200/80 overflow-hidden">
-                                  <div
-                                    className="h-full rounded-full bg-gradient-to-r from-[#0A66C2] to-indigo-600 transition-all duration-300"
-                                    style={{ width: `${pct}%` }}
+                                  <motion.div
+                                    initial={{ scaleX: 0 }}
+                                    animate={{ scaleX: pct / 100 }}
+                                    transition={{ duration: 0.55, ease: VIRINTERN_EASE }}
+                                    style={{ originX: 0 }}
+                                    className="h-full w-full rounded-full bg-gradient-to-r from-[#0A66C2] to-indigo-600"
                                   />
                                 </div>
                               </div>

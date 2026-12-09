@@ -19,6 +19,7 @@ import {
 } from './components/PublicViews';
 import { DomainItem, UserProfile } from './types';
 import { dataService } from './services/dataService';
+import { ScrollProgressBar, VIRINTERN_EASE } from './components/MotionPrimitives';
 
 export default function App() {
   const { user, loading, isAdmin, authError, clearAuthError, refreshUser } = useAuth();
@@ -27,6 +28,12 @@ export default function App() {
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
   const prevUserUidRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }, [activeTab]);
 
   const navigateToDashboardForUser = (targetUser: UserProfile, adminFlag: boolean) => {
     const params =
@@ -106,6 +113,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex flex-col bg-[#F8FAFC] text-slate-900">
+      <ScrollProgressBar />
       <Navbar
         activeTab={activeTab}
         onSelectTab={setActiveTab}
@@ -138,10 +146,10 @@ export default function App() {
           <AnimatePresence mode="wait">
             <motion.div
               key={activeTab}
-              initial={{ opacity: 0, y: 4 }}
+              initial={{ opacity: 0, y: 8 }}
               animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -4 }}
-              transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+              exit={{ opacity: 0, y: -6 }}
+              transition={{ duration: 0.2, ease: VIRINTERN_EASE }}
             >
               {activeTab === 'home' && (
                 <LandingView
