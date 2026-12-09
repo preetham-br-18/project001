@@ -22,15 +22,22 @@ import {
   Sparkles,
   Copy,
   RefreshCw,
+  Upload,
+  FileText,
+  BookOpen,
 } from 'lucide-react';
 import {
+  DigitalProductFormat,
   OfferCoupon,
   PaidProduct,
+  ProductCatalogScope,
+  ProductFaqItem,
   PurchaseRecord,
   UserProfile,
 } from '../types';
 import { dataService } from '../services/dataService';
 import {
+  STORE_CATEGORY_SECTIONS,
   computeDiscountPercentage,
   computeMonetizationAnalytics,
   computeSellingPriceFromFixedDiscount,
@@ -38,6 +45,7 @@ import {
   formatCurrency,
   getOfferStatus,
   isProductAvailableForPurchase,
+  isStoreProduct,
   validateOfferDraft,
   validateProductDraft,
 } from '../utils/pricingUtils';
@@ -60,23 +68,58 @@ const PRODUCT_CATEGORIES = [
   'Placement Prep',
 ];
 
-const emptyProductDraft = (nextOrder: number): PaidProduct => ({
+const ALL_CATEGORIES = Array.from(
+  new Set([...STORE_CATEGORY_SECTIONS, ...PRODUCT_CATEGORIES])
+);
+
+const STORE_FORMATS: Array<{ value: DigitalProductFormat; label: string }> = [
+  { value: 'ebook', label: 'Ebook' },
+  { value: 'guide', label: 'Interview / Study Guide' },
+  { value: 'prep_kit', label: 'Preparation Kit' },
+  { value: 'bundle', label: 'Digital Bundle' },
+  { value: 'template', label: 'Career Templates' },
+  { value: 'course_material', label: 'Course Material' },
+];
+
+const emptyProductDraft = (
+  nextOrder: number,
+  scope: ProductCatalogScope = 'career_kit'
+): PaidProduct => ({
   id: '',
   name: '',
+  subtitle: '',
   description: '',
   fullDetails: '',
-  category: 'Career Kit',
+  category: scope === 'store' ? 'Interview Preparation' : 'Career Kit',
+  catalogScope: scope,
+  productType: scope === 'store' ? 'ebook' : 'bundle',
   thumbnailUrl: '',
-  originalPrice: 999,
-  sellingPrice: 199,
-  discountPercentage: 80,
-  discountAmount: 800,
-  features: ['Official Verified Certificate', 'Lifetime Resource Access'],
+  originalPrice: scope === 'store' ? 699 : 999,
+  sellingPrice: scope === 'store' ? 249 : 199,
+  discountPercentage: scope === 'store' ? 64.38 : 80,
+  discountAmount: scope === 'store' ? 450 : 800,
+  features:
+    scope === 'store'
+      ? ['Lifetime Protected Digital Access', 'Downloadable Digital Edition']
+      : ['Official Verified Certificate', 'Lifetime Resource Access'],
+  whatYouWillLearn: [],
+  chapters: [],
+  whoShouldBuy: [],
+  faq: [],
+  previewSampleText: '',
+  previewFileUrl: '',
+  previewFileName: '',
+  digitalFileId: '',
+  digitalFileName: '',
+  digitalFormat: scope === 'store' ? 'PDF • Digital Ebook' : '',
+  pageCount: scope === 'store' ? 120 : undefined,
   accessDuration: 'Lifetime',
   currency: 'INR',
   isActive: true,
   isVisible: true,
   isFeatured: false,
+  isBestSeller: false,
+  isNewArrival: scope === 'store',
   isPopular: false,
   isRecommended: false,
   badgeLabel: '',
@@ -135,9 +178,18 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
   // Product filters & editor
   const [productSearch, setProductSearch] = useState('');
   const [productCategoryFilter, setProductCategoryFilter] = useState('All');
+  const [productScopeFilter, setProductScopeFilter] = useState<'all' | 'store' | 'career_kit'>('all');
   const [editingProduct, setEditingProduct] = useState<PaidProduct | null>(null);
   const [isNewProduct, setIsNewProduct] = useState(false);
   const [newFeatureText, setNewFeatureText] = useState('');
+  const [newLearnText, setNewLearnText] = useState('');
+  const [newChapterText, setNewChapterText] = useState('');
+  const [newAudienceText, setNewAudienceText] = useState('');
+  const [newFaqQuestion, setNewFaqQuestion] = useState('');
+  const [newFaqAnswer, setNewFaqAnswer] = useState('');
+  const [uploadingAssetKind, setUploadingAssetKind] = useState<
+    'cover' | 'preview' | 'deliverable' | null
+  >(null);
   const [fixedDiscountInput, setFixedDiscountInput] = useState<number>(0);
 
   // Quick price editor modal
@@ -202,6 +254,11 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
     const q = productSearch.trim().toLowerCase();
     return products
       .filter((p) => !p.isDeleted)
+      .filter((p) => {
+        if (productScopeFilter === 'store') return isStoreProduct(p);
+        if (productScopeFilter === 'career_kit') return !isStoreProduct(p);
+        return true;
+      })
       .filter((p) => (productCategoryFilter === 'All' ? true : p.category === productCategoryFilter))
       .filter(
         (p) =>
@@ -211,7 +268,7 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
           p.category.toLowerCase().includes(q)
       )
       .sort((a, b) => (a.displayOrder ?? 999) - (b.displayOrder ?? 999));
-  }, [products, productSearch, productCategoryFilter]);
+  }, [products, productSearch, productCategoryFilter, productScopeFilter]);
 
   const filteredOffers = useMemo(() => {
     const q = offerSearch.trim().toLowerCase();
@@ -241,19 +298,91 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
   }, [purchases, purchaseSearch, purchaseStatusFilter]);
 
   // Handlers — Products
-  const openNewProduct = () => {
-    const draft = emptyProductDraft(products.length + 1);
+  const resetEditorSubInputs = () => {
+    setNewFeatureText('');
+    setNewLearnText('');
+    setNewChapterText('');
+    setNewAudienceText('');
+    setNewFaqQuestion('');
+    setNewFaqAnswer('');
+  };
+
+  const openNewProduct = (scope: ProductCatalogScope = 'career_kit') => {
+    const draft = emptyProductDraft(products.length + 1, scope);
     setFixedDiscountInput(Math.max(0, draft.originalPrice - draft.sellingPrice));
     setIsNewProduct(true);
     setEditingProduct(draft);
-    setNewFeatureText('');
+    resetEditorSubInputs();
   };
 
   const openEditProduct = (prod: PaidProduct) => {
     setIsNewProduct(false);
-    setEditingProduct({ ...prod, features: [...(prod.features || [])] });
+    setEditingProduct({
+      ...prod,
+      catalogScope: prod.catalogScope || (isStoreProduct(prod) ? 'store' : 'career_kit'),
+      features: [...(prod.features || [])],
+      whatYouWillLearn: [...(prod.whatYouWillLearn || [])],
+      chapters: [...(prod.chapters || [])],
+      whoShouldBuy: [...(prod.whoShouldBuy || [])],
+      faq: [...(prod.faq || [])],
+    });
     setFixedDiscountInput(Math.max(0, prod.originalPrice - prod.sellingPrice));
-    setNewFeatureText('');
+    resetEditorSubInputs();
+  };
+
+  const handleUploadStoreAsset = async (
+    file: File | undefined,
+    kind: 'cover' | 'preview' | 'deliverable'
+  ) => {
+    if (!file || !editingProduct) return;
+    setUploadingAssetKind(kind);
+    try {
+      const base64Data = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Failed to read selected file.'));
+        reader.readAsDataURL(file);
+      });
+      const res = await dataService.uploadStoreAsset({
+        kind,
+        fileName: file.name,
+        mimeType: file.type || 'application/octet-stream',
+        base64Data,
+        productId: editingProduct.id || undefined,
+      });
+      setEditingProduct((prev) => {
+        if (!prev) return prev;
+        if (kind === 'cover' && res.publicUrl) {
+          return { ...prev, thumbnailUrl: res.publicUrl };
+        }
+        if (kind === 'preview' && res.publicUrl) {
+          return {
+            ...prev,
+            previewFileUrl: res.publicUrl,
+            previewFileName: res.fileName,
+          };
+        }
+        if (kind === 'deliverable') {
+          return {
+            ...prev,
+            digitalFileId: res.assetId,
+            digitalFileName: res.fileName,
+            digitalFileSizeBytes: res.sizeBytes,
+          };
+        }
+        return prev;
+      });
+      showNotice(
+        'success',
+        kind === 'deliverable'
+          ? `Attached protected deliverable "${res.fileName}" (${Math.max(1, Math.round(res.sizeBytes / 1024))} KB).`
+          : `Uploaded ${kind} file "${res.fileName}".`
+      );
+    } catch (err: any) {
+      showNotice('error', err?.message || `Failed to upload ${kind} file.`);
+    } finally {
+      setUploadingAssetKind(null);
+    }
   };
 
   const handleSaveProduct = async (e: React.FormEvent) => {
@@ -339,7 +468,14 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
 
   const handleToggleProductField = async (
     prod: PaidProduct,
-    field: 'isActive' | 'isVisible' | 'isFeatured' | 'isPopular' | 'isRecommended'
+    field:
+      | 'isActive'
+      | 'isVisible'
+      | 'isFeatured'
+      | 'isBestSeller'
+      | 'isNewArrival'
+      | 'isPopular'
+      | 'isRecommended'
   ) => {
     setBusyId(prod.id);
     try {
@@ -875,56 +1011,92 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
                   <h2 className="text-lg font-bold text-[#191919]">
-                    Paid Content, Courses & Packages
+                    VirIntern Store & Career Kit Offerings
                   </h2>
                   <p className="text-xs text-[#666666]">
-                    Manage prices, discounts, visibility, display order, and offer expiry windows in real time
+                    Manage Store ebooks/guides, cover & private deliverable uploads, pricing, discounts, visibility, and curation flags in real time
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={openNewProduct}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#0A66C2] hover:bg-[#004182] text-white text-xs font-semibold cursor-pointer"
-                >
-                  <Plus className="w-4 h-4" />
-                  Add Paid Product
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => openNewProduct('store')}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold cursor-pointer"
+                  >
+                    <BookOpen className="w-4 h-4" />
+                    Add Store Digital Product
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openNewProduct('career_kit')}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#0A66C2] hover:bg-[#004182] text-white text-xs font-semibold cursor-pointer"
+                  >
+                    <Plus className="w-4 h-4" />
+                    Add Career Package
+                  </button>
+                </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2.5">
-                <div className="relative flex-1 min-w-[200px]">
-                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
-                  <input
-                    type="text"
-                    value={productSearch}
-                    onChange={(e) => setProductSearch(e.target.value)}
-                    placeholder="Search products by name, ID, or category..."
-                    className="w-full pl-9 pr-3 py-2 rounded-lg border border-[#E0DFDC] text-xs focus:outline-none focus:border-[#0A66C2]"
-                  />
-                </div>
-                <select
-                  value={productCategoryFilter}
-                  onChange={(e) => setProductCategoryFilter(e.target.value)}
-                  className="px-3 py-2 rounded-lg border border-[#E0DFDC] text-xs bg-white focus:outline-none focus:border-[#0A66C2]"
-                >
-                  <option value="All">All Categories</option>
-                  {PRODUCT_CATEGORIES.map((cat) => (
-                    <option key={cat} value={cat}>
-                      {cat}
-                    </option>
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                <div className="flex items-center gap-1.5">
+                  {(
+                    [
+                      ['all', 'All Products'],
+                      ['store', 'VirIntern Store'],
+                      ['career_kit', 'Career Kit'],
+                    ] as const
+                  ).map(([scopeKey, label]) => (
+                    <button
+                      key={scopeKey}
+                      type="button"
+                      onClick={() => setProductScopeFilter(scopeKey)}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
+                        productScopeFilter === scopeKey
+                          ? 'bg-slate-900 text-white'
+                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                      }`}
+                    >
+                      {label}
+                    </button>
                   ))}
-                </select>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5 flex-1 justify-end">
+                  <div className="relative flex-1 min-w-[200px] max-w-xs">
+                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                    <input
+                      type="text"
+                      value={productSearch}
+                      onChange={(e) => setProductSearch(e.target.value)}
+                      placeholder="Search products by name, ID, or category..."
+                      className="w-full pl-9 pr-3 py-2 rounded-lg border border-[#E0DFDC] text-xs focus:outline-none focus:border-[#0A66C2]"
+                    />
+                  </div>
+                  <select
+                    value={productCategoryFilter}
+                    onChange={(e) => setProductCategoryFilter(e.target.value)}
+                    className="px-3 py-2 rounded-lg border border-[#E0DFDC] text-xs bg-white focus:outline-none focus:border-[#0A66C2]"
+                  >
+                    <option value="All">All Categories</option>
+                    {ALL_CATEGORIES.map((cat) => (
+                      <option key={cat} value={cat}>
+                        {cat}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
 
               {filteredProducts.length === 0 ? (
                 <div className="p-8 text-center rounded-xl border border-dashed border-[#E0DFDC] text-xs text-[#666666]">
-                  No paid products match your filter. Click "Add Paid Product" to create one.
+                  No paid products match your filter. Click "Add Store Digital Product" or "Add Career Package" to create one.
                 </div>
               ) : (
                 <div className="space-y-3">
                   {filteredProducts.map((prod, idx) => {
                     const liveAvailable = isProductAvailableForPurchase(prod);
                     const isBusy = busyId === prod.id;
+                    const inStore = isStoreProduct(prod);
                     return (
                       <div
                         key={prod.id}
@@ -949,12 +1121,26 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                                   #{prod.displayOrder}
                                 </span>
                                 <h3 className="text-sm font-bold text-[#191919]">{prod.name}</h3>
+                                <span
+                                  className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded ${
+                                    inStore
+                                      ? 'bg-sky-50 text-[#0A66C2] border border-sky-200'
+                                      : 'bg-slate-100 text-slate-700'
+                                  }`}
+                                >
+                                  {inStore ? 'VirIntern Store' : 'Career Kit'}
+                                </span>
                                 <span className="text-[11px] font-semibold text-[#0A66C2]">
                                   {prod.category}
                                 </span>
                                 {prod.badgeLabel && (
                                   <span className="text-[11px] font-semibold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded">
                                     {prod.badgeLabel}
+                                  </span>
+                                )}
+                                {prod.digitalFileName && (
+                                  <span className="text-[10px] font-semibold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded">
+                                    File: {prod.digitalFileName}
                                   </span>
                                 )}
                               </div>
@@ -1071,14 +1257,26 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                             <button
                               type="button"
                               disabled={isBusy}
-                              onClick={() => handleToggleProductField(prod, 'isPopular')}
+                              onClick={() => handleToggleProductField(prod, 'isBestSeller')}
                               className={`px-2.5 py-1 rounded-md font-semibold cursor-pointer ${
-                                prod.isPopular
+                                prod.isBestSeller
                                   ? 'bg-amber-50 text-amber-800'
                                   : 'bg-slate-50 text-slate-500 border border-[#E0DFDC]'
                               }`}
                             >
-                              Popular
+                              Best Seller
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleToggleProductField(prod, 'isNewArrival')}
+                              className={`px-2.5 py-1 rounded-md font-semibold cursor-pointer ${
+                                prod.isNewArrival
+                                  ? 'bg-sky-50 text-[#0A66C2]'
+                                  : 'bg-slate-50 text-slate-500 border border-[#E0DFDC]'
+                              }`}
+                            >
+                              New Arrival
                             </button>
                             <button
                               type="button"
@@ -1500,6 +1698,46 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
               <div>
+                <label className="block font-semibold text-[#191919] mb-1">Catalog Placement</label>
+                <select
+                  value={editingProduct.catalogScope || (isStoreProduct(editingProduct) ? 'store' : 'career_kit')}
+                  onChange={(e) => {
+                    const nextScope = e.target.value as ProductCatalogScope;
+                    setEditingProduct({
+                      ...editingProduct,
+                      catalogScope: nextScope,
+                      category:
+                        nextScope === 'store' && !STORE_CATEGORY_SECTIONS.includes(editingProduct.category as any)
+                          ? 'Interview Preparation'
+                          : nextScope === 'career_kit' && STORE_CATEGORY_SECTIONS.includes(editingProduct.category as any)
+                          ? 'Career Kit'
+                          : editingProduct.category,
+                    });
+                  }}
+                  className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC] bg-white font-semibold"
+                >
+                  <option value="store">VirIntern Store (Digital Products Marketplace)</option>
+                  <option value="career_kit">Career Kit & Completion Packages</option>
+                </select>
+              </div>
+              <div>
+                <label className="block font-semibold text-[#191919] mb-1">Category *</label>
+                <select
+                  value={editingProduct.category}
+                  onChange={(e) => setEditingProduct({ ...editingProduct, category: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC] bg-white"
+                >
+                  {(editingProduct.catalogScope === 'store' || isStoreProduct(editingProduct)
+                    ? STORE_CATEGORY_SECTIONS
+                    : PRODUCT_CATEGORIES
+                  ).map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
                 <label className="block font-semibold text-[#191919] mb-1">Product ID (Unique)</label>
                 <input
                   type="text"
@@ -1511,27 +1749,42 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                 />
               </div>
               <div>
-                <label className="block font-semibold text-[#191919] mb-1">Category *</label>
+                <label className="block font-semibold text-[#191919] mb-1">Digital Product Type</label>
                 <select
-                  value={editingProduct.category}
-                  onChange={(e) => setEditingProduct({ ...editingProduct, category: e.target.value })}
+                  value={editingProduct.productType || 'ebook'}
+                  onChange={(e) =>
+                    setEditingProduct({
+                      ...editingProduct,
+                      productType: e.target.value as DigitalProductFormat,
+                    })
+                  }
                   className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC] bg-white"
                 >
-                  {PRODUCT_CATEGORIES.map((c) => (
-                    <option key={c} value={c}>
-                      {c}
+                  {STORE_FORMATS.map((fmt) => (
+                    <option key={fmt.value} value={fmt.value}>
+                      {fmt.label}
                     </option>
                   ))}
                 </select>
               </div>
               <div className="sm:col-span-2">
-                <label className="block font-semibold text-[#191919] mb-1">Product Name *</label>
+                <label className="block font-semibold text-[#191919] mb-1">Product Title *</label>
                 <input
                   type="text"
                   required
                   value={editingProduct.name}
                   onChange={(e) => setEditingProduct({ ...editingProduct, name: e.target.value })}
-                  placeholder="e.g., VirIntern Full-Stack Career Mastery Bundle"
+                  placeholder="e.g., System Design Interview Mastery Playbook"
+                  className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC]"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block font-semibold text-[#191919] mb-1">Subtitle (Shown on Store & PDP)</label>
+                <input
+                  type="text"
+                  value={editingProduct.subtitle || ''}
+                  onChange={(e) => setEditingProduct({ ...editingProduct, subtitle: e.target.value })}
+                  placeholder="e.g., 25 production case studies, architecture diagrams & trade-off templates"
                   className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC]"
                 />
               </div>
@@ -1548,7 +1801,7 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                 />
               </div>
               <div className="sm:col-span-2">
-                <label className="block font-semibold text-[#191919] mb-1">Full Details</label>
+                <label className="block font-semibold text-[#191919] mb-1">Full Description & Overview</label>
                 <textarea
                   rows={3}
                   value={editingProduct.fullDetails}
@@ -1559,28 +1812,141 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                 />
               </div>
               <div>
-                <label className="block font-semibold text-[#191919] mb-1">Thumbnail Image URL</label>
+                <label className="block font-semibold text-[#191919] mb-1">Format Label</label>
                 <input
-                  type="url"
-                  value={editingProduct.thumbnailUrl || ''}
+                  type="text"
+                  value={editingProduct.digitalFormat || ''}
                   onChange={(e) =>
-                    setEditingProduct({ ...editingProduct, thumbnailUrl: e.target.value })
+                    setEditingProduct({ ...editingProduct, digitalFormat: e.target.value })
                   }
-                  placeholder="https://..."
+                  placeholder="e.g., PDF • 180 Pages"
                   className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC]"
                 />
               </div>
-              <div>
-                <label className="block font-semibold text-[#191919] mb-1">Access Duration</label>
-                <input
-                  type="text"
-                  value={editingProduct.accessDuration}
-                  onChange={(e) =>
-                    setEditingProduct({ ...editingProduct, accessDuration: e.target.value })
-                  }
-                  placeholder="Lifetime / 6 Months / 1 Year"
-                  className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC]"
-                />
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block font-semibold text-[#191919] mb-1">Pages</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={editingProduct.pageCount ?? ''}
+                    onChange={(e) =>
+                      setEditingProduct({
+                        ...editingProduct,
+                        pageCount: e.target.value ? Math.max(0, Number(e.target.value)) : undefined,
+                      })
+                    }
+                    placeholder="140"
+                    className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC] tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-[#191919] mb-1">Access Duration</label>
+                  <input
+                    type="text"
+                    value={editingProduct.accessDuration}
+                    onChange={(e) =>
+                      setEditingProduct({ ...editingProduct, accessDuration: e.target.value })
+                    }
+                    placeholder="Lifetime"
+                    className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC]"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Store Media & Protected Digital File Uploads (Server-side without Firebase Storage) */}
+            <div className="rounded-xl border border-[#E0DFDC] bg-slate-50/70 p-4 space-y-3 text-xs">
+              <p className="font-bold text-[#191919]">
+                Cover Art, Preview Sample & Protected Digital Deliverable
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1.5">
+                  <label className="block font-semibold text-[#191919]">Cover Image URL or Upload</label>
+                  <input
+                    type="text"
+                    value={editingProduct.thumbnailUrl || ''}
+                    onChange={(e) =>
+                      setEditingProduct({ ...editingProduct, thumbnailUrl: e.target.value })
+                    }
+                    placeholder="/api/store/assets/public/... or https://..."
+                    className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC] bg-white"
+                  />
+                  <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#E0DFDC] bg-white hover:bg-slate-50 font-semibold cursor-pointer">
+                    <Upload className="w-3.5 h-3.5 text-[#0A66C2]" />
+                    <span>{uploadingAssetKind === 'cover' ? 'Uploading...' : 'Upload Cover Image'}</span>
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      className="hidden"
+                      onChange={(e) => handleUploadStoreAsset(e.target.files?.[0], 'cover')}
+                    />
+                  </label>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="block font-semibold text-[#191919]">
+                    Protected Digital Deliverable (Authenticated Download Only)
+                  </label>
+                  <div className="px-3 py-2 rounded-lg border border-[#E0DFDC] bg-white text-[11px] text-slate-600 truncate">
+                    {editingProduct.digitalFileName
+                      ? `Attached: ${editingProduct.digitalFileName}`
+                      : 'No deliverable attached yet (clean HTML edition generated automatically if omitted)'}
+                  </div>
+                  <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-semibold cursor-pointer">
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>
+                      {uploadingAssetKind === 'deliverable'
+                        ? 'Uploading Private File...'
+                        : 'Upload Protected PDF / ZIP / EPUB'}
+                    </span>
+                    <input
+                      type="file"
+                      accept=".pdf,.zip,.epub,.docx,.md,.txt"
+                      className="hidden"
+                      onChange={(e) => handleUploadStoreAsset(e.target.files?.[0], 'deliverable')}
+                    />
+                  </label>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                <div className="space-y-1.5">
+                  <label className="block font-semibold text-[#191919]">Free Preview Sample File (Optional)</label>
+                  <div className="flex items-center gap-2">
+                    <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#E0DFDC] bg-white hover:bg-slate-50 font-semibold cursor-pointer">
+                      <FileText className="w-3.5 h-3.5 text-indigo-600" />
+                      <span>
+                        {uploadingAssetKind === 'preview' ? 'Uploading...' : 'Upload Sample File'}
+                      </span>
+                      <input
+                        type="file"
+                        accept=".pdf,.txt,.md,image/png,image/jpeg,image/webp"
+                        className="hidden"
+                        onChange={(e) => handleUploadStoreAsset(e.target.files?.[0], 'preview')}
+                      />
+                    </label>
+                    {editingProduct.previewFileName && (
+                      <span className="text-[11px] text-indigo-700 font-semibold truncate">
+                        {editingProduct.previewFileName}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div>
+                  <label className="block font-semibold text-[#191919] mb-1">
+                    Sample Excerpt Text (Shown in Preview Modal)
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={editingProduct.previewSampleText || ''}
+                    onChange={(e) =>
+                      setEditingProduct({ ...editingProduct, previewSampleText: e.target.value })
+                    }
+                    placeholder="Paste a free sample chapter or excerpt..."
+                    className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC] bg-white"
+                  />
+                </div>
               </div>
             </div>
 
@@ -1739,6 +2105,8 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                   ['isActive', 'Active'],
                   ['isVisible', 'Visible to Students'],
                   ['isFeatured', 'Featured'],
+                  ['isBestSeller', 'Best Seller'],
+                  ['isNewArrival', 'New Arrival'],
                   ['isPopular', 'Popular'],
                   ['isRecommended', 'Recommended'],
                   ['limitedTimeOffer', 'Limited-Time Offer'],
@@ -1759,7 +2127,7 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
 
             {/* Features list */}
             <div className="space-y-2 text-xs">
-              <label className="block font-semibold text-[#191919]">Included Features / Benefits</label>
+              <label className="block font-semibold text-[#191919]">Key Benefits / Features</label>
               <div className="flex gap-2">
                 <input
                   type="text"
@@ -1783,7 +2151,7 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                   Add
                 </button>
               </div>
-              <div className="space-y-1 max-h-32 overflow-y-auto">
+              <div className="space-y-1 max-h-28 overflow-y-auto">
                 {(editingProduct.features || []).map((f, idx) => (
                   <div
                     key={`${f}-${idx}`}
@@ -1804,6 +2172,231 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                     </button>
                   </div>
                 ))}
+              </div>
+            </div>
+
+            {/* Store Syllabus: What You Will Learn, Chapters, Who Should Buy & FAQ */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs pt-1">
+              <div className="space-y-1.5">
+                <label className="block font-semibold text-[#191919]">What You Will Learn</label>
+                <div className="flex gap-1.5">
+                  <input
+                    type="text"
+                    value={newLearnText}
+                    onChange={(e) => setNewLearnText(e.target.value)}
+                    placeholder="Add learning outcome..."
+                    className="flex-1 px-3 py-1.5 rounded-lg border border-[#E0DFDC]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!newLearnText.trim()) return;
+                      setEditingProduct({
+                        ...editingProduct,
+                        whatYouWillLearn: [
+                          ...(editingProduct.whatYouWillLearn || []),
+                          newLearnText.trim(),
+                        ],
+                      });
+                      setNewLearnText('');
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 font-semibold cursor-pointer"
+                  >
+                    Add
+                  </button>
+                </div>
+                <div className="space-y-1 max-h-24 overflow-y-auto">
+                  {(editingProduct.whatYouWillLearn || []).map((item, idx) => (
+                    <div
+                      key={`${item}-${idx}`}
+                      className="flex items-center justify-between gap-2 px-2.5 py-1 rounded bg-slate-50 border border-[#E0DFDC]"
+                    >
+                      <span className="truncate">{item}</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setEditingProduct({
+                            ...editingProduct,
+                            whatYouWillLearn: (editingProduct.whatYouWillLearn || []).filter(
+                              (_, i) => i !== idx
+                            ),
+                          })
+                        }
+                        className="text-red-600 font-semibold cursor-pointer shrink-0"
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block font-semibold text-[#191919]">Contents & Chapters</label>
+                <div className="flex gap-1.5">
+                  <input
+                    type="text"
+                    value={newChapterText}
+                    onChange={(e) => setNewChapterText(e.target.value)}
+                    placeholder="e.g., Chapter 1: Caching & Sharding"
+                    className="flex-1 px-3 py-1.5 rounded-lg border border-[#E0DFDC]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!newChapterText.trim()) return;
+                      setEditingProduct({
+                        ...editingProduct,
+                        chapters: [...(editingProduct.chapters || []), newChapterText.trim()],
+                      });
+                      setNewChapterText('');
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 font-semibold cursor-pointer"
+                  >
+                    Add
+                  </button>
+                </div>
+                <div className="space-y-1 max-h-24 overflow-y-auto">
+                  {(editingProduct.chapters || []).map((ch, idx) => (
+                    <div
+                      key={`${ch}-${idx}`}
+                      className="flex items-center justify-between gap-2 px-2.5 py-1 rounded bg-slate-50 border border-[#E0DFDC]"
+                    >
+                      <span className="truncate">
+                        {idx + 1}. {ch}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setEditingProduct({
+                            ...editingProduct,
+                            chapters: (editingProduct.chapters || []).filter((_, i) => i !== idx),
+                          })
+                        }
+                        className="text-red-600 font-semibold cursor-pointer shrink-0"
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+              <div className="space-y-1.5">
+                <label className="block font-semibold text-[#191919]">Who Should Purchase It</label>
+                <div className="flex gap-1.5">
+                  <input
+                    type="text"
+                    value={newAudienceText}
+                    onChange={(e) => setNewAudienceText(e.target.value)}
+                    placeholder="e.g., Pre-final year CS students"
+                    className="flex-1 px-3 py-1.5 rounded-lg border border-[#E0DFDC]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!newAudienceText.trim()) return;
+                      setEditingProduct({
+                        ...editingProduct,
+                        whoShouldBuy: [
+                          ...(editingProduct.whoShouldBuy || []),
+                          newAudienceText.trim(),
+                        ],
+                      });
+                      setNewAudienceText('');
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 font-semibold cursor-pointer"
+                  >
+                    Add
+                  </button>
+                </div>
+                <div className="space-y-1 max-h-24 overflow-y-auto">
+                  {(editingProduct.whoShouldBuy || []).map((aud, idx) => (
+                    <div
+                      key={`${aud}-${idx}`}
+                      className="flex items-center justify-between gap-2 px-2.5 py-1 rounded bg-slate-50 border border-[#E0DFDC]"
+                    >
+                      <span className="truncate">{aud}</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setEditingProduct({
+                            ...editingProduct,
+                            whoShouldBuy: (editingProduct.whoShouldBuy || []).filter(
+                              (_, i) => i !== idx
+                            ),
+                          })
+                        }
+                        className="text-red-600 font-semibold cursor-pointer shrink-0"
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block font-semibold text-[#191919]">Product FAQ Items</label>
+                <input
+                  type="text"
+                  value={newFaqQuestion}
+                  onChange={(e) => setNewFaqQuestion(e.target.value)}
+                  placeholder="Question..."
+                  className="w-full px-3 py-1.5 rounded-lg border border-[#E0DFDC]"
+                />
+                <div className="flex gap-1.5">
+                  <input
+                    type="text"
+                    value={newFaqAnswer}
+                    onChange={(e) => setNewFaqAnswer(e.target.value)}
+                    placeholder="Answer..."
+                    className="flex-1 px-3 py-1.5 rounded-lg border border-[#E0DFDC]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!newFaqQuestion.trim() || !newFaqAnswer.trim()) return;
+                      const nextItem: ProductFaqItem = {
+                        question: newFaqQuestion.trim(),
+                        answer: newFaqAnswer.trim(),
+                      };
+                      setEditingProduct({
+                        ...editingProduct,
+                        faq: [...(editingProduct.faq || []), nextItem],
+                      });
+                      setNewFaqQuestion('');
+                      setNewFaqAnswer('');
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 font-semibold cursor-pointer"
+                  >
+                    Add
+                  </button>
+                </div>
+                <div className="space-y-1 max-h-24 overflow-y-auto">
+                  {(editingProduct.faq || []).map((item, idx) => (
+                    <div
+                      key={`${item.question}-${idx}`}
+                      className="flex items-center justify-between gap-2 px-2.5 py-1 rounded bg-slate-50 border border-[#E0DFDC]"
+                    >
+                      <span className="truncate font-medium">{item.question}</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setEditingProduct({
+                            ...editingProduct,
+                            faq: (editingProduct.faq || []).filter((_, i) => i !== idx),
+                          })
+                        }
+                        className="text-red-600 font-semibold cursor-pointer shrink-0"
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  ))}
+                </div>
               </div>
             </div>
 

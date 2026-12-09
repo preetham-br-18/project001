@@ -9,6 +9,7 @@ import { AdminPortal } from './components/AdminPortal';
 import { CompanyPortal } from './components/CompanyPortal';
 import { LeaderboardView } from './components/LeaderboardView';
 import { CareerKitAndCerts } from './components/CareerKitAndCerts';
+import { VirInternStoreView } from './components/VirInternStoreView';
 import { DashboardSkeleton } from './components/SkeletonLoaders';
 import {
   CertificateVerifyView,
@@ -24,6 +25,7 @@ import { ScrollProgressBar, VIRINTERN_EASE } from './components/MotionPrimitives
 export default function App() {
   const { user, loading, isAdmin, authError, clearAuthError, refreshUser } = useAuth();
   const [activeTab, setActiveTab] = useState<ActiveTab>('home');
+  const [storeInitialSection, setStoreInitialSection] = useState<'catalog' | 'my-purchases'>('catalog');
   const [opportunitiesInitialView, setOpportunitiesInitialView] = useState<'browse' | 'applications'>('browse');
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
@@ -43,13 +45,18 @@ export default function App() {
       params?.get('order_id') && params?.get('payment_status') === 'verify'
     );
     const destination: ActiveTab =
-      requestedTab === 'career' || hasPaymentReturn
+      requestedTab === 'store'
+        ? 'store'
+        : requestedTab === 'career' || hasPaymentReturn
         ? 'career'
         : adminFlag || targetUser.role === 'admin'
         ? 'admin'
         : targetUser.role === 'company'
         ? 'company'
         : 'dashboard';
+    if (destination === 'store' && hasPaymentReturn) {
+      setStoreInitialSection('my-purchases');
+    }
     console.info('[AUTH] Dashboard navigation started', {
       uid: targetUser.uid,
       destination,
@@ -116,7 +123,14 @@ export default function App() {
       <ScrollProgressBar />
       <Navbar
         activeTab={activeTab}
-        onSelectTab={setActiveTab}
+        onSelectTab={(tab) => {
+          if (tab === 'store') setStoreInitialSection('catalog');
+          setActiveTab(tab);
+        }}
+        onOpenStorePurchases={() => {
+          setStoreInitialSection('my-purchases');
+          setActiveTab('store');
+        }}
         onOpenAuth={openAuth}
       />
 
@@ -167,6 +181,10 @@ export default function App() {
                 <StudentDashboard
                   onNavigateDomains={() => setActiveTab('domains')}
                   onNavigateCareer={() => setActiveTab('career')}
+                  onNavigateStore={() => {
+                    setStoreInitialSection('catalog');
+                    setActiveTab('store');
+                  }}
                   onNavigateOpportunities={(view = 'browse') => {
                     setOpportunitiesInitialView(view);
                     setActiveTab('opportunities');
@@ -174,6 +192,12 @@ export default function App() {
                 />
               )}
               {activeTab === 'career' && user && <CareerKitAndCerts />}
+              {activeTab === 'store' && (
+                <VirInternStoreView
+                  initialSection={storeInitialSection}
+                  onOpenAuth={openAuth}
+                />
+              )}
               {activeTab === 'opportunities' && user && (
                 <OpportunitiesView initialView={opportunitiesInitialView} />
               )}
@@ -209,6 +233,16 @@ export default function App() {
               className="hover:text-[#0A66C2] transition-colors cursor-pointer whitespace-nowrap"
             >
               Leaderboard
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setStoreInitialSection('catalog');
+                setActiveTab('store');
+              }}
+              className="hover:text-[#0A66C2] transition-colors cursor-pointer whitespace-nowrap"
+            >
+              VirIntern Store
             </button>
             <button
               type="button"

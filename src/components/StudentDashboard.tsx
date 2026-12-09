@@ -20,6 +20,7 @@ import {
   Award,
   Briefcase,
   ArrowRight,
+  ShoppingBag,
 } from 'lucide-react';
 import {
   DomainItem,
@@ -50,12 +51,14 @@ const LazySection3DShowcase = lazy(() => import('./3d/Section3DShowcase'));
 interface StudentDashboardProps {
   onNavigateDomains?: () => void;
   onNavigateCareer?: () => void;
+  onNavigateStore?: () => void;
   onNavigateOpportunities?: (view?: 'browse' | 'applications') => void;
 }
 
 export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   onNavigateDomains,
   onNavigateCareer,
+  onNavigateStore,
   onNavigateOpportunities,
 }) => {
   const { user, refreshUser, updateLocalUser } = useAuth();
@@ -677,6 +680,16 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                 >
                   <Award className="w-3.5 h-3.5" />
                   {internship.progress >= 100 ? 'Claim Certificate & Kit' : 'Paid Packages & Career Kit'}
+                </button>
+              )}
+              {onNavigateStore && (
+                <button
+                  type="button"
+                  onClick={onNavigateStore}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-sky-200 bg-sky-50 hover:bg-sky-100 text-[#0A66C2] text-xs font-semibold transition-colors cursor-pointer"
+                >
+                  <ShoppingBag className="w-3.5 h-3.5" />
+                  VirIntern Store
                 </button>
               )}
               {onNavigateOpportunities && (

@@ -16,6 +16,15 @@ import {
   normalizeAndValidateExternalUrl,
   normalizeResumeInput,
 } from './src/utils/urlValidation.ts';
+import {
+  StoreAssetKind,
+  StoreAssetMeta,
+  canUserAccessPurchaseDeliverable,
+  isValidAssetId,
+  resolveContainedAssetPath,
+  sanitizeUploadFileName,
+  validateStoreAssetUpload,
+} from './src/utils/storeAssetSecurity.ts';
 
 dotenv.config();
 
@@ -383,24 +392,60 @@ const certificatesStore: Map<string, any> = new Map(
   Object.entries(loadJsonFile<Record<string, any>>('certificates.json', {}))
 );
 
-// Dynamic Pricing, Paid Content, Offers & Purchases stores
+// Dynamic Pricing, Paid Content, Offers, Store Assets, Reviews & Purchases stores
+interface ServerProductFaqItem {
+  question: string;
+  answer: string;
+}
+
+interface ServerProductReview {
+  id: string;
+  productId: string;
+  userId: string;
+  userName: string;
+  rating: number;
+  comment: string;
+  verifiedPurchase: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
 interface ServerPaidProduct {
   id: string;
   name: string;
+  subtitle?: string;
   description: string;
   fullDetails: string;
   category: string;
+  catalogScope?: 'career_kit' | 'store';
+  productType?: 'ebook' | 'guide' | 'prep_kit' | 'bundle' | 'template' | 'course_material';
   thumbnailUrl?: string;
   originalPrice: number;
   sellingPrice: number;
   discountPercentage: number;
   discountAmount?: number;
   features: string[];
+  whatYouWillLearn?: string[];
+  chapters?: string[];
+  whoShouldBuy?: string[];
+  faq?: ServerProductFaqItem[];
+  previewSampleText?: string;
+  previewFileUrl?: string;
+  previewFileName?: string;
+  digitalFileId?: string;
+  digitalFileName?: string;
+  digitalFileSizeBytes?: number;
+  digitalFormat?: string;
+  pageCount?: number;
+  ratingAverage?: number;
+  reviewCount?: number;
   accessDuration: string;
   currency: string;
   isActive: boolean;
   isVisible: boolean;
   isFeatured: boolean;
+  isBestSeller?: boolean;
+  isNewArrival?: boolean;
   isPopular?: boolean;
   isRecommended?: boolean;
   badgeLabel?: string;
@@ -448,6 +493,11 @@ interface ServerPurchaseRecord {
   productName: string;
   productCategory: string;
   accessDuration: string;
+  catalogScopeSnapshot?: 'career_kit' | 'store';
+  productThumbnailSnapshot?: string;
+  digitalFileIdSnapshot?: string;
+  digitalFileNameSnapshot?: string;
+  digitalFormatSnapshot?: string;
   originalPrice: number;
   sellingPriceAtPurchase: number;
   offerId?: string;
@@ -520,6 +570,47 @@ const purchasesStore: Map<string, ServerPurchaseRecord> = new Map(
 const processedCashfreeEventsStore: Set<string> = new Set(
   loadJsonFile<string[]>('processed_cashfree_events.json', [])
 );
+
+const STORE_ASSETS_PUBLIC_DIR = path.join(DATA_DIR, 'store_assets', 'public');
+const STORE_ASSETS_PRIVATE_DIR = path.join(DATA_DIR, 'store_assets', 'private');
+for (const dirPath of [STORE_ASSETS_PUBLIC_DIR, STORE_ASSETS_PRIVATE_DIR]) {
+  if (!fs.existsSync(dirPath)) {
+    try {
+      fs.mkdirSync(dirPath, { recursive: true });
+    } catch {
+      // ignore
+    }
+  }
+}
+
+const storeAssetsStore: Map<string, StoreAssetMeta> = new Map(
+  Object.entries(loadJsonFile<Record<string, StoreAssetMeta>>('store_assets_meta.json', {}))
+);
+
+const productReviewsStore: Map<string, ServerProductReview> = new Map(
+  Object.entries(loadJsonFile<Record<string, ServerProductReview>>('product_reviews.json', {}))
+);
+
+function getReviewSummaryForProduct(productId: string): { ratingAverage?: number; reviewCount: number } {
+  const matching = Array.from(productReviewsStore.values()).filter(
+    (r) => r.productId === productId && r.verifiedPurchase === true
+  );
+  if (matching.length === 0) {
+    return { ratingAverage: undefined, reviewCount: 0 };
+  }
+  const sum = matching.reduce((acc, r) => acc + (Number(r.rating) || 0), 0);
+  const avg = Math.round((sum / matching.length) * 10) / 10;
+  return { ratingAverage: avg, reviewCount: matching.length };
+}
+
+function enrichProductWithReviewStats(product: ServerPaidProduct): ServerPaidProduct {
+  const stats = getReviewSummaryForProduct(product.id);
+  return {
+    ...product,
+    ratingAverage: stats.ratingAverage,
+    reviewCount: stats.reviewCount,
+  };
+}
 
 // Live Server-Sent Events client set for zero-latency cross-portal reactive updates
 const sseClients: Set<express.Response> = new Set();
@@ -3641,7 +3732,9 @@ app.get('/api/paid-products', async (req, res) => {
       const authUser = await verifyFirebaseAuthRequest(req);
       isAdminCaller = Boolean(authUser && isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified));
     }
-    let list = Array.from(paidProductsStore.values()).filter((p) => !p.isDeleted);
+    let list = Array.from(paidProductsStore.values())
+      .filter((p) => !p.isDeleted)
+      .map(enrichProductWithReviewStats);
     if (!isAdminCaller) {
       list = list.filter((p) => isProductActiveForPurchaseServer(p));
     }
@@ -3670,23 +3763,65 @@ app.post('/api/paid-products', async (req, res) => {
     const now = new Date().toISOString();
     const existing = paidProductsStore.get(String(data.id));
     const discountPercentage = orig > 0 ? Math.min(100, Math.max(0, Math.round(((orig - sell) / orig) * 100))) : 0;
+
+    const cleanStringList = (arr: unknown, max: number) =>
+      Array.isArray(arr) ? arr.map((item) => String(item || '').trim()).filter(Boolean).slice(0, max) : undefined;
+
+    const cleanFaq = Array.isArray(data.faq)
+      ? data.faq
+          .map((item: any) => ({
+            question: String(item?.question || '').trim().slice(0, 300),
+            answer: String(item?.answer || '').trim().slice(0, 1500),
+          }))
+          .filter((item) => item.question && item.answer)
+          .slice(0, 15)
+      : undefined;
+
+    const catalogScope =
+      data.catalogScope === 'store' || data.catalogScope === 'career_kit'
+        ? data.catalogScope
+        : existing?.catalogScope;
+
+    const reviewStats = getReviewSummaryForProduct(String(data.id).trim());
+
     const product: ServerPaidProduct = {
       id: String(data.id).trim(),
       name: String(data.name).trim(),
+      subtitle: data.subtitle ? String(data.subtitle).trim().slice(0, 240) : undefined,
       description: String(data.description || '').trim(),
       fullDetails: String(data.fullDetails || data.description || '').trim(),
       category: String(data.category).trim(),
+      catalogScope,
+      productType: data.productType || existing?.productType,
       thumbnailUrl: data.thumbnailUrl ? String(data.thumbnailUrl).trim() : '',
       originalPrice: roundMoneyServer(orig),
       sellingPrice: roundMoneyServer(sell),
       discountPercentage,
       discountAmount: roundMoneyServer(orig - sell),
       features: Array.isArray(data.features) ? data.features.map(String).filter(Boolean) : [],
+      whatYouWillLearn: cleanStringList(data.whatYouWillLearn, 30),
+      chapters: cleanStringList(data.chapters, 50),
+      whoShouldBuy: cleanStringList(data.whoShouldBuy, 20),
+      faq: cleanFaq,
+      previewSampleText: data.previewSampleText ? String(data.previewSampleText).trim().slice(0, 10000) : undefined,
+      previewFileUrl: data.previewFileUrl ? String(data.previewFileUrl).trim().slice(0, 2048) : undefined,
+      previewFileName: data.previewFileName ? sanitizeUploadFileName(String(data.previewFileName)) : undefined,
+      digitalFileId: data.digitalFileId && isValidAssetId(String(data.digitalFileId)) ? String(data.digitalFileId) : existing?.digitalFileId,
+      digitalFileName: data.digitalFileName ? sanitizeUploadFileName(String(data.digitalFileName)) : existing?.digitalFileName,
+      digitalFileSizeBytes: Number.isFinite(Number(data.digitalFileSizeBytes))
+        ? Math.max(0, Number(data.digitalFileSizeBytes))
+        : existing?.digitalFileSizeBytes,
+      digitalFormat: data.digitalFormat ? String(data.digitalFormat).trim().slice(0, 80) : existing?.digitalFormat,
+      pageCount: Number.isFinite(Number(data.pageCount)) ? Math.max(0, Math.round(Number(data.pageCount))) : existing?.pageCount,
+      ratingAverage: reviewStats.ratingAverage,
+      reviewCount: reviewStats.reviewCount,
       accessDuration: String(data.accessDuration || 'Lifetime').trim(),
       currency: String(data.currency || 'INR').toUpperCase().trim(),
       isActive: data.isActive !== false,
       isVisible: data.isVisible !== false,
       isFeatured: Boolean(data.isFeatured),
+      isBestSeller: Boolean(data.isBestSeller),
+      isNewArrival: Boolean(data.isNewArrival),
       isPopular: Boolean(data.isPopular),
       isRecommended: Boolean(data.isRecommended),
       badgeLabel: data.badgeLabel ? String(data.badgeLabel).trim() : '',
@@ -3745,6 +3880,321 @@ app.delete('/api/paid-products/:id', async (req, res) => {
     saveJsonFile('audit_logs.json', auditLogsStore.slice(0, 500));
     broadcastEvent('paid_products_updated', { id, deleted: true });
     return res.json({ success: true, id });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// Store Asset Upload (Admin-only, no Firebase Storage dependency)
+app.post('/api/admin/store/upload-asset', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
+      return res.status(403).json({ error: 'Authorized administrator access required.' });
+    }
+    const { kind, fileName, mimeType, base64Data, productId } = req.body || {};
+    const validated = validateStoreAssetUpload({ kind, fileName, mimeType, base64Data });
+    if (validated.ok === false) {
+      return res.status(400).json({ error: validated.error });
+    }
+
+    const prefix = validated.kind === 'cover' ? 'cov' : validated.kind === 'preview' ? 'prv' : 'dlv';
+    const assetId = `${prefix}_${Date.now()}_${crypto.randomBytes(5).toString('hex')}`;
+    const ext = path.extname(validated.fileName) || '';
+    const storedFileName = `${assetId}${ext}`;
+    const targetDir =
+      validated.kind === 'deliverable' ? STORE_ASSETS_PRIVATE_DIR : STORE_ASSETS_PUBLIC_DIR;
+    const targetPath = resolveContainedAssetPath(targetDir, storedFileName);
+    if (!targetPath) {
+      return res.status(400).json({ error: 'Invalid file destination path.' });
+    }
+
+    fs.writeFileSync(targetPath, validated.buffer);
+
+    const meta: StoreAssetMeta = {
+      assetId,
+      kind: validated.kind,
+      originalFileName: validated.fileName,
+      storedFileName,
+      mimeType: validated.mimeType,
+      sizeBytes: validated.buffer.length,
+      uploadedByUid: authUser.uid,
+      productId: productId ? String(productId).trim().slice(0, 128) : undefined,
+      createdAt: new Date().toISOString(),
+    };
+    storeAssetsStore.set(assetId, meta);
+    saveJsonFile('store_assets_meta.json', Object.fromEntries(storeAssetsStore));
+
+    return res.json({
+      success: true,
+      assetId,
+      kind: meta.kind,
+      fileName: meta.originalFileName,
+      mimeType: meta.mimeType,
+      sizeBytes: meta.sizeBytes,
+      // Only cover and preview assets get a public fetch URL; deliverables strictly require verified purchase
+      publicUrl:
+        meta.kind === 'deliverable'
+          ? null
+          : `/api/store/assets/public/${encodeURIComponent(assetId)}`,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message || 'Failed to upload store asset.' });
+  }
+});
+
+// Public Asset Serving ONLY for covers & sample previews (NEVER private deliverables)
+app.get('/api/store/assets/public/:assetId', (req, res) => {
+  try {
+    const assetId = String(req.params.assetId || '').trim();
+    if (!isValidAssetId(assetId)) {
+      return res.status(400).json({ error: 'Invalid asset ID.' });
+    }
+    const meta = storeAssetsStore.get(assetId);
+    if (!meta || (meta.kind !== 'cover' && meta.kind !== 'preview')) {
+      return res.status(404).json({ error: 'Public store asset not found.' });
+    }
+    const filePath = resolveContainedAssetPath(STORE_ASSETS_PUBLIC_DIR, meta.storedFileName);
+    if (!filePath || !fs.existsSync(filePath)) {
+      return res.status(404).json({ error: 'Asset file missing on disk.' });
+    }
+
+    res.setHeader('Content-Type', meta.mimeType || 'application/octet-stream');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    if (meta.kind === 'preview' && req.query.download === '1') {
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${sanitizeUploadFileName(meta.originalFileName)}"`
+      );
+    } else {
+      res.setHeader(
+        'Content-Disposition',
+        `inline; filename="${sanitizeUploadFileName(meta.originalFileName)}"`
+      );
+    }
+    return fs.createReadStream(filePath).pipe(res);
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// Protected Digital Access & Reader Payload (Requires verified purchase or admin)
+app.get('/api/store/purchases/:purchaseId/access', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser) {
+      return res.status(401).json({ error: 'Authentication required to access purchased digital content.' });
+    }
+    const purchaseId = String(req.params.purchaseId || '').trim();
+    const purchase = purchasesStore.get(purchaseId);
+    const isAdminCaller = isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified);
+    const check = canUserAccessPurchaseDeliverable(purchase, authUser.uid, isAdminCaller);
+    if (!check.allowed || !purchase) {
+      return res.status(purchase ? 403 : 404).json({ error: check.reason || 'Access denied.' });
+    }
+
+    const product = paidProductsStore.get(purchase.productId);
+    const fileId = product?.digitalFileId || purchase.digitalFileIdSnapshot;
+    const fileMeta = fileId && isValidAssetId(fileId) ? storeAssetsStore.get(fileId) : undefined;
+    const deliverableAvailable = Boolean(
+      fileMeta &&
+        fileMeta.kind === 'deliverable' &&
+        resolveContainedAssetPath(STORE_ASSETS_PRIVATE_DIR, fileMeta.storedFileName) &&
+        fs.existsSync(resolveContainedAssetPath(STORE_ASSETS_PRIVATE_DIR, fileMeta.storedFileName)!)
+    );
+
+    return res.json({
+      success: true,
+      purchase,
+      hasUploadedFile: deliverableAvailable,
+      digitalFileName:
+        fileMeta?.originalFileName ||
+        product?.digitalFileName ||
+        purchase.digitalFileNameSnapshot ||
+        `${sanitizeUploadFileName(purchase.productName)}.html`,
+      digitalFileSizeBytes: fileMeta?.sizeBytes || product?.digitalFileSizeBytes || null,
+      digitalFormat:
+        product?.digitalFormat ||
+        purchase.digitalFormatSnapshot ||
+        (fileMeta ? fileMeta.mimeType : 'Interactive Digital Guide'),
+      productContent: {
+        name: product?.name || purchase.productName,
+        category: product?.category || purchase.productCategory,
+        subtitle: product?.subtitle,
+        description: product?.description || '',
+        fullDetails: product?.fullDetails || '',
+        whatYouWillLearn: product?.whatYouWillLearn || product?.features || [],
+        chapters: product?.chapters || [],
+        whoShouldBuy: product?.whoShouldBuy || [],
+        previewSampleText: product?.previewSampleText || '',
+        thumbnailUrl: product?.thumbnailUrl || purchase.productThumbnailSnapshot,
+        isDeactivatedOrRemoved: Boolean(!product || product.isDeleted || !product.isActive),
+      },
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// Protected Digital File Download (Requires verified purchase or admin)
+app.get('/api/store/purchases/:purchaseId/download', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser) {
+      return res.status(401).json({ error: 'Sign in required to download purchased digital files.' });
+    }
+    const purchaseId = String(req.params.purchaseId || '').trim();
+    const purchase = purchasesStore.get(purchaseId);
+    const isAdminCaller = isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified);
+    const check = canUserAccessPurchaseDeliverable(purchase, authUser.uid, isAdminCaller);
+    if (!check.allowed || !purchase) {
+      return res.status(purchase ? 403 : 404).json({ error: check.reason || 'Unauthorized download.' });
+    }
+
+    const product = paidProductsStore.get(purchase.productId);
+    const fileId = product?.digitalFileId || purchase.digitalFileIdSnapshot;
+    const fileMeta = fileId && isValidAssetId(fileId) ? storeAssetsStore.get(fileId) : undefined;
+
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+
+    if (fileMeta && fileMeta.kind === 'deliverable') {
+      const filePath = resolveContainedAssetPath(STORE_ASSETS_PRIVATE_DIR, fileMeta.storedFileName);
+      if (filePath && fs.existsSync(filePath)) {
+        const safeName = sanitizeUploadFileName(fileMeta.originalFileName);
+        const mode = req.query.mode === 'inline' ? 'inline' : 'attachment';
+        res.setHeader('Content-Type', fileMeta.mimeType || 'application/octet-stream');
+        res.setHeader('Content-Disposition', `${mode}; filename="${safeName}"`);
+        return fs.createReadStream(filePath).pipe(res);
+      }
+    }
+
+    // Fallback digital edition export when admin published rich text modules/chapters without attaching a binary PDF
+    const escapeHtml = (s: string) =>
+      String(s || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+    const title = product?.name || purchase.productName;
+    const chapters = product?.chapters || [];
+    const learnings = product?.whatYouWillLearn || product?.features || [];
+    const htmlContent = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>${escapeHtml(title)} — VirIntern Store Edition</title>
+<style>
+  body { font-family: system-ui, -apple-system, sans-serif; max-width: 820px; margin: 40px auto; padding: 0 24px; color: #0f172a; line-height: 1.65; }
+  header { border-bottom: 2px solid #0a66c2; padding-bottom: 16px; margin-bottom: 24px; }
+  .badge { display: inline-block; font-size: 12px; font-weight: 700; color: #0a66c2; text-transform: uppercase; letter-spacing: 0.06em; }
+  h1 { margin: 8px 0 4px; font-size: 28px; }
+  .meta { font-size: 13px; color: #475569; }
+  section { margin-top: 24px; }
+  h2 { font-size: 18px; border-left: 4px solid #0a66c2; padding-left: 10px; }
+  pre { white-space: pre-wrap; background: #f8fafc; padding: 16px; border-radius: 8px; border: 1px solid #e2e8f0; }
+</style>
+</head>
+<body>
+  <header>
+    <div class="badge">VirIntern Store • Verified Digital License</div>
+    <h1>${escapeHtml(title)}</h1>
+    <div class="meta">Licensed to ${escapeHtml(purchase.userName)} (${escapeHtml(purchase.userEmail)}) • Order ${escapeHtml(purchase.orderId)}</div>
+  </header>
+  ${product?.description ? `<section><h2>Overview</h2><p>${escapeHtml(product.description)}</p></section>` : ''}
+  ${product?.fullDetails ? `<section><h2>Full Digital Guide</h2><p>${escapeHtml(product.fullDetails)}</p></section>` : ''}
+  ${learnings.length ? `<section><h2>What You Will Learn</h2><ul>${learnings.map((l) => `<li>${escapeHtml(l)}</li>`).join('')}</ul></section>` : ''}
+  ${chapters.length ? `<section><h2>Contents &amp; Chapters</h2><ol>${chapters.map((c) => `<li>${escapeHtml(c)}</li>`).join('')}</ol></section>` : ''}
+  ${product?.previewSampleText ? `<section><h2>Included Reference Excerpt</h2><pre>${escapeHtml(product.previewSampleText)}</pre></section>` : ''}
+</body>
+</html>`;
+    const fallbackName = `${sanitizeUploadFileName(title)}-VirIntern-Edition.html`;
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${fallbackName}"`);
+    return res.send(htmlContent);
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// Real Verified-Purchaser Product Reviews (Never fake or unverified)
+app.get('/api/store/products/:productId/reviews', (req, res) => {
+  try {
+    const productId = String(req.params.productId || '').trim();
+    const list = Array.from(productReviewsStore.values())
+      .filter((r) => r.productId === productId && r.verifiedPurchase === true)
+      .sort((a, b) => Date.parse(b.updatedAt || '') - Date.parse(a.updatedAt || ''));
+    return res.json({
+      success: true,
+      reviews: list,
+      ...getReviewSummaryForProduct(productId),
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/store/products/:productId/reviews', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser) {
+      return res.status(401).json({ error: 'Authentication required to submit a verified review.' });
+    }
+    const productId = String(req.params.productId || '').trim();
+    const product = paidProductsStore.get(productId);
+    if (!product) {
+      return res.status(404).json({ error: 'Product not found.' });
+    }
+    const hasVerifiedPurchase = Array.from(purchasesStore.values()).some(
+      (p) =>
+        p.userId === authUser.uid &&
+        p.productId === productId &&
+        p.status === 'successful' &&
+        p.accessStatus === 'granted'
+    );
+    if (!hasVerifiedPurchase) {
+      return res.status(403).json({
+        error: 'Only students with a verified purchase of this edition can leave a review.',
+      });
+    }
+    const rating = Math.round(Number(req.body?.rating));
+    const comment = String(req.body?.comment || '').trim().slice(0, 1500);
+    if (!Number.isFinite(rating) || rating < 1 || rating > 5) {
+      return res.status(400).json({ error: 'Rating must be between 1 and 5.' });
+    }
+    if (comment.length < 3) {
+      return res.status(400).json({ error: 'Review comment must be at least 3 characters.' });
+    }
+    const now = new Date().toISOString();
+    const reviewId = `rev_${productId}_${authUser.uid}`;
+    const existing = productReviewsStore.get(reviewId);
+    const review: ServerProductReview = {
+      id: reviewId,
+      productId,
+      userId: authUser.uid,
+      userName: String(req.body?.userName || authUser.displayName || authUser.email || 'Verified Learner').slice(0, 120),
+      rating,
+      comment,
+      verifiedPurchase: true,
+      createdAt: existing?.createdAt || now,
+      updatedAt: now,
+    };
+    productReviewsStore.set(reviewId, review);
+    saveJsonFile('product_reviews.json', Object.fromEntries(productReviewsStore));
+
+    const summary = getReviewSummaryForProduct(productId);
+    product.ratingAverage = summary.ratingAverage;
+    product.reviewCount = summary.reviewCount;
+    product.updatedAt = now;
+    paidProductsStore.set(productId, product);
+    saveJsonFile('paid_products.json', Object.fromEntries(paidProductsStore));
+    broadcastEvent('paid_products_updated', { product });
+
+    return res.json({
+      success: true,
+      review,
+      ...summary,
+    });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
   }
@@ -3890,7 +4340,7 @@ app.post('/api/payments/cashfree/create-order', async (req, res) => {
     if (!authUser) {
       return res.status(401).json({ error: 'Sign in with your verified account to start checkout.' });
     }
-    const { productId, couponCode, userName, customerPhone } = req.body || {};
+    const { productId, couponCode, userName, customerPhone, returnTab } = req.body || {};
     const product = paidProductsStore.get(String(productId || ''));
     if (!product) {
       return res.status(404).json({ error: 'Selected paid product was not found.' });
@@ -3924,6 +4374,14 @@ app.post('/api/payments/cashfree/create-order', async (req, res) => {
     const purchaseId = `pur_${authUser.uid}_${Date.now()}`;
     const orderId = `CF_${authUser.uid.slice(0, 8)}_${Date.now()}`;
 
+    const snapshotFields = {
+      catalogScopeSnapshot: product.catalogScope || ('career_kit' as const),
+      productThumbnailSnapshot: product.thumbnailUrl || undefined,
+      digitalFileIdSnapshot: product.digitalFileId || undefined,
+      digitalFileNameSnapshot: product.digitalFileName || undefined,
+      digitalFormatSnapshot: product.digitalFormat || undefined,
+    };
+
     if (!cf.configured) {
       const pendingRecord: ServerPurchaseRecord = {
         id: purchaseId,
@@ -3936,6 +4394,7 @@ app.post('/api/payments/cashfree/create-order', async (req, res) => {
         productName: product.name,
         productCategory: product.category,
         accessDuration: product.accessDuration || 'Lifetime',
+        ...snapshotFields,
         originalPrice: product.originalPrice,
         sellingPriceAtPurchase: product.sellingPrice,
         offerId: evaluation.offer?.id,
@@ -3968,7 +4427,8 @@ app.post('/api/payments/cashfree/create-order', async (req, res) => {
     }
 
     const origin = getRequestOrigin(req);
-    const returnUrl = `${origin}/?tab=career&payment_status=verify&order_id={order_id}&purchase_id=${encodeURIComponent(purchaseId)}`;
+    const safeReturnTab = returnTab === 'store' ? 'store' : 'career';
+    const returnUrl = `${origin}/?tab=${safeReturnTab}&payment_status=verify&order_id={order_id}&purchase_id=${encodeURIComponent(purchaseId)}`;
     const orderMeta: Record<string, string> = {
       return_url: returnUrl,
     };
@@ -4024,6 +4484,7 @@ app.post('/api/payments/cashfree/create-order', async (req, res) => {
       productName: product.name,
       productCategory: product.category,
       accessDuration: product.accessDuration || 'Lifetime',
+      ...snapshotFields,
       originalPrice: product.originalPrice,
       sellingPriceAtPurchase: product.sellingPrice,
       offerId: evaluation.offer?.id,
@@ -4397,6 +4858,11 @@ app.post('/api/admin/purchases/grant-direct', async (req, res) => {
       productName: product.name,
       productCategory: product.category,
       accessDuration: product.accessDuration || 'Lifetime',
+      catalogScopeSnapshot: product.catalogScope || 'career_kit',
+      productThumbnailSnapshot: product.thumbnailUrl || undefined,
+      digitalFileIdSnapshot: product.digitalFileId || undefined,
+      digitalFileNameSnapshot: product.digitalFileName || undefined,
+      digitalFormatSnapshot: product.digitalFormat || undefined,
       originalPrice: product.originalPrice,
       sellingPriceAtPurchase: product.sellingPrice,
       offerDiscount: roundMoneyServer(Math.max(0, product.sellingPrice - finalAmt)),

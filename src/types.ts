@@ -457,7 +457,7 @@ export interface AppNotification {
   userId: string;
   title: string;
   message: string;
-  type: 'task_unlocked' | 'submission_received' | 'submission_approved' | 'submission_rejected' | 'deadline' | 'completed' | 'reward' | 'internship_started' | 'application_submitted' | 'application_status_updated';
+  type: 'task_unlocked' | 'submission_received' | 'submission_approved' | 'submission_rejected' | 'deadline' | 'completed' | 'reward' | 'internship_started' | 'application_submitted' | 'application_status_updated' | 'purchase_unlocked';
   isRead: boolean;
   createdAt: string;
   link?: string;
@@ -735,23 +735,75 @@ export interface AdminUserRecord {
   updatedAt?: string;
 }
 
+export type ProductCatalogScope = 'career_kit' | 'store';
+export type DigitalProductFormat =
+  | 'ebook'
+  | 'guide'
+  | 'prep_kit'
+  | 'bundle'
+  | 'template'
+  | 'course_material';
+
+export type StoreCategory =
+  | 'Interview Preparation'
+  | 'Placement Preparation'
+  | 'Programming and Technical Skills'
+  | 'AI and Machine Learning'
+  | 'Career Development';
+
+export interface ProductFaqItem {
+  question: string;
+  answer: string;
+}
+
+export interface ProductReview {
+  id: string;
+  productId: string;
+  userId: string;
+  userName: string;
+  rating: number;
+  comment: string;
+  verifiedPurchase: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface PaidProduct {
   id: string;
   name: string;
+  subtitle?: string;
   description: string;
   fullDetails: string;
   category: string;
+  catalogScope?: ProductCatalogScope;
+  productType?: DigitalProductFormat;
   thumbnailUrl?: string;
   originalPrice: number;
   sellingPrice: number;
   discountPercentage: number;
   discountAmount?: number;
   features: string[];
+  whatYouWillLearn?: string[];
+  chapters?: string[];
+  whoShouldBuy?: string[];
+  faq?: ProductFaqItem[];
+  previewSampleText?: string;
+  previewFileUrl?: string;
+  previewFileName?: string;
+  digitalFileId?: string;
+  digitalFileName?: string;
+  digitalFileSizeBytes?: number;
+  digitalFormat?: string;
+  pageCount?: number;
+  ratingAverage?: number;
+  reviewCount?: number;
   accessDuration: string;
   currency: string;
   isActive: boolean;
   isVisible: boolean;
   isFeatured: boolean;
+  isBestSeller?: boolean;
+  isNewArrival?: boolean;
   isPopular?: boolean;
   isRecommended?: boolean;
   badgeLabel?: string;
@@ -804,6 +856,11 @@ export interface PurchaseRecord {
   productName: string;
   productCategory: string;
   accessDuration: string;
+  catalogScopeSnapshot?: ProductCatalogScope;
+  productThumbnailSnapshot?: string;
+  digitalFileIdSnapshot?: string;
+  digitalFileNameSnapshot?: string;
+  digitalFormatSnapshot?: string;
   originalPrice: number;
   sellingPriceAtPurchase: number;
   offerId?: string;
@@ -855,3 +912,25 @@ export interface MonetizationAnalytics {
   }>;
   recentTransactions: PurchaseRecord[];
 }
+
+export interface ProtectedPurchaseAccessPayload {
+  purchase: PurchaseRecord;
+  hasUploadedFile: boolean;
+  digitalFileName: string;
+  digitalFileSizeBytes: number | null;
+  digitalFormat: string;
+  productContent: {
+    name: string;
+    category: string;
+    subtitle?: string;
+    description: string;
+    fullDetails: string;
+    whatYouWillLearn: string[];
+    chapters: string[];
+    whoShouldBuy: string[];
+    previewSampleText: string;
+    thumbnailUrl?: string;
+    isDeactivatedOrRemoved: boolean;
+  };
+}
+

@@ -299,3 +299,113 @@ export function computeMonetizationAnalytics(
     recentTransactions,
   };
 }
+
+export const STORE_CATEGORY_SECTIONS = [
+  'Interview Preparation',
+  'Placement Preparation',
+  'Programming and Technical Skills',
+  'AI and Machine Learning',
+  'Career Development',
+] as const;
+
+export function isStoreProduct(product: PaidProduct): boolean {
+  if (!product) return false;
+  if (product.catalogScope === 'store') return true;
+  if (product.catalogScope === 'career_kit') return false;
+  return (STORE_CATEGORY_SECTIONS as readonly string[]).includes(product.category);
+}
+
+export interface StoreSectionGroup {
+  id: string;
+  title: string;
+  subtitle: string;
+  kind: 'curated' | 'category';
+  items: PaidProduct[];
+}
+
+export function buildDynamicStoreSections(
+  activeStoreProducts: PaidProduct[]
+): StoreSectionGroup[] {
+  const ordered = [...activeStoreProducts].sort(
+    (a, b) => (a.displayOrder ?? 999) - (b.displayOrder ?? 999)
+  );
+  const sections: StoreSectionGroup[] = [];
+
+  const featured = ordered.filter((p) => p.isFeatured);
+  if (featured.length > 0) {
+    sections.push({
+      id: 'featured',
+      title: 'Featured Products',
+      subtitle: 'Editor-selected digital editions built for immediate technical progression.',
+      kind: 'curated',
+      items: featured,
+    });
+  }
+
+  const bestSellers = ordered.filter((p) => p.isBestSeller || p.isPopular);
+  if (bestSellers.length > 0) {
+    sections.push({
+      id: 'best-sellers',
+      title: 'Best Sellers',
+      subtitle: 'Most chosen guides and preparation kits across VirIntern learners.',
+      kind: 'curated',
+      items: bestSellers,
+    });
+  }
+
+  const newArrivals = ordered.filter((p) => p.isNewArrival);
+  if (newArrivals.length > 0) {
+    sections.push({
+      id: 'new-arrivals',
+      title: 'New Arrivals',
+      subtitle: 'Recently published editions with current industry benchmarks.',
+      kind: 'curated',
+      items: newArrivals,
+    });
+  }
+
+  const categorySubtitles: Record<string, string> = {
+    'Interview Preparation': 'Structured question banks, system design playbooks, and behavioral frameworks.',
+    'Placement Preparation': 'Aptitude drills, campus hiring roadmaps, and company-ready cheat sheets.',
+    'Programming and Technical Skills': 'Production engineering handbooks, DSA patterns, and architecture blueprints.',
+    'AI and Machine Learning': 'Applied LLM engineering, ML evaluation pipelines, and math foundations.',
+    'Career Development': 'ATS resume systems, portfolio engineering, and offer negotiation guides.',
+  };
+
+  for (const cat of STORE_CATEGORY_SECTIONS) {
+    const items = ordered.filter((p) => p.category === cat);
+    if (items.length > 0) {
+      sections.push({
+        id: `cat-${cat.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+        title: cat,
+        subtitle: categorySubtitles[cat] || `${cat} digital editions.`,
+        kind: 'category',
+        items,
+      });
+    }
+  }
+
+  // Also include any custom store category created by admin outside the 5 standard labels
+  const customCategories = Array.from(
+    new Set(
+      ordered
+        .map((p) => p.category)
+        .filter((cat) => !(STORE_CATEGORY_SECTIONS as readonly string[]).includes(cat))
+    )
+  );
+  for (const customCat of customCategories) {
+    const items = ordered.filter((p) => p.category === customCat);
+    if (items.length > 0) {
+      sections.push({
+        id: `cat-${customCat.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+        title: customCat,
+        subtitle: `Digital learning editions in ${customCat}.`,
+        kind: 'category',
+        items,
+      });
+    }
+  }
+
+  return sections;
+}
+

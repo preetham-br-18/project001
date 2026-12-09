@@ -26,6 +26,7 @@ import {
   formatCurrency,
   getOfferStatus,
   isProductAvailableForPurchase,
+  isStoreProduct,
 } from '../utils/pricingUtils';
 
 declare global {
@@ -193,7 +194,7 @@ export const StudentMonetizationSection: React.FC = () => {
   }, [user?.uid]);
 
   const activeProducts = useMemo(
-    () => products.filter((p) => isProductAvailableForPurchase(p)),
+    () => products.filter((p) => isProductAvailableForPurchase(p) && !isStoreProduct(p)),
     [products]
   );
 

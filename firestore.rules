@@ -240,16 +240,24 @@ service cloud.firestore {
     function isValidPaidProduct(data, productId) {
       return data.keys().hasAll(['id', 'name', 'category', 'originalPrice', 'sellingPrice', 'isActive', 'isVisible']) &&
         data.keys().hasOnly([
-          'id', 'name', 'description', 'fullDetails', 'category', 'thumbnailUrl',
+          'id', 'name', 'subtitle', 'description', 'fullDetails', 'category',
+          'catalogScope', 'productType', 'thumbnailUrl',
           'originalPrice', 'sellingPrice', 'discountPercentage', 'discountAmount',
-          'features', 'accessDuration', 'currency', 'isActive', 'isVisible',
-          'isFeatured', 'isPopular', 'isRecommended', 'badgeLabel', 'limitedTimeOffer',
-          'offerStartDate', 'offerExpiryDate', 'displayOrder', 'isDeleted',
-          'createdAt', 'updatedAt'
+          'features', 'whatYouWillLearn', 'chapters', 'whoShouldBuy', 'faq',
+          'previewSampleText', 'previewFileUrl', 'previewFileName',
+          'digitalFileId', 'digitalFileName', 'digitalFileSizeBytes', 'digitalFormat', 'pageCount',
+          'ratingAverage', 'reviewCount',
+          'accessDuration', 'currency', 'isActive', 'isVisible',
+          'isFeatured', 'isBestSeller', 'isNewArrival', 'isPopular', 'isRecommended',
+          'badgeLabel', 'limitedTimeOffer', 'offerStartDate', 'offerExpiryDate',
+          'displayOrder', 'isDeleted', 'createdAt', 'updatedAt'
         ]) &&
         data.id is string && data.id == productId && data.id.size() <= 128 &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 200 &&
+        (!('subtitle' in data) || (data.subtitle is string && data.subtitle.size() <= 240)) &&
         data.category is string && data.category.size() >= 1 && data.category.size() <= 100 &&
+        (!('catalogScope' in data) || (data.catalogScope is string && data.catalogScope in ['career_kit', 'store'])) &&
+        (!('productType' in data) || (data.productType is string && data.productType in ['ebook', 'guide', 'prep_kit', 'bundle', 'template', 'course_material'])) &&
         data.originalPrice is number && data.originalPrice >= 0 &&
         data.sellingPrice is number && data.sellingPrice >= 0 && data.sellingPrice <= data.originalPrice &&
         data.isActive is bool &&
@@ -262,8 +270,24 @@ service cloud.firestore {
         (!('thumbnailUrl' in data) || (data.thumbnailUrl is string && data.thumbnailUrl.size() <= 2048)) &&
         (!('accessDuration' in data) || (data.accessDuration is string && data.accessDuration.size() <= 100)) &&
         (!('currency' in data) || (data.currency is string && data.currency.size() <= 12)) &&
-        (!('features' in data) || (data.features is list && data.features.size() <= 40)) &&
+        (!('features' in data) || (data.features is list && data.features.size() <= 40 && (data.features.size() == 0 || data.features[0] is string))) &&
+        (!('whatYouWillLearn' in data) || (data.whatYouWillLearn is list && data.whatYouWillLearn.size() <= 40 && (data.whatYouWillLearn.size() == 0 || data.whatYouWillLearn[0] is string))) &&
+        (!('chapters' in data) || (data.chapters is list && data.chapters.size() <= 80 && (data.chapters.size() == 0 || data.chapters[0] is string))) &&
+        (!('whoShouldBuy' in data) || (data.whoShouldBuy is list && data.whoShouldBuy.size() <= 40 && (data.whoShouldBuy.size() == 0 || data.whoShouldBuy[0] is string))) &&
+        (!('faq' in data) || (data.faq is list && data.faq.size() <= 30 && (data.faq.size() == 0 || data.faq[0] is map))) &&
+        (!('previewSampleText' in data) || (data.previewSampleText is string && data.previewSampleText.size() <= 12000)) &&
+        (!('previewFileUrl' in data) || (data.previewFileUrl is string && data.previewFileUrl.size() <= 2048)) &&
+        (!('previewFileName' in data) || (data.previewFileName is string && data.previewFileName.size() <= 255)) &&
+        (!('digitalFileId' in data) || (data.digitalFileId is string && data.digitalFileId.size() <= 128)) &&
+        (!('digitalFileName' in data) || (data.digitalFileName is string && data.digitalFileName.size() <= 255)) &&
+        (!('digitalFileSizeBytes' in data) || (data.digitalFileSizeBytes is number && data.digitalFileSizeBytes >= 0)) &&
+        (!('digitalFormat' in data) || (data.digitalFormat is string && data.digitalFormat.size() <= 100)) &&
+        (!('pageCount' in data) || (data.pageCount is number && data.pageCount >= 0 && data.pageCount <= 50000)) &&
+        (!('ratingAverage' in data) || (data.ratingAverage is number && data.ratingAverage >= 0 && data.ratingAverage <= 5)) &&
+        (!('reviewCount' in data) || (data.reviewCount is number && data.reviewCount >= 0)) &&
         (!('isFeatured' in data) || data.isFeatured is bool) &&
+        (!('isBestSeller' in data) || data.isBestSeller is bool) &&
+        (!('isNewArrival' in data) || data.isNewArrival is bool) &&
         (!('isPopular' in data) || data.isPopular is bool) &&
         (!('isRecommended' in data) || data.isRecommended is bool) &&
         (!('limitedTimeOffer' in data) || data.limitedTimeOffer is bool) &&
@@ -311,7 +335,9 @@ service cloud.firestore {
         data.keys().hasOnly([
           'id', 'orderId', 'cfOrderId', 'paymentSessionId', 'transactionId', 'paymentGateway', 'gatewaySignature',
           'userId', 'userName', 'userEmail', 'productId', 'productName',
-          'productCategory', 'accessDuration', 'originalPrice', 'sellingPriceAtPurchase',
+          'productCategory', 'accessDuration',
+          'catalogScopeSnapshot', 'productThumbnailSnapshot', 'digitalFileIdSnapshot', 'digitalFileNameSnapshot', 'digitalFormatSnapshot',
+          'originalPrice', 'sellingPriceAtPurchase',
           'offerId', 'couponCode', 'offerTitle', 'offerDiscount', 'finalAmount',
           'currency', 'status', 'accessStatus', 'failureReason',
           'grantedByAdminId', 'grantedByAdminEmail', 'revokedReason',
@@ -329,6 +355,11 @@ service cloud.firestore {
         data.finalAmount is number && data.finalAmount >= 0 &&
         data.status is string && data.status in ['pending', 'successful', 'failed', 'refunded'] &&
         data.accessStatus is string && data.accessStatus in ['none', 'granted', 'revoked'] &&
+        (!('catalogScopeSnapshot' in data) || (data.catalogScopeSnapshot is string && data.catalogScopeSnapshot in ['career_kit', 'store'])) &&
+        (!('productThumbnailSnapshot' in data) || (data.productThumbnailSnapshot is string && data.productThumbnailSnapshot.size() <= 2048)) &&
+        (!('digitalFileIdSnapshot' in data) || (data.digitalFileIdSnapshot is string && data.digitalFileIdSnapshot.size() <= 128)) &&
+        (!('digitalFileNameSnapshot' in data) || (data.digitalFileNameSnapshot is string && data.digitalFileNameSnapshot.size() <= 255)) &&
+        (!('digitalFormatSnapshot' in data) || (data.digitalFormatSnapshot is string && data.digitalFormatSnapshot.size() <= 100)) &&
         (!('offerDiscount' in data) || (data.offerDiscount is number && data.offerDiscount >= 0)) &&
         (!('paymentGateway' in data) || (data.paymentGateway is string && data.paymentGateway in ['cashfree', 'admin_grant', 'none'])) &&
         (!('transactionId' in data) || (data.transactionId is string && data.transactionId.size() <= 128)) &&
@@ -348,6 +379,24 @@ service cloud.firestore {
         (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 64)) &&
         (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64)) &&
         (!('verifiedAt' in data) || (data.verifiedAt is string && data.verifiedAt.size() <= 64));
+    }
+
+    function isValidProductReview(data, reviewId) {
+      return data.keys().hasAll([
+          'id', 'productId', 'userId', 'userName', 'rating', 'comment', 'verifiedPurchase', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'productId', 'userId', 'userName', 'rating', 'comment', 'verifiedPurchase', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == reviewId && data.id.size() <= 128 &&
+        data.productId is string && data.productId.size() >= 1 && data.productId.size() <= 128 &&
+        data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+        data.userName is string && data.userName.size() >= 1 && data.userName.size() <= 150 &&
+        data.rating is number && data.rating >= 1 && data.rating <= 5 &&
+        data.comment is string && data.comment.size() >= 3 && data.comment.size() <= 2000 &&
+        data.verifiedPurchase is bool &&
+        data.createdAt is string && data.createdAt.size() <= 64 &&
+        data.updatedAt is string && data.updatedAt.size() <= 64;
     }
 
     function isApprovedCompany(uid) {
@@ -772,6 +821,19 @@ service cloud.firestore {
         )
       );
       allow delete: if isAdmin() && isValidId(purchaseId);
+    }
+
+    match /productReviews/{reviewId} {
+      allow get: if isAuthenticated() && isValidId(reviewId) && (
+        isAdmin() ||
+        (resource != null && resource.data.verifiedPurchase == true)
+      );
+      allow list: if isAuthenticated() && (
+        isAdmin() ||
+        resource.data.verifiedPurchase == true
+      );
+      allow create, update: if isAdmin() && isValidId(reviewId) && isValidProductReview(incoming(), reviewId);
+      allow delete: if isAdmin() && isValidId(reviewId);
     }
 
     match /settings/{settingId} {

@@ -34,7 +34,9 @@ import {
   OfferCoupon,
   PurchaseRecord,
   CouponValidationResult,
-  MonetizationAnalytics
+  MonetizationAnalytics,
+  ProductReview,
+  ProtectedPurchaseAccessPayload
 } from '../types';
 import {
   applyOfferToProduct,
@@ -7980,10 +7982,14 @@ class DataService {
     const now = new Date().toISOString();
     const orig = roundMoney(Number(product.originalPrice));
     const sell = roundMoney(Number(product.sellingPrice));
+    const cleanList = (arr?: string[]) =>
+      Array.isArray(arr) ? arr.map((item) => item.trim()).filter(Boolean) : undefined;
+
     const normalized: PaidProduct = {
       ...product,
       id: product.id.trim().replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase(),
       name: product.name.trim(),
+      subtitle: product.subtitle?.trim() || undefined,
       description: product.description.trim(),
       fullDetails: (product.fullDetails || product.description).trim(),
       category: product.category.trim(),
@@ -7992,6 +7998,23 @@ class DataService {
       discountPercentage: computeDiscountPercentage(orig, sell),
       discountAmount: roundMoney(Math.max(0, orig - sell)),
       features: Array.isArray(product.features) ? product.features.map((f) => f.trim()).filter(Boolean) : [],
+      whatYouWillLearn: cleanList(product.whatYouWillLearn),
+      chapters: cleanList(product.chapters),
+      whoShouldBuy: cleanList(product.whoShouldBuy),
+      faq: Array.isArray(product.faq)
+        ? product.faq
+            .map((item) => ({
+              question: (item.question || '').trim(),
+              answer: (item.answer || '').trim(),
+            }))
+            .filter((item) => item.question && item.answer)
+        : undefined,
+      previewSampleText: product.previewSampleText?.trim() || undefined,
+      previewFileUrl: product.previewFileUrl?.trim() || undefined,
+      previewFileName: product.previewFileName?.trim() || undefined,
+      digitalFileId: product.digitalFileId?.trim() || undefined,
+      digitalFileName: product.digitalFileName?.trim() || undefined,
+      digitalFormat: product.digitalFormat?.trim() || undefined,
       accessDuration: (product.accessDuration || 'Lifetime').trim(),
       currency: (product.currency || 'INR').toUpperCase().trim(),
       isDeleted: Boolean(product.isDeleted),
@@ -8438,6 +8461,7 @@ class DataService {
     couponCode?: string;
     userName?: string;
     customerPhone?: string;
+    returnTab?: 'career' | 'store';
   }): Promise<{
     gateway: 'cashfree';
     gatewayConfigured: boolean;
@@ -8509,6 +8533,31 @@ class DataService {
           ).catch(() => {});
         }
       } catch {}
+    } else if (data.status === 'successful' && !data.alreadyVerified) {
+      // Create at most ONE deterministic purchase notification to prevent duplicate alerts
+      const targetPurchase = data.purchase as PurchaseRecord;
+      const uid = targetPurchase.userId;
+      if (uid) {
+        const notifId = `notif_${uid}_purchase_${targetPurchase.id}`;
+        const existingLocal = this.getLocal<AppNotification[]>('notifications', []);
+        if (!existingLocal.some((n) => n.id === notifId)) {
+          const notif: AppNotification = {
+            id: notifId,
+            userId: uid,
+            title: 'Digital Purchase Unlocked',
+            message: `Your purchase for "${targetPurchase.productName}" (Order ${targetPurchase.orderId}) is verified. Access it anytime in My Purchases.`,
+            type: 'purchase_unlocked',
+            isRead: false,
+            createdAt: new Date().toISOString(),
+          };
+          const updatedNotifs = [notif, ...existingLocal].slice(0, 50);
+          this.setLocal('notifications', updatedNotifs);
+          this.emit(`notifications_${uid}`, updatedNotifs.filter((n) => n.userId === uid));
+          if (await canQueryFirestoreWithAuth()) {
+            withTimeout(setDoc(safeDoc('notifications', notifId), cleanFirestoreData(notif)), 4000).catch(() => {});
+          }
+        }
+      }
     }
 
     this.emit('purchases_refresh', Date.now());
@@ -8657,6 +8706,119 @@ class DataService {
     purchases: PurchaseRecord[]
   ): MonetizationAnalytics {
     return computeMonetizationAnalytics(products, offers, purchases);
+  }
+
+  public async uploadStoreAsset(params: {
+    kind: 'cover' | 'preview' | 'deliverable';
+    fileName: string;
+    mimeType: string;
+    base64Data: string;
+    productId?: string;
+  }): Promise<{
+    assetId: string;
+    kind: 'cover' | 'preview' | 'deliverable';
+    fileName: string;
+    mimeType: string;
+    sizeBytes: number;
+    publicUrl: string | null;
+  }> {
+    const headers = await this.getAuthHeaders();
+    const res = await fetch('/api/admin/store/upload-asset', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(params),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.assetId) {
+      throw new Error(data?.error || 'Asset upload failed.');
+    }
+    return data;
+  }
+
+  public async getProtectedPurchaseAccess(
+    purchaseId: string
+  ): Promise<ProtectedPurchaseAccessPayload> {
+    const headers = await this.getAuthHeaders();
+    const res = await fetch(`/api/store/purchases/${encodeURIComponent(purchaseId)}/access`, {
+      headers,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.success) {
+      throw new Error(data?.error || 'Unable to verify digital content access.');
+    }
+    return data;
+  }
+
+  public async downloadProtectedPurchaseFile(
+    purchaseId: string,
+    fallbackFileName?: string
+  ): Promise<string> {
+    const headers = await this.getAuthHeaders();
+    const res = await fetch(`/api/store/purchases/${encodeURIComponent(purchaseId)}/download`, {
+      headers,
+    });
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData?.error || 'Download authorization failed.');
+    }
+    const disposition = res.headers.get('content-disposition') || '';
+    const match = disposition.match(/filename="([^"]+)"/i);
+    const resolvedFileName = match?.[1] || fallbackFileName || 'virintern-digital-edition';
+
+    const blob = await res.blob();
+    const objectUrl = URL.createObjectURL(blob);
+    try {
+      const anchor = document.createElement('a');
+      anchor.href = objectUrl;
+      anchor.download = resolvedFileName;
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+    } finally {
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+    }
+    return resolvedFileName;
+  }
+
+  public async getProductReviews(productId: string): Promise<{
+    reviews: ProductReview[];
+    ratingAverage?: number;
+    reviewCount: number;
+  }> {
+    try {
+      const res = await fetch(`/api/store/products/${encodeURIComponent(productId)}/reviews`);
+      if (res.ok) {
+        const data = await res.json();
+        return {
+          reviews: Array.isArray(data?.reviews) ? data.reviews : [],
+          ratingAverage: typeof data?.ratingAverage === 'number' ? data.ratingAverage : undefined,
+          reviewCount: Number(data?.reviewCount || 0),
+        };
+      }
+    } catch {}
+    return { reviews: [], ratingAverage: undefined, reviewCount: 0 };
+  }
+
+  public async submitProductReview(
+    productId: string,
+    payload: { rating: number; comment: string; userName?: string }
+  ): Promise<{
+    review: ProductReview;
+    ratingAverage?: number;
+    reviewCount: number;
+  }> {
+    const headers = await this.getAuthHeaders();
+    const res = await fetch(`/api/store/products/${encodeURIComponent(productId)}/reviews`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.review) {
+      throw new Error(data?.error || 'Unable to submit verified review.');
+    }
+    this.emit('paid_products_refresh', Date.now());
+    return data;
   }
 }
 

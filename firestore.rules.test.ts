@@ -770,6 +770,75 @@ describe('VirIntern Production Firestore Security Rules', () => {
         updatedAt: NOW_ISO,
       })
     );
+
+    // Admin can publish a VirIntern Store digital product with chapters, FAQ & private deliverable metadata
+    await assertSucceeds(
+      setDoc(doc(admDb, 'paidProducts', 'store_ebook_interview_1'), {
+        id: 'store_ebook_interview_1',
+        name: 'System Design Interview Playbook',
+        subtitle: 'Architecture patterns, trade-offs, and 25 real case studies',
+        description: 'Practical interview mastery guide for engineering students.',
+        fullDetails: 'Covers distributed caches, sharding, queues, and API design.',
+        category: 'Interview Preparation',
+        catalogScope: 'store',
+        productType: 'ebook',
+        originalPrice: 799,
+        sellingPrice: 299,
+        discountPercentage: 62.58,
+        discountAmount: 500,
+        features: ['Lifetime access', 'Downloadable PDF edition'],
+        whatYouWillLearn: ['Load balancing & caching', 'Database scaling'],
+        chapters: ['Chapter 1: Latency vs Throughput', 'Chapter 2: Caching'],
+        whoShouldBuy: ['Final-year CS students', 'Backend internship applicants'],
+        faq: [{ question: 'Is lifetime access included?', answer: 'Yes.' }],
+        digitalFileId: 'asset_private_sysdesign_pdf',
+        digitalFileName: 'system-design-playbook.pdf',
+        digitalFormat: 'PDF • 180 Pages',
+        pageCount: 180,
+        accessDuration: 'Lifetime',
+        currency: 'INR',
+        isActive: true,
+        isVisible: true,
+        isFeatured: true,
+        isBestSeller: true,
+        isNewArrival: false,
+        displayOrder: 2,
+        isDeleted: false,
+        createdAt: NOW_ISO,
+        updatedAt: NOW_ISO,
+      })
+    );
+
+    // Student cannot forge verified product reviews directly in Firestore
+    await assertFails(
+      setDoc(doc(aDb, 'productReviews', 'rev_forged_1'), {
+        id: 'rev_forged_1',
+        productId: 'store_ebook_interview_1',
+        userId: INTERN_A_UID,
+        userName: 'Intern Alpha',
+        rating: 5,
+        comment: 'Forged five star review',
+        verifiedPurchase: true,
+        createdAt: NOW_ISO,
+        updatedAt: NOW_ISO,
+      })
+    );
+
+    // Admin/server-approved verified review succeeds and is readable by authenticated students
+    await assertSucceeds(
+      setDoc(doc(admDb, 'productReviews', 'rev_verified_1'), {
+        id: 'rev_verified_1',
+        productId: 'store_ebook_interview_1',
+        userId: INTERN_A_UID,
+        userName: 'Intern Alpha',
+        rating: 5,
+        comment: 'Clear real-world architecture diagrams and practical trade-offs.',
+        verifiedPurchase: true,
+        createdAt: NOW_ISO,
+        updatedAt: NOW_ISO,
+      })
+    );
+    await assertSucceeds(getDoc(doc(bDb, 'productReviews', 'rev_verified_1')));
   });
 
   // =========================================================================

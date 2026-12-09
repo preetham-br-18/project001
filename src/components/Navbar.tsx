@@ -15,6 +15,7 @@ import {
   LayoutDashboard,
   Menu,
   X,
+  ShoppingBag,
 } from 'lucide-react';
 import { AppNotification } from '../types';
 import { useAuth } from '../contexts/AuthContext';
@@ -27,6 +28,7 @@ export type ActiveTab =
   | 'domains'
   | 'leaderboard'
   | 'career'
+  | 'store'
   | 'verify'
   | 'opportunities'
   | 'admin'
@@ -36,12 +38,14 @@ export type ActiveTab =
 interface NavbarProps {
   activeTab: ActiveTab;
   onSelectTab: (tab: ActiveTab) => void;
+  onOpenStorePurchases?: () => void;
   onOpenAuth: (mode?: 'login' | 'register') => void;
 }
 
 export const Navbar: React.FC<NavbarProps> = ({
   activeTab,
   onSelectTab,
+  onOpenStorePurchases,
   onOpenAuth,
 }) => {
   const { user, isAdmin, logout } = useAuth();
@@ -116,6 +120,12 @@ export const Navbar: React.FC<NavbarProps> = ({
       label: 'Career Kit',
       icon: <Award className="w-4 h-4 shrink-0" />,
       show: Boolean(user && user.role !== 'company'),
+    },
+    {
+      id: 'store',
+      label: 'VirIntern Store',
+      icon: <ShoppingBag className="w-4 h-4 shrink-0" />,
+      show: !user || user.role !== 'company',
     },
     {
       id: 'opportunities',
@@ -320,6 +330,23 @@ export const Navbar: React.FC<NavbarProps> = ({
                           </div>
                         </div>
                         <div className="p-1.5 space-y-0.5">
+                          {user.role !== 'company' && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (onOpenStorePurchases) {
+                                  onOpenStorePurchases();
+                                } else {
+                                  onSelectTab('store');
+                                }
+                                setShowUserMenu(false);
+                              }}
+                              className="w-full flex items-center gap-2.5 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 rounded-xl cursor-pointer"
+                            >
+                              <ShoppingBag className="w-4 h-4 text-[#0A66C2]" />
+                              <span>My Purchases</span>
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => {
