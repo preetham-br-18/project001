@@ -51,7 +51,6 @@ interface AuthContextValue {
   logout: () => Promise<void>;
   refreshUser: () => Promise<void>;
   updateLocalUser: (updated: UserProfile) => void;
-  updateUserPhoto: (photoURL: string) => Promise<UserProfile>;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -690,28 +689,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     persistSessionUser(updated);
   };
 
-  const updateUserPhoto = async (photoURL: string): Promise<UserProfile> => {
-    if (!user) {
-      throw new Error('You must be signed in to update your profile photo.');
-    }
-    const cleanUrl = photoURL.trim();
-    if (firebaseUser) {
-      await updateProfile(firebaseUser, { photoURL: cleanUrl }).catch(() => {});
-    }
-    const updatedForStorage: UserProfile = {
-      ...user,
-      photoURL: cleanUrl,
-      updatedAt: new Date().toISOString(),
-    };
-    await dataService.saveUser(updatedForStorage);
-    const sessionProfile: UserProfile = {
-      ...updatedForStorage,
-      photoURL: cleanUrl || undefined,
-    };
-    persistSessionUser(sessionProfile);
-    return sessionProfile;
-  };
-
   const isAdmin = Boolean(
     user &&
       firebaseUser &&
@@ -745,7 +722,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         logout,
         refreshUser,
         updateLocalUser,
-        updateUserPhoto,
       }}
     >
       {children}

@@ -2,7 +2,6 @@ interface AppletFirebaseConfig {
   apiKey?: string;
   authDomain?: string;
   projectId?: string;
-  storageBucket?: string;
   messagingSenderId?: string;
   appId?: string;
   measurementId?: string;
@@ -22,7 +21,6 @@ const VERIFIED_A327C_CONFIG = {
   apiKey: 'AIzaSyCCXAqn57Z7XIWkQi5Dh4sCCqQE6V7CLCM',
   authDomain: 'virintern-a327c.firebaseapp.com',
   projectId: 'virintern-a327c',
-  storageBucket: 'virintern-a327c.firebasestorage.app',
   messagingSenderId: '603031513869',
   appId: '1:603031513869:web:b1bb16c6475375a7d4de44',
   measurementId: 'G-NBHYZHY385',
@@ -50,7 +48,6 @@ const resolvedApiKey =
       VERIFIED_A327C_CONFIG.apiKey;
 
 const envAuthDomain = cleanConfigValue(import.meta.env.VITE_FIREBASE_AUTH_DOMAIN);
-const envStorageBucket = cleanConfigValue(import.meta.env.VITE_FIREBASE_STORAGE_BUCKET);
 const envSenderId = cleanConfigValue(import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID);
 const envAppId = cleanConfigValue(import.meta.env.VITE_FIREBASE_APP_ID);
 const envMeasurementId = cleanConfigValue(import.meta.env.VITE_FIREBASE_MEASUREMENT_ID);
@@ -63,11 +60,6 @@ export const firebaseConfig = {
       : (appletProjectId === EXPECTED_FIREBASE_PROJECT_ID && cleanConfigValue(appletConfig.authDomain)) ||
         VERIFIED_A327C_CONFIG.authDomain,
   projectId: EXPECTED_FIREBASE_PROJECT_ID,
-  storageBucket:
-    !hasProjectMismatch && envStorageBucket.startsWith(`${EXPECTED_FIREBASE_PROJECT_ID}.`)
-      ? envStorageBucket
-      : (appletProjectId === EXPECTED_FIREBASE_PROJECT_ID && cleanConfigValue(appletConfig.storageBucket)) ||
-        VERIFIED_A327C_CONFIG.storageBucket,
   messagingSenderId:
     !hasProjectMismatch && envSenderId
       ? envSenderId

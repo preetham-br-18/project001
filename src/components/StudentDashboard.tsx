@@ -19,7 +19,6 @@ import {
   RefreshCw,
   Award,
   Briefcase,
-  Camera,
   ArrowRight,
 } from 'lucide-react';
 import {
@@ -38,7 +37,6 @@ import { DynamicIcon } from './IconHelper';
 import { OfferLetterModal, TasksGuideModal } from './OfferLetterAndGuideModals';
 import { validateTaskSubmissionInput } from '../utils/submissionValidation';
 import { UserAvatar } from './UserAvatar';
-import { ProfilePhotoModal } from './ProfilePhotoUploader';
 import {
   AnimatedCounter,
   StaggerGrid,
@@ -60,7 +58,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   onNavigateCareer,
   onNavigateOpportunities,
 }) => {
-  const { user, refreshUser, updateLocalUser, updateUserPhoto } = useAuth();
+  const { user, refreshUser, updateLocalUser } = useAuth();
   const [domains, setDomains] = useState<DomainItem[]>([]);
   const [internship, setInternship] = useState<InternshipRecord | null>(null);
   const [submissions, setSubmissions] = useState<TaskSubmission[]>([]);
@@ -68,7 +66,6 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   const [selectedTaskNum, setSelectedTaskNum] = useState<number>(1);
   const [showOfferModal, setShowOfferModal] = useState(false);
   const [showGuideModal, setShowGuideModal] = useState(false);
-  const [showPhotoModal, setShowPhotoModal] = useState(false);
 
   // E-Agreement state
   const [agreeChecked, setAgreeChecked] = useState(false);
@@ -628,9 +625,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
               name={user.name}
               photoURL={user.photoURL}
               size="lg"
-              shape="rounded"
-              onEditClick={() => setShowPhotoModal(true)}
-              editLabel="Upload or change profile photo"
+              shape="circle"
             />
           </div>
 
@@ -654,14 +649,6 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
             <p className="text-xs text-slate-500">1-Month Structured Virtual Program · 5 Sequential Milestones</p>
 
             <div className="flex flex-wrap items-center gap-2 pt-1.5">
-              <button
-                type="button"
-                onClick={() => setShowPhotoModal(true)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold transition-colors cursor-pointer"
-              >
-                <Camera className="w-3.5 h-3.5 text-[#0A66C2]" />
-                {user.photoURL ? 'Change Photo' : 'Upload Photo'}
-              </button>
               <button
                 type="button"
                 onClick={() => setShowGuideModal(true)}
@@ -1272,17 +1259,6 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         </div>
       )}
 
-      <ProfilePhotoModal
-        isOpen={showPhotoModal}
-        onClose={() => setShowPhotoModal(false)}
-        currentPhotoUrl={user.photoURL}
-        displayName={user.name}
-        targetId={user.uid}
-        mode="profile"
-        onSaved={async (newUrl) => {
-          await updateUserPhoto(newUrl);
-        }}
-      />
       <OfferLetterModal
         isOpen={showOfferModal}
         onClose={() => setShowOfferModal(false)}

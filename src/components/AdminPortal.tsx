@@ -19,7 +19,6 @@ import {
   Briefcase,
   Ban,
   Trash2,
-  Camera,
   Search,
 } from 'lucide-react';
 import {
@@ -38,15 +37,13 @@ import { exportToCsv } from '../utils/adminUtils';
 import { getSafeExternalHref } from '../utils/urlValidation';
 import { AdminPricingMonetization } from './AdminPricingMonetization';
 import { UserAvatar } from './UserAvatar';
-import { ProfilePhotoModal } from './ProfilePhotoUploader';
 import { AnimatedCounter, VIRINTERN_EASE } from './MotionPrimitives';
 
 type AdminSubTab = 'queue' | 'roster' | 'domains' | 'companies' | 'monetization' | 'audit';
 
 export const AdminPortal: React.FC = () => {
-  const { user, isAdmin, loading, adminRecord, updateUserPhoto } = useAuth();
+  const { user, isAdmin, loading, adminRecord } = useAuth();
   const [subTab, setSubTab] = useState<AdminSubTab>('queue');
-  const [showAdminPhotoModal, setShowAdminPhotoModal] = useState(false);
   const [queueSearch, setQueueSearch] = useState('');
   const [rosterSearch, setRosterSearch] = useState('');
   const [rosterLimit, setRosterLimit] = useState(25);
@@ -456,9 +453,7 @@ export const AdminPortal: React.FC = () => {
             name={user?.name || 'Admin'}
             photoURL={user?.photoURL}
             size="md"
-            shape="rounded"
-            onEditClick={() => setShowAdminPhotoModal(true)}
-            editLabel="Upload or change administrator profile photo"
+            shape="circle"
           />
           <div className="min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
@@ -469,19 +464,9 @@ export const AdminPortal: React.FC = () => {
                 <Shield className="w-3 h-3" /> {adminRecord?.status || 'active'} admin
               </span>
             </div>
-            <div className="flex flex-wrap items-center gap-2 mt-1">
-              <p className="text-xs text-slate-600 tabular-nums">
-                Signed in as {user?.email || user?.uid} · {pendingCount} pending submissions · {users.length} total users
-              </p>
-              <button
-                type="button"
-                onClick={() => setShowAdminPhotoModal(true)}
-                className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0A66C2] hover:underline cursor-pointer"
-              >
-                <Camera className="w-3 h-3" />
-                {user?.photoURL ? 'Change Photo' : 'Upload Photo'}
-              </button>
-            </div>
+            <p className="text-xs text-slate-600 tabular-nums mt-1">
+              Signed in as {user?.email || user?.uid} · {pendingCount} pending submissions · {users.length} total users
+            </p>
           </div>
         </div>
 
@@ -1713,19 +1698,6 @@ export const AdminPortal: React.FC = () => {
             </div>
           )}
         </div>
-      )}
-      {showAdminPhotoModal && user?.uid && (
-        <ProfilePhotoModal
-          isOpen={showAdminPhotoModal}
-          onClose={() => setShowAdminPhotoModal(false)}
-          currentPhotoUrl={user.photoURL}
-          displayName={user.name}
-          targetId={user.uid}
-          mode="profile"
-          onSaved={async (newUrl) => {
-            await updateUserPhoto(newUrl);
-          }}
-        />
       )}
     </div>
   );

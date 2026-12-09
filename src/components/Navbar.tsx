@@ -13,7 +13,6 @@ import {
   CheckCheck,
   Briefcase,
   LayoutDashboard,
-  Camera,
   Menu,
   X,
 } from 'lucide-react';
@@ -21,7 +20,6 @@ import { AppNotification } from '../types';
 import { useAuth } from '../contexts/AuthContext';
 import { dataService } from '../services/dataService';
 import { UserAvatar } from './UserAvatar';
-import { ProfilePhotoModal } from './ProfilePhotoUploader';
 
 export type ActiveTab =
   | 'home'
@@ -46,12 +44,11 @@ export const Navbar: React.FC<NavbarProps> = ({
   onSelectTab,
   onOpenAuth,
 }) => {
-  const { user, isAdmin, logout, updateUserPhoto } = useAuth();
+  const { user, isAdmin, logout } = useAuth();
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [showNotifs, setShowNotifs] = useState(false);
   const [showUserMenu, setShowUserMenu] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [photoModalOpen, setPhotoModalOpen] = useState(false);
 
   const notifsRef = useRef<HTMLDivElement | null>(null);
   const userMenuRef = useRef<HTMLDivElement | null>(null);
@@ -311,11 +308,6 @@ export const Navbar: React.FC<NavbarProps> = ({
                             name={user.name}
                             photoURL={user.photoURL}
                             size="md"
-                            onEditClick={() => {
-                              setShowUserMenu(false);
-                              setPhotoModalOpen(true);
-                            }}
-                            editLabel="Update profile photo"
                           />
                           <div className="min-w-0 flex-1">
                             <p className="font-bold text-xs text-slate-900 truncate">
@@ -328,17 +320,6 @@ export const Navbar: React.FC<NavbarProps> = ({
                           </div>
                         </div>
                         <div className="p-1.5 space-y-0.5">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setShowUserMenu(false);
-                              setPhotoModalOpen(true);
-                            }}
-                            className="w-full flex items-center gap-2.5 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 rounded-xl cursor-pointer"
-                          >
-                            <Camera className="w-4 h-4 text-[#0A66C2]" />
-                            <span>{user.photoURL ? 'Change Profile Photo' : 'Upload Profile Photo'}</span>
-                          </button>
                           <button
                             type="button"
                             onClick={() => {
@@ -435,20 +416,6 @@ export const Navbar: React.FC<NavbarProps> = ({
           )}
         </AnimatePresence>
       </header>
-
-      {user && (
-        <ProfilePhotoModal
-          isOpen={photoModalOpen}
-          onClose={() => setPhotoModalOpen(false)}
-          currentPhotoUrl={user.photoURL}
-          displayName={user.name}
-          targetId={user.uid}
-          mode="profile"
-          onSaved={async (newUrl) => {
-            await updateUserPhoto(newUrl);
-          }}
-        />
-      )}
     </>
   );
 };

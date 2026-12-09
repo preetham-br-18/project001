@@ -8,7 +8,6 @@ import {
   ShieldCheck,
   Layers,
   Trophy,
-  Camera,
   Sparkles,
   TrendingUp,
   Compass,
@@ -24,7 +23,6 @@ import { CertificateModal } from './OfferLetterAndGuideModals';
 import { OpportunitiesPortal } from './OpportunitiesPortal';
 import { normalizeAndValidateExternalUrl } from '../utils/urlValidation';
 import { UserAvatar } from './UserAvatar';
-import { ProfilePhotoModal } from './ProfilePhotoUploader';
 import { useToast } from './ToastProvider';
 import {
   AnimatedCounter,
@@ -816,7 +814,7 @@ export const OpportunitiesView: React.FC<{
 };
 
 export const ProfileSettingsView: React.FC = () => {
-  const { user, isAdmin, updateLocalUser, updateUserPhoto } = useAuth();
+  const { user, isAdmin, updateLocalUser } = useAuth();
   const { showToast } = useToast();
   const [name, setName] = useState(user?.name || '');
   const [bio, setBio] = useState(user?.bio || '');
@@ -830,7 +828,6 @@ export const ProfileSettingsView: React.FC = () => {
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [saveError, setSaveError] = useState('');
-  const [photoModalOpen, setPhotoModalOpen] = useState(false);
 
   useEffect(() => {
     if (!user) return;
@@ -896,39 +893,28 @@ export const ProfileSettingsView: React.FC = () => {
 
   return (
     <div className="max-w-2xl mx-auto px-4 sm:px-6 py-8 space-y-6">
-      {/* Editable Avatar Card for All Roles (Student, Company, Admin) */}
-      <div className="vi-card rounded-2xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div className="flex items-center gap-4">
-          <UserAvatar
-            name={user.name}
-            photoURL={user.photoURL}
-            size="xl"
-            onEditClick={() => setPhotoModalOpen(true)}
-            editLabel="Update profile photo"
-          />
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <h1 className="text-lg sm:text-xl font-extrabold text-slate-900 truncate">
-                {user.name}
-              </h1>
-              <span className="px-2 py-0.5 rounded-md bg-blue-50 text-[#0A66C2] border border-blue-200/70 text-[10px] font-bold uppercase">
-                {isAdmin ? 'Admin' : user.role}
-              </span>
-            </div>
-            <p className="text-xs text-slate-500 truncate mt-0.5">{user.email}</p>
-            <p className="text-[11px] text-slate-400 mt-1">
-              JPG, PNG, or WEBP up to 5 MB with interactive crop &amp; resize
-            </p>
+      {/* Profile Identity Card for All Roles (Student, Company, Admin) */}
+      <div className="vi-card rounded-2xl p-6 flex items-center gap-4">
+        <UserAvatar
+          name={user.name}
+          photoURL={user.photoURL}
+          size="xl"
+          shape="circle"
+        />
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <h1 className="text-lg sm:text-xl font-extrabold text-slate-900 truncate">
+              {user.name}
+            </h1>
+            <span className="px-2 py-0.5 rounded-md bg-blue-50 text-[#0A66C2] border border-blue-200/70 text-[10px] font-bold uppercase">
+              {isAdmin ? 'Admin' : user.role}
+            </span>
           </div>
+          <p className="text-xs text-slate-500 truncate mt-0.5">{user.email}</p>
+          <p className="text-[11px] text-slate-400 mt-1">
+            Account Profile &amp; Visibility Settings
+          </p>
         </div>
-        <button
-          type="button"
-          onClick={() => setPhotoModalOpen(true)}
-          className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-full border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-900 cursor-pointer shrink-0"
-        >
-          <Camera className="w-3.5 h-3.5 text-[#0A66C2]" />
-          {user.photoURL ? 'Change Photo' : 'Upload Photo'}
-        </button>
       </div>
 
       <form onSubmit={handleSave} className="vi-card rounded-2xl p-6 sm:p-8 space-y-4">
@@ -1037,18 +1023,6 @@ export const ProfileSettingsView: React.FC = () => {
           {saving ? 'Saving...' : 'Save Changes'}
         </button>
       </form>
-
-      <ProfilePhotoModal
-        isOpen={photoModalOpen}
-        onClose={() => setPhotoModalOpen(false)}
-        currentPhotoUrl={user.photoURL}
-        displayName={user.name}
-        targetId={user.uid}
-        mode="profile"
-        onSaved={async (newUrl) => {
-          await updateUserPhoto(newUrl);
-        }}
-      />
     </div>
   );
 };

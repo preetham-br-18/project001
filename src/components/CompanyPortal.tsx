@@ -24,7 +24,6 @@ import {
   Pencil,
   Send,
   GraduationCap,
-  Camera,
 } from 'lucide-react';
 import {
   CandidateProfileView,
@@ -44,7 +43,6 @@ import {
   normalizeResumeInput,
 } from '../utils/urlValidation';
 import { UserAvatar } from './UserAvatar';
-import { ProfilePhotoModal } from './ProfilePhotoUploader';
 import {
   AnimatedCounter,
   StaggerGrid,
@@ -80,13 +78,11 @@ const getAppStatusBadgeClasses = (status: JobApplicationStatus): string => {
 };
 
 export const CompanyPortal: React.FC = () => {
-  const { user, refreshUser, updateUserPhoto } = useAuth();
+  const { user, refreshUser } = useAuth();
   const [company, setCompany] = useState<CompanyProfile | null>(null);
   const [loadingCompany, setLoadingCompany] = useState(true);
   const [companyError, setCompanyError] = useState<string | null>(null);
   const [refreshingStatus, setRefreshingStatus] = useState(false);
-  const [showLogoModal, setShowLogoModal] = useState(false);
-  const [showRepPhotoModal, setShowRepPhotoModal] = useState(false);
 
   const [candidates, setCandidates] = useState<CandidateProfileView[]>([]);
   const [shortlists, setShortlists] = useState<ShortlistRecord[]>([]);
@@ -1052,9 +1048,7 @@ export const CompanyPortal: React.FC = () => {
             name={company.name}
             photoURL={getSafeExternalHref(company.logoUrl) || company.logoUrl}
             size="md"
-            shape="rounded"
-            onEditClick={() => setShowLogoModal(true)}
-            editLabel="Upload or update company logo"
+            shape="circle"
           />
           <div className="min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
@@ -1069,24 +1063,20 @@ export const CompanyPortal: React.FC = () => {
               {company.industry}
               {company.location ? ` · ${company.location}` : ''} · {company.officialEmail}
             </p>
-            <div className="flex flex-wrap items-center gap-2 mt-2">
-              <button
-                type="button"
-                onClick={() => setShowLogoModal(true)}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-semibold text-slate-700 cursor-pointer"
-              >
-                <Camera className="w-3 h-3 text-[#0A66C2]" />
-                {company.logoUrl ? 'Change Logo' : 'Upload Logo'}
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowRepPhotoModal(true)}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-semibold text-slate-700 cursor-pointer"
-              >
-                <UserAvatar name={user?.name} photoURL={user?.photoURL} size="xs" shape="circle" />
-                <span>{user?.photoURL ? 'Rep Photo' : 'Upload Rep Photo'}</span>
-              </button>
-            </div>
+            {(user?.name || company.contactPerson) && (
+              <div className="inline-flex items-center gap-2 mt-2 text-[11px] text-slate-600">
+                <UserAvatar
+                  name={user?.name || company.contactPerson}
+                  photoURL={user?.photoURL}
+                  size="xs"
+                  shape="circle"
+                />
+                <span>
+                  Representative:{' '}
+                  <strong className="text-slate-800">{user?.name || company.contactPerson}</strong>
+                </span>
+              </div>
+            )}
           </div>
         </div>
 
@@ -2041,34 +2031,6 @@ export const CompanyPortal: React.FC = () => {
             )}
           </div>
         </div>
-      )}
-      {showLogoModal && (
-        <ProfilePhotoModal
-          isOpen={showLogoModal}
-          onClose={() => setShowLogoModal(false)}
-          currentPhotoUrl={company.logoUrl}
-          displayName={company.name}
-          targetId={company.id}
-          mode="company_logo"
-          onSaved={async (newUrl) => {
-            const updated = await dataService.updateCompany(company.id, { logoUrl: newUrl });
-            setCompany(updated);
-          }}
-        />
-      )}
-
-      {showRepPhotoModal && user?.uid && (
-        <ProfilePhotoModal
-          isOpen={showRepPhotoModal}
-          onClose={() => setShowRepPhotoModal(false)}
-          currentPhotoUrl={user.photoURL}
-          displayName={user.name}
-          targetId={user.uid}
-          mode="profile"
-          onSaved={async (newUrl) => {
-            await updateUserPhoto(newUrl);
-          }}
-        />
       )}
     </div>
   );
