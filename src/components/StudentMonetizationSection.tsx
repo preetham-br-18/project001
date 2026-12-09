@@ -380,8 +380,8 @@ export const StudentMonetizationSection: React.FC = () => {
 
       {/* Active Offers Banner */}
       {activeOffers.length > 0 && (
-        <div className="bg-white rounded-2xl border border-[#E0DFDC] p-4 space-y-2.5">
-          <div className="flex items-center gap-2 text-xs font-bold text-[#191919]">
+        <div className="vi-card rounded-2xl p-4 sm:p-5 space-y-2.5">
+          <div className="flex items-center gap-2 text-xs font-bold text-slate-900">
             <Tag className="w-4 h-4 text-[#0A66C2]" />
             <span>Active Promotional Offers</span>
           </div>
@@ -389,17 +389,17 @@ export const StudentMonetizationSection: React.FC = () => {
             {activeOffers.map((offer) => (
               <div
                 key={offer.id}
-                className="flex items-center gap-2.5 px-3 py-2 rounded-xl border border-[#E0DFDC] bg-slate-50 text-xs"
+                className="flex items-center gap-2.5 px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 text-xs"
               >
                 <span className="font-mono font-bold text-[#0A66C2]">{offer.couponCode}</span>
-                <span className="text-[#191919] font-medium">
+                <span className="text-slate-900 font-medium">
                   {offer.title} (
                   {offer.discountType === 'percentage'
                     ? `${offer.discountValue}% OFF`
                     : `${formatCurrency(offer.discountValue)} OFF`}
                   )
                 </span>
-                <span className="text-[11px] text-[#666666]">Valid till {offer.validTo}</span>
+                <span className="text-[11px] text-slate-500 tabular-nums">Valid till {offer.validTo}</span>
               </div>
             ))}
           </div>
@@ -410,10 +410,10 @@ export const StudentMonetizationSection: React.FC = () => {
       <div className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="text-xl font-bold text-[#191919]">
+            <h2 className="text-xl font-bold text-slate-900 tracking-tight">
               Paid Career Packages & Premium Offerings
             </h2>
-            <p className="text-xs text-[#666666]">
+            <p className="text-xs text-slate-600 mt-0.5">
               Secured by Cashfree Payment Gateway ({gatewayStatus.env}) — instant access unlocked after server verification
             </p>
           </div>
@@ -423,7 +423,7 @@ export const StudentMonetizationSection: React.FC = () => {
               value={customerPhone}
               onChange={(e) => setCustomerPhone(e.target.value)}
               placeholder="Phone for Cashfree (optional, 10 digits)"
-              className="px-3 py-1.5 rounded-lg border border-[#E0DFDC] bg-white text-xs text-[#191919] w-56 focus:outline-none focus:border-[#0A66C2]"
+              className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-xs text-slate-900 w-56 focus:outline-none focus:border-[#0A66C2]"
             />
             {!gatewayStatus.configured && (
               <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-3 py-1.5 rounded-lg">
@@ -435,7 +435,7 @@ export const StudentMonetizationSection: React.FC = () => {
         </div>
 
         {activeProducts.length === 0 ? (
-          <div className="bg-white rounded-2xl border border-[#E0DFDC] p-8 text-center text-xs text-[#666666]">
+          <div className="vi-card rounded-2xl p-8 text-center text-xs text-slate-600">
             No paid packages or courses are currently published. Check back soon.
           </div>
         ) : (
@@ -449,7 +449,7 @@ export const StudentMonetizationSection: React.FC = () => {
               return (
                 <div
                   key={product.id}
-                  className="bg-white rounded-2xl border border-[#E0DFDC] p-5 flex flex-col justify-between space-y-4"
+                  className="vi-card-interactive rounded-2xl p-5 sm:p-6 flex flex-col justify-between space-y-4"
                 >
                   <div className="space-y-3">
                     <div className="flex items-start justify-between gap-3">
@@ -461,10 +461,10 @@ export const StudentMonetizationSection: React.FC = () => {
                             onError={() =>
                               setBrokenImages((prev) => ({ ...prev, [product.id]: true }))
                             }
-                            className="w-14 h-14 rounded-xl object-cover border border-[#E0DFDC] shrink-0"
+                            className="w-14 h-14 rounded-xl object-cover border border-slate-200 shrink-0"
                           />
                         ) : (
-                          <div className="w-14 h-14 rounded-xl bg-[#EEF3F8] border border-[#E0DFDC] flex items-center justify-center text-[#0A66C2] font-bold text-base shrink-0">
+                          <div className="w-14 h-14 rounded-xl bg-[#EEF3F8] border border-blue-200/70 flex items-center justify-center text-[#0A66C2] font-bold text-base shrink-0">
                             {product.name.slice(0, 2).toUpperCase()}
                           </div>
                         )}
@@ -663,15 +663,15 @@ export const StudentMonetizationSection: React.FC = () => {
 
       {/* Student Purchase History & Historical Price Snapshots */}
       {purchases.length > 0 && (
-        <div className="bg-white rounded-2xl border border-[#E0DFDC] p-5 space-y-3">
+        <div className="vi-card rounded-2xl p-5 sm:p-6 space-y-3">
           <div className="flex items-center gap-2">
             <Receipt className="w-4 h-4 text-[#0A66C2]" />
-            <h3 className="text-base font-bold text-[#191919]">My Purchases & Receipts</h3>
+            <h3 className="text-base font-bold text-slate-900">My Purchases & Receipts</h3>
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead>
-                <tr className="border-b border-[#E0DFDC] text-[#666666]">
+                <tr className="border-b border-slate-200 text-slate-500">
                   <th className="py-2 pr-3 font-semibold">Offering</th>
                   <th className="py-2 px-3 font-semibold">Price Snapshot</th>
                   <th className="py-2 px-3 font-semibold">Cashfree Order / Ref</th>

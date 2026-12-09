@@ -2937,6 +2937,7 @@ app.get('/api/candidates', (req, res) => {
       return {
         studentId: u.uid,
         displayName: u.name || 'VirIntern Fellow',
+        photoURL: u.photoURL,
         domainId,
         domainName,
         progress,

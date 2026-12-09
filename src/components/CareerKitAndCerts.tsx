@@ -112,17 +112,17 @@ export const CareerKitAndCerts: React.FC = () => {
       )}
 
       {/* Certificates & Completion Section */}
-      <div className="bg-white rounded-2xl border border-[#E0DFDC] p-6 space-y-5">
+      <div className="vi-card rounded-2xl p-6 space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <div className="w-11 h-11 rounded-xl bg-blue-50 border border-blue-200 flex items-center justify-center text-[#0A66C2]">
+          <div className="flex items-center gap-3.5">
+            <div className="w-11 h-11 rounded-xl bg-blue-50 border border-blue-200/80 flex items-center justify-center text-[#0A66C2] shrink-0">
               <Award className="w-6 h-6" />
             </div>
             <div>
-              <h2 className="text-xl font-bold text-[#191919]">
+              <h2 className="text-xl font-bold text-slate-900 tracking-tight">
                 Verified Certificates & Credentials
               </h2>
-              <p className="text-xs text-[#666666]">
+              <p className="text-xs text-slate-600 mt-0.5">
                 Unlock official Completion & Appreciation certificates once all 5 tasks reach 100% approval
               </p>
             </div>
@@ -133,7 +133,7 @@ export const CareerKitAndCerts: React.FC = () => {
               type="button"
               disabled={issuing}
               onClick={handleIssueCertificates}
-              className="px-4 py-2 rounded-full bg-[#057642] hover:bg-emerald-800 text-white text-xs font-semibold cursor-pointer"
+              className="px-4 py-2 rounded-full bg-[#057642] hover:bg-emerald-800 text-white text-xs font-semibold transition-colors cursor-pointer"
             >
               {issuing
                 ? 'Generating...'
@@ -142,7 +142,7 @@ export const CareerKitAndCerts: React.FC = () => {
                 : 'Generate Official Certificates'}
             </button>
           ) : (
-            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-slate-100 text-slate-600 text-xs font-semibold">
+            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-slate-100 text-slate-600 text-xs font-semibold tabular-nums">
               <Lock className="w-3.5 h-3.5" />
               Progress: {internship?.progress ?? 0}% / 100% Required
             </span>
@@ -154,13 +154,13 @@ export const CareerKitAndCerts: React.FC = () => {
             {certs.map((c) => (
               <div
                 key={c.certificateId}
-                className="rounded-xl border border-[#E0DFDC] p-4 flex items-center justify-between gap-4 bg-slate-50/70"
+                className="vi-card-interactive rounded-xl p-4 flex items-center justify-between gap-4 bg-slate-50/70"
               >
                 <div>
-                  <span className="text-[11px] font-bold uppercase text-[#0A66C2]">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-[#0A66C2]">
                     Certificate of {c.type}
                   </span>
-                  <h3 className="font-bold text-sm text-[#191919] mt-0.5">
+                  <h3 className="font-bold text-sm text-slate-900 mt-0.5">
                     {c.internshipDomain}
                   </h3>
                   <p className="text-xs font-mono text-slate-500 mt-1">{c.certificateId}</p>
@@ -168,7 +168,7 @@ export const CareerKitAndCerts: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setActiveCert(c)}
-                  className="px-3.5 py-2 rounded-full bg-[#0A66C2] text-white text-xs font-semibold hover:bg-[#004182] cursor-pointer"
+                  className="px-3.5 py-2 rounded-full bg-[#0A66C2] text-white text-xs font-semibold hover:bg-[#004182] transition-colors shrink-0 cursor-pointer"
                 >
                   View / Print
                 </button>
@@ -183,10 +183,10 @@ export const CareerKitAndCerts: React.FC = () => {
 
       {/* Package Included Benefits & Referral Rewards */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        <div className="lg:col-span-2 bg-white rounded-2xl border border-[#E0DFDC] p-6 space-y-4">
+        <div className="lg:col-span-2 vi-card rounded-2xl p-6 space-y-4">
           <div className="flex items-center gap-2">
             <Sparkles className="w-4 h-4 text-[#0A66C2]" />
-            <h3 className="font-bold text-base text-[#191919]">
+            <h3 className="font-bold text-base text-slate-900">
               {pkg?.title || 'Career Kit Deliverables & Benefits'}
             </h3>
           </div>
@@ -194,14 +194,14 @@ export const CareerKitAndCerts: React.FC = () => {
             {benefits.map((b) => (
               <div
                 key={b.id}
-                className="p-3.5 rounded-xl border border-[#E0DFDC] bg-slate-50/50 flex items-start gap-3"
+                className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/60 flex items-start gap-3"
               >
-                <div className="w-9 h-9 rounded-lg bg-blue-50 text-[#0A66C2] flex items-center justify-center shrink-0">
+                <div className="w-9 h-9 rounded-lg bg-blue-50 border border-blue-100 text-[#0A66C2] flex items-center justify-center shrink-0">
                   <DynamicIcon name={b.icon} className="w-4 h-4" />
                 </div>
                 <div>
-                  <p className="text-sm font-bold text-[#191919]">{b.title}</p>
-                  <p className="text-xs text-[#666666] mt-0.5">{b.description}</p>
+                  <p className="text-sm font-bold text-slate-900">{b.title}</p>
+                  <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">{b.description}</p>
                 </div>
               </div>
             ))}
@@ -209,44 +209,44 @@ export const CareerKitAndCerts: React.FC = () => {
         </div>
 
         {/* Referral Card */}
-        <div className="bg-white rounded-2xl border border-[#E0DFDC] p-6 space-y-4">
+        <div className="vi-card rounded-2xl p-6 space-y-4">
           <div className="flex items-center gap-2.5">
             <Gift className="w-5 h-5 text-[#0A66C2]" />
-            <h3 className="font-bold text-base text-[#191919]">Referral Rewards</h3>
+            <h3 className="font-bold text-base text-slate-900">Referral Rewards</h3>
           </div>
-          <p className="text-xs text-[#666666] leading-relaxed">
+          <p className="text-xs text-slate-600 leading-relaxed">
             Share your unique VirIntern referral code with peers. Earn a 10% reward when referred
             students unlock a paid package.
           </p>
-          <div className="flex items-center justify-between gap-2 p-3 rounded-xl bg-slate-50 border border-[#E0DFDC]">
-            <span className="font-mono font-bold text-sm text-[#191919]">
+          <div className="flex items-center justify-between gap-2 p-3 rounded-xl bg-slate-50 border border-slate-200">
+            <span className="font-mono font-bold text-sm text-slate-900">
               {user?.referralCode || 'VIR000'}
             </span>
             <button
               type="button"
               onClick={copyReferral}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-[#E0DFDC] text-xs font-semibold text-[#0A66C2] cursor-pointer"
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-[#0A66C2] cursor-pointer"
             >
               {copiedCode ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
               {copiedCode ? 'Copied' : 'Copy'}
             </button>
           </div>
-          <div className="text-xs text-[#666666]">
-            Total Referrals: <span className="font-bold text-[#191919]">{referrals.length}</span>
+          <div className="text-xs text-slate-600 tabular-nums">
+            Total Referrals: <span className="font-bold text-slate-900">{referrals.length}</span>
           </div>
         </div>
       </div>
 
       {/* Interview Question Bank */}
-      <div className="bg-white rounded-2xl border border-[#E0DFDC] p-6 space-y-5">
+      <div className="vi-card rounded-2xl p-6 space-y-5">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div className="flex items-center gap-3">
-            <BookOpen className="w-6 h-6 text-[#0A66C2]" />
+            <BookOpen className="w-6 h-6 text-[#0A66C2] shrink-0" />
             <div>
-              <h2 className="text-xl font-bold text-[#191919]">
+              <h2 className="text-xl font-bold text-slate-900 tracking-tight">
                 Technical & HR Interview Prep Bank
               </h2>
-              <p className="text-xs text-[#666666]">
+              <p className="text-xs text-slate-600 mt-0.5">
                 Curated solutions and explanations across engineering, aptitude, and HR rounds
               </p>
             </div>
@@ -258,7 +258,7 @@ export const CareerKitAndCerts: React.FC = () => {
               value={searchQ}
               onChange={(e) => setSearchQ(e.target.value)}
               placeholder="Search interview questions..."
-              className="w-full pl-9 pr-3 py-2 rounded-full border border-[#E0DFDC] text-xs focus:outline-none focus:border-[#0A66C2]"
+              className="w-full pl-9 pr-3 py-2 rounded-full border border-slate-200 bg-white text-xs focus:outline-none focus:border-[#0A66C2]"
             />
           </div>
         </div>

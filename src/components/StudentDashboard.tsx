@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { motion } from 'framer-motion';
 import {
   Clock,
   BookOpen,
@@ -14,11 +15,12 @@ import {
   Globe,
   Send,
   AlertCircle,
-  User as UserIcon,
   ShieldCheck,
   RefreshCw,
   Award,
   Briefcase,
+  Camera,
+  ArrowRight,
 } from 'lucide-react';
 import {
   DomainItem,
@@ -35,6 +37,8 @@ import { YOUTUBE_CONFIG } from '../firebase/config';
 import { DynamicIcon } from './IconHelper';
 import { OfferLetterModal, TasksGuideModal } from './OfferLetterAndGuideModals';
 import { validateTaskSubmissionInput } from '../utils/submissionValidation';
+import { UserAvatar } from './UserAvatar';
+import { ProfilePhotoModal } from './ProfilePhotoUploader';
 
 interface StudentDashboardProps {
   onNavigateDomains?: () => void;
@@ -47,7 +51,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   onNavigateCareer,
   onNavigateOpportunities,
 }) => {
-  const { user, refreshUser, updateLocalUser } = useAuth();
+  const { user, refreshUser, updateLocalUser, updateUserPhoto } = useAuth();
   const [domains, setDomains] = useState<DomainItem[]>([]);
   const [internship, setInternship] = useState<InternshipRecord | null>(null);
   const [submissions, setSubmissions] = useState<TaskSubmission[]>([]);
@@ -55,6 +59,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   const [selectedTaskNum, setSelectedTaskNum] = useState<number>(1);
   const [showOfferModal, setShowOfferModal] = useState(false);
   const [showGuideModal, setShowGuideModal] = useState(false);
+  const [showPhotoModal, setShowPhotoModal] = useState(false);
 
   // E-Agreement state
   const [agreeChecked, setAgreeChecked] = useState(false);
@@ -396,42 +401,42 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   if (!user.agreementAccepted) {
     return (
       <div className="max-w-3xl mx-auto px-4 sm:px-6 py-10 animate-fadeIn">
-        <div className="bg-white rounded-2xl border border-[#E0DFDC] p-6 sm:p-8 space-y-6 shadow-xs">
-          <div className="flex items-center gap-3">
-            <div className="w-11 h-11 rounded-xl bg-blue-50 text-[#0A66C2] flex items-center justify-center">
+        <div className="vi-card rounded-2xl p-6 sm:p-8 space-y-6">
+          <div className="flex items-center gap-3.5">
+            <div className="w-11 h-11 rounded-xl bg-blue-50 border border-blue-200/80 text-[#0A66C2] flex items-center justify-center shrink-0">
               <ShieldCheck className="w-6 h-6" />
             </div>
             <div>
-              <h1 className="text-xl font-extrabold text-[#191919]">
+              <h1 className="text-xl font-extrabold text-slate-900 tracking-tight">
                 Virtual Internship E-Agreement & Honor Code
               </h1>
-              <p className="text-xs text-[#666666]">
+              <p className="text-xs text-slate-600 mt-0.5">
                 Review and accept the VirIntern program terms before selecting your internship domain
               </p>
             </div>
           </div>
 
-          <div className="bg-slate-50 border border-[#E0DFDC] rounded-xl p-5 space-y-3 text-xs sm:text-sm text-slate-700 leading-relaxed max-h-64 overflow-y-auto">
-            <p className="font-bold text-[#191919]">1. Sequential 5-Milestone Program Structure</p>
+          <div className="bg-slate-50 border border-slate-200 rounded-xl p-5 space-y-3 text-xs sm:text-sm text-slate-700 leading-relaxed max-h-64 overflow-y-auto">
+            <p className="font-bold text-slate-900">1. Sequential 5-Milestone Program Structure</p>
             <p>
               Each VirIntern virtual internship spans 30 days and consists of 5 sequential milestones
               (20% progress per approved task). Task 1 covers official onboarding verification; Tasks
               2–5 cover progressive engineering deliverables culminating in a Capstone project.
             </p>
-            <p className="font-bold text-[#191919]">2. Originality & Evidence Standards</p>
+            <p className="font-bold text-slate-900">2. Originality & Evidence Standards</p>
             <p>
               All submitted repositories, deployments, and documentation must represent your own
               original engineering effort. Submissions are reviewed against task rubrics (minimum
               passing score: 70/100).
             </p>
-            <p className="font-bold text-[#191919]">3. Verifiable Credentials</p>
+            <p className="font-bold text-slate-900">3. Verifiable Credentials</p>
             <p>
               Official Completion & Appreciation Certificates are issued strictly upon 100% verified
               completion across all 5 milestones.
             </p>
           </div>
 
-          <label className="flex items-start gap-3 cursor-pointer text-sm text-[#191919]">
+          <label className="flex items-start gap-3 cursor-pointer text-sm text-slate-900">
             <input
               type="checkbox"
               checked={agreeChecked}
@@ -448,7 +453,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
             type="button"
             disabled={!agreeChecked || savingAgreement}
             onClick={handleAcceptAgreement}
-            className="px-6 py-2.5 rounded-full bg-[#0A66C2] hover:bg-[#004182] disabled:opacity-50 text-white font-semibold text-sm cursor-pointer"
+            className="px-6 py-2.5 rounded-full bg-[#0A66C2] hover:bg-[#004182] disabled:opacity-50 text-white font-semibold text-sm transition-colors cursor-pointer"
           >
             {savingAgreement ? 'Saving Agreement...' : 'Accept & Continue to Domain Selection'}
           </button>
@@ -461,15 +466,15 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   if (!internship) {
     return (
       <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8 space-y-6 animate-fadeIn">
-        <div className="bg-white rounded-2xl border border-[#E0DFDC] p-6 sm:p-8 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="vi-card rounded-2xl p-6 sm:p-8 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-blue-50 text-[#0A66C2] text-xs font-bold">
-              <Sparkles className="w-3.5 h-3.5" /> Step 2: Choose Your Track
-            </span>
-            <h1 className="text-2xl font-extrabold text-[#191919] mt-2">
+            <p className="text-[11px] font-bold uppercase tracking-wider text-[#0A66C2] flex items-center gap-1.5">
+              <Sparkles className="w-3.5 h-3.5" /> Step 2 · Choose Your Track
+            </p>
+            <h1 className="text-2xl font-extrabold text-slate-900 tracking-tight mt-1.5">
               Select Your 1-Month Virtual Internship Domain
             </h1>
-            <p className="text-sm text-[#666666] mt-1">
+            <p className="text-sm text-slate-600 mt-1">
               Each student receives a dedicated real-world project track with 5 structured milestones
               and official offer letter.
             </p>
@@ -478,9 +483,9 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
             <button
               type="button"
               onClick={onNavigateDomains}
-              className="text-xs font-semibold text-[#0A66C2] hover:underline shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-1 text-xs font-semibold text-[#0A66C2] hover:underline shrink-0 cursor-pointer"
             >
-              Browse Full Catalog →
+              Browse Full Catalog <ArrowRight className="w-3.5 h-3.5" />
             </button>
           )}
         </div>
@@ -491,22 +496,24 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
             .map((dom) => (
               <div
                 key={dom.id}
-                className="bg-white rounded-2xl border border-[#E0DFDC] p-5 flex flex-col justify-between gap-4 hover:border-[#0A66C2] transition-colors"
+                className="vi-card-interactive rounded-2xl p-5 flex flex-col justify-between gap-4"
               >
                 <div className="space-y-3">
                   <div className="flex items-center justify-between">
                     <div
-                      className={`w-10 h-10 rounded-xl bg-gradient-to-br ${dom.color} text-white flex items-center justify-center`}
+                      className={`w-10 h-10 rounded-xl bg-gradient-to-br ${dom.color} text-white flex items-center justify-center shadow-xs`}
                     >
                       <DynamicIcon name={dom.icon} className="w-5 h-5" />
                     </div>
-                    <span className="text-[11px] font-semibold text-slate-500">
-                      {dom.durationDays} Days • 5 Tasks
+                    <span className="text-[11px] font-semibold text-slate-500 tabular-nums">
+                      {dom.durationDays} Days · 5 Tasks
                     </span>
                   </div>
                   <div>
-                    <h3 className="font-bold text-base text-[#191919]">{dom.name}</h3>
-                    <p className="text-xs text-[#666666] mt-1 line-clamp-3">{dom.description}</p>
+                    <h3 className="font-bold text-base text-slate-900">{dom.name}</h3>
+                    <p className="text-xs text-slate-600 mt-1 line-clamp-3 leading-relaxed">
+                      {dom.description}
+                    </p>
                   </div>
                   {dom.tags && (
                     <div className="flex flex-wrap gap-1.5">
@@ -578,29 +585,55 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
 
   const activeSub = activeTask ? getTaskSubmission(activeTask.taskNumber) : undefined;
   const activeUnlocked = activeTask ? isTaskUnlocked(activeTask.taskNumber) : false;
+  const currentMilestoneSub = getTaskSubmission(internship.currentTask);
+  const currentMilestoneTask = tasks.find((t) => t.taskNumber === internship.currentTask);
+
+  const ringRadius = 22;
+  const ringCircumference = 2 * Math.PI * ringRadius;
+  const clampedProgress = Math.max(0, Math.min(100, internship.progress || 0));
+  const ringDashOffset = ringCircumference * (1 - clampedProgress / 100);
+
+  let nextStepGuidance = `Complete Milestone ${internship.currentTask} (${currentMilestoneTask?.title || 'Next Task'}) to earn +20% verified progress.`;
+  if (clampedProgress >= 100) {
+    nextStepGuidance = 'All 5 milestones verified & completed — claim your Official Certificates and Career Kit.';
+  } else if (
+    currentMilestoneSub?.status === 'submitted' ||
+    currentMilestoneSub?.status === 'pending_review' ||
+    currentMilestoneSub?.status === 'under_review'
+  ) {
+    nextStepGuidance = `Milestone ${internship.currentTask} is queued for VirIntern Admin verification. Review feedback updates here automatically.`;
+  } else if (
+    currentMilestoneSub?.status === 'revision_required' ||
+    currentMilestoneSub?.status === 'rejected'
+  ) {
+    nextStepGuidance = `Revision requested on Milestone ${internship.currentTask}. Review mentor notes and resubmit updated deliverables.`;
+  }
 
   return (
     <div className="max-w-5xl mx-auto px-4 sm:px-6 py-6 space-y-6 animate-fadeIn">
-      {/* Top Profile & Progress Card matching screenshot */}
-      <div className="bg-white rounded-2xl border border-[#E0DFDC] p-5 sm:p-6 space-y-5 shadow-2xs">
+      {/* Top Profile & Progress Card */}
+      <div className="vi-card rounded-2xl p-5 sm:p-6 space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-center gap-4">
-          <div className="w-16 h-16 rounded-2xl border-2 border-dashed border-slate-300 bg-slate-50 flex items-center justify-center shrink-0 overflow-hidden text-slate-400">
-            {user.photoURL ? (
-              <img src={user.photoURL} alt={user.name} className="w-full h-full object-cover" />
-            ) : (
-              <UserIcon className="w-8 h-8" />
-            )}
+          <div className="flex items-center gap-4 shrink-0">
+            <UserAvatar
+              name={user.name}
+              photoURL={user.photoURL}
+              size="lg"
+              shape="rounded"
+              onEditClick={() => setShowPhotoModal(true)}
+              editLabel="Upload or change profile photo"
+            />
           </div>
 
           <div className="flex-1 min-w-0 space-y-1.5">
             <div className="flex flex-wrap items-center gap-2">
-              <h1 className="text-xl sm:text-2xl font-extrabold text-[#191919] truncate">
+              <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900 tracking-tight truncate">
                 {user.name}
               </h1>
-              <span className="px-2 py-0.5 rounded-md border border-[#B8D4F1] bg-[#F0F7FF] text-[#0A66C2] text-[10px] font-bold tracking-wider uppercase">
-                INTERN
+              <span className="text-[11px] font-bold uppercase tracking-wider text-[#0A66C2] px-2 py-0.5 rounded-md bg-blue-50 border border-blue-200/70">
+                Intern
               </span>
-              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border border-emerald-200 bg-emerald-50 text-[#057642] text-xs font-semibold">
+              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border border-emerald-200 bg-emerald-50 text-[#057642] text-xs font-semibold tabular-nums">
                 <Clock className="w-3.5 h-3.5" />
                 {daysLeft} Days Left
               </span>
@@ -609,9 +642,17 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
             <p className="text-sm sm:text-base font-bold text-[#0A66C2]">
               {internship.domainName} Virtual Internship
             </p>
-            <p className="text-xs text-[#666666]">1-Month Structured Virtual Program</p>
+            <p className="text-xs text-slate-500">1-Month Structured Virtual Program · 5 Sequential Milestones</p>
 
-            <div className="flex flex-wrap items-center gap-2 pt-1">
+            <div className="flex flex-wrap items-center gap-2 pt-1.5">
+              <button
+                type="button"
+                onClick={() => setShowPhotoModal(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold transition-colors cursor-pointer"
+              >
+                <Camera className="w-3.5 h-3.5 text-[#0A66C2]" />
+                {user.photoURL ? 'Change Photo' : 'Upload Photo'}
+              </button>
               <button
                 type="button"
                 onClick={() => setShowGuideModal(true)}
@@ -632,9 +673,9 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                 <button
                   type="button"
                   onClick={onNavigateCareer}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
                     internship.progress >= 100
-                      ? 'bg-[#057642] text-white'
+                      ? 'bg-[#057642] hover:bg-emerald-800 text-white'
                       : 'border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700'
                   }`}
                 >
@@ -646,7 +687,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                 <button
                   type="button"
                   onClick={() => onNavigateOpportunities('applications')}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#E0DFDC] bg-slate-50 hover:bg-slate-100 text-[#191919] text-xs font-semibold transition-colors cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-900 text-xs font-semibold transition-colors cursor-pointer"
                 >
                   <Briefcase className="w-3.5 h-3.5 text-[#0A66C2]" />
                   Jobs & My Applications
@@ -656,28 +697,49 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
           </div>
         </div>
 
-        {/* Internship Progress Sub-Card */}
-        <div className="rounded-xl border border-[#E0DFDC] bg-[#F8FAFC] p-4 sm:p-5 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2.5">
-              <div className="w-9 h-9 rounded-xl bg-blue-50 border border-blue-200 flex items-center justify-center text-[#0A66C2]">
-                <Sparkles className="w-4 h-4" />
+        {/* Internship Progress Sub-Card with Animated SVG Ring & Live Guidance */}
+        <div className="rounded-xl border border-slate-200/90 bg-slate-50/80 p-4 sm:p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3.5">
+              <div className="relative w-14 h-14 shrink-0 flex items-center justify-center">
+                <svg className="w-14 h-14 -rotate-90" viewBox="0 0 56 56" aria-hidden="true">
+                  <circle
+                    cx="28"
+                    cy="28"
+                    r={ringRadius}
+                    fill="none"
+                    stroke="#e2e8f0"
+                    strokeWidth="5"
+                  />
+                  <motion.circle
+                    cx="28"
+                    cy="28"
+                    r={ringRadius}
+                    fill="none"
+                    stroke={clampedProgress >= 100 ? '#057642' : '#0A66C2'}
+                    strokeWidth="5"
+                    strokeLinecap="round"
+                    strokeDasharray={ringCircumference}
+                    initial={{ strokeDashoffset: ringCircumference }}
+                    animate={{ strokeDashoffset: ringDashOffset }}
+                    transition={{ duration: 0.65, ease: [0.16, 1, 0.3, 1] }}
+                  />
+                </svg>
+                <span className="absolute text-[11px] font-extrabold text-slate-900 tabular-nums">
+                  {clampedProgress}%
+                </span>
               </div>
               <div>
-                <h2 className="font-bold text-sm text-[#191919]">Internship Progress</h2>
-                <p className="text-xs text-[#666666]">
-                  {internship.progress >= 100
-                    ? 'All 5 milestones verified & completed!'
-                    : `Milestone ${internship.currentTask} of 5 in progress`}
-                </p>
+                <h2 className="font-bold text-sm text-slate-900">Internship Progress</h2>
+                <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">{nextStepGuidance}</p>
               </div>
             </div>
-            <span className="px-3.5 py-1 rounded-full bg-indigo-600 text-white text-xs font-bold">
-              {internship.progress}% Completed
+            <span className="px-3.5 py-1 rounded-full bg-indigo-600 text-white text-xs font-bold tabular-nums shrink-0">
+              {clampedProgress}% Completed
             </span>
           </div>
 
-          {/* 5-node stepper matching screenshot */}
+          {/* 5-node stepper */}
           <div className="relative pt-2">
             <div className="grid grid-cols-5 gap-1 text-center">
               {[1, 2, 3, 4, 5].map((num) => {
@@ -701,8 +763,8 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                     >
                       {done ? '✓' : num}
                     </div>
-                    <span className="text-[11px] font-medium text-slate-600">
-                      T{num} ({num * 20}%{num === 5 ? ' 🎓' : ''})
+                    <span className="text-[11px] font-medium text-slate-600 tabular-nums">
+                      T{num} ({num * 20}%)
                     </span>
                   </button>
                 );
@@ -712,22 +774,20 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         </div>
       </div>
 
-      {/* Progression & Level Milestones Grid matching screenshot */}
-      <div className="bg-white rounded-2xl border border-[#E0DFDC] p-5 sm:p-6 space-y-4 shadow-2xs">
-        <div className="space-y-1">
-          <div className="flex items-center gap-2 text-sm font-extrabold uppercase tracking-wide text-[#191919]">
-            <Layers className="w-4 h-4 text-[#0A66C2]" />
-            <span>INTERNSHIP PROGRESSION & LEVEL MILESTONES</span>
+      {/* Progression & Level Milestones Grid */}
+      <div className="vi-card rounded-2xl p-5 sm:p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2 text-sm font-extrabold uppercase tracking-wide text-slate-900">
+              <Layers className="w-4 h-4 text-[#0A66C2]" />
+              <span>Internship Progression & Level Milestones</span>
+            </div>
+            <p className="text-xs text-slate-600">
+              Four sequential competency levels + Final Capstone project in {internship.domainName}
+            </p>
           </div>
-          <p className="text-xs text-[#666666]">
-            Four sequential competency levels + Final Capstone project in {internship.domainName}
-          </p>
-        </div>
-
-        <div>
-          <span className="inline-flex items-center px-3 py-1 rounded-full border border-[#B8D4F1] bg-[#F0F7FF] text-[#0A66C2] text-xs font-semibold">
-            Active: Task {internship.currentTask} (
-            {internship.progress >= 100 ? 'Completed' : 'In Progress'})
+          <span className="inline-flex items-center px-3 py-1 rounded-full border border-[#B8D4F1] bg-[#F0F7FF] text-[#0A66C2] text-xs font-semibold shrink-0 tabular-nums">
+            Active: Task {internship.currentTask} ({internship.progress >= 100 ? 'Completed' : 'In Progress'})
           </span>
         </div>
 
@@ -745,10 +805,10 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                 onClick={() => setSelectedTaskNum(card.taskNum)}
                 className={`text-left rounded-2xl border p-4 space-y-3 transition-all cursor-pointer ${
                   selected
-                    ? 'border-[#0A66C2] bg-blue-50/30 ring-2 ring-blue-100'
+                    ? 'border-[#0A66C2] bg-blue-50/35 ring-2 ring-blue-100 shadow-xs'
                     : unlocked
-                    ? 'border-[#E0DFDC] bg-white hover:border-[#0A66C2]'
-                    : 'border-[#E0DFDC] bg-slate-50/60 opacity-80'
+                    ? 'vi-card-interactive'
+                    : 'border-slate-200 bg-slate-50/60 opacity-80'
                 }`}
               >
                 <div className="flex items-center justify-between gap-2">
@@ -771,20 +831,20 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                 </div>
 
                 <div>
-                  <h3 className="font-bold text-sm text-[#191919]">{card.title}</h3>
-                  <p className="text-xs text-[#666666] truncate mt-0.5">{card.subtitle}</p>
+                  <h3 className="font-bold text-sm text-slate-900">{card.title}</h3>
+                  <p className="text-xs text-slate-600 truncate mt-0.5">{card.subtitle}</p>
                 </div>
 
                 <div className="pt-1 border-t border-slate-100 flex items-center justify-between text-xs">
                   <span className="text-slate-500">{unlocked ? 'Status:' : 'Unlocks after:'}</span>
-                  <span className="font-bold text-[#191919]">
-                    {done ? 'Approved' : unlocked ? card.unlockLabel : card.unlockLabel}
+                  <span className="font-bold text-slate-900">
+                    {done ? 'Approved' : card.unlockLabel}
                   </span>
                 </div>
 
                 <div className="w-full h-1.5 rounded-full bg-slate-200 overflow-hidden">
                   <div
-                    className={`h-full rounded-full ${
+                    className={`h-full rounded-full transition-all duration-300 ${
                       done ? 'bg-[#057642] w-full' : unlocked ? 'bg-[#0A66C2] w-1/3' : 'w-0'
                     }`}
                   />
@@ -797,19 +857,19 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
 
       {/* Active Task Workspace */}
       {activeTask && (
-        <div className="bg-white rounded-2xl border border-[#E0DFDC] p-5 sm:p-6 space-y-5 shadow-2xs">
-          <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[#E0DFDC] pb-4">
+        <div className="vi-card rounded-2xl p-5 sm:p-6 space-y-5">
+          <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-200 pb-4">
             <div>
-              <div className="flex items-center gap-2">
-                <span className="px-2.5 py-0.5 rounded-md bg-blue-50 text-[#0A66C2] text-xs font-bold">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="px-2.5 py-0.5 rounded-md bg-blue-50 text-[#0A66C2] text-xs font-bold tabular-nums">
                   Milestone {activeTask.taskNumber} of 5
                 </span>
-                <span className="px-2.5 py-0.5 rounded-md bg-slate-100 text-slate-700 text-xs font-semibold">
-                  {activeTask.difficulty}
+                <span className="text-xs font-semibold text-slate-500">
+                  · {activeTask.difficulty}
                 </span>
                 {activeSub && (
                   <span
-                    className={`px-2.5 py-0.5 rounded-full text-xs font-bold capitalize ${
+                    className={`px-2.5 py-0.5 rounded-full text-xs font-bold capitalize tabular-nums ${
                       activeSub.status === 'approved'
                         ? 'bg-emerald-100 text-[#057642]'
                         : activeSub.status === 'revision_required' ||
@@ -825,10 +885,10 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                   </span>
                 )}
               </div>
-              <h2 className="text-lg sm:text-xl font-extrabold text-[#191919] mt-2">
+              <h2 className="text-lg sm:text-xl font-extrabold text-slate-900 mt-2">
                 {activeTask.title}
               </h2>
-              <p className="text-sm text-[#666666] mt-1">{activeTask.objective}</p>
+              <p className="text-sm text-slate-600 mt-1">{activeTask.objective}</p>
             </div>
           </div>
 
@@ -1104,24 +1164,33 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
 
       {/* Domain Cohort Standing */}
       {cohortLeaderboard.length > 0 && (
-        <div className="bg-white rounded-2xl border border-[#E0DFDC] p-5 sm:p-6 space-y-3">
-          <h3 className="font-bold text-sm text-[#191919]">
-            {internship.domainName} Cohort Standings
-          </h3>
+        <div className="vi-card rounded-2xl p-5 sm:p-6 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="font-bold text-sm text-slate-900">
+              {internship.domainName} Cohort Standings
+            </h3>
+            <span className="text-[11px] font-medium text-slate-500">Top 5 in track</span>
+          </div>
           <div className="divide-y divide-slate-100">
             {cohortLeaderboard.slice(0, 5).map((entry) => (
               <div
                 key={entry.userId}
-                className={`py-2.5 px-2 flex items-center justify-between text-xs rounded-lg ${
-                  entry.isCurrentUser ? 'bg-blue-50/50 font-semibold' : ''
+                className={`py-2.5 px-2.5 flex items-center justify-between text-xs rounded-xl ${
+                  entry.isCurrentUser ? 'bg-blue-50/60 font-semibold' : ''
                 }`}
               >
-                <div className="flex items-center gap-3">
-                  <span className="font-bold text-slate-500">#{entry.rank}</span>
-                  <span className="text-[#191919]">{entry.userName}</span>
-                  <span className="text-slate-400">{entry.levelBadge}</span>
+                <div className="flex items-center gap-3 min-w-0">
+                  <span className="font-bold text-slate-500 w-6 tabular-nums">#{entry.rank}</span>
+                  <UserAvatar
+                    name={entry.userName}
+                    photoURL={entry.isCurrentUser ? user.photoURL || entry.userPhoto : entry.userPhoto}
+                    size="xs"
+                    shape="circle"
+                  />
+                  <span className="text-slate-900 truncate">{entry.userName}</span>
+                  <span className="text-slate-400 hidden sm:inline">{entry.levelBadge}</span>
                 </div>
-                <div className="flex items-center gap-3">
+                <div className="flex items-center gap-3 shrink-0 tabular-nums">
                   <span className="text-slate-600">{entry.completedTasksCount}/5 tasks</span>
                   <span className="font-bold text-[#0A66C2]">{entry.totalScore} pts</span>
                 </div>
@@ -1131,6 +1200,17 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         </div>
       )}
 
+      <ProfilePhotoModal
+        isOpen={showPhotoModal}
+        onClose={() => setShowPhotoModal(false)}
+        currentPhotoUrl={user.photoURL}
+        displayName={user.name}
+        targetId={user.uid}
+        mode="profile"
+        onSaved={async (newUrl) => {
+          await updateUserPhoto(newUrl);
+        }}
+      />
       <OfferLetterModal
         isOpen={showOfferModal}
         onClose={() => setShowOfferModal(false)}

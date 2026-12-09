@@ -6151,6 +6151,7 @@ class DataService {
       return {
         studentId: s.uid,
         displayName: s.name,
+        photoURL: s.photoURL,
         domainId,
         domainName,
         progress,

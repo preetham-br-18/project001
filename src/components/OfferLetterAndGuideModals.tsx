@@ -1,4 +1,5 @@
 import React from 'react';
+import { motion } from 'framer-motion';
 import { X, Printer, Award, CheckCircle2, FileText, ShieldCheck } from 'lucide-react';
 import { CertificateRecord, InternshipRecord, ProjectTask, UserProfile } from '../types';
 
@@ -13,8 +14,13 @@ export const OfferLetterModal: React.FC<{
   const refId = `VI-OFFER-${new Date().getFullYear()}-${user.uid.slice(0, 6).toUpperCase()}`;
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
-      <div className="bg-white rounded-2xl border border-[#E0DFDC] shadow-2xl w-full max-w-3xl overflow-hidden my-8 animate-scaleIn">
+    <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+      <motion.div
+        initial={{ opacity: 0, scale: 0.96, y: 8 }}
+        animate={{ opacity: 1, scale: 1, y: 0 }}
+        transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+        className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-3xl overflow-hidden my-8"
+      >
         <div className="px-6 py-4 border-b border-[#E0DFDC] flex items-center justify-between bg-slate-50 no-print">
           <div className="flex items-center gap-2 font-bold text-[#191919]">
             <FileText className="w-5 h-5 text-[#0A66C2]" />
@@ -116,7 +122,7 @@ export const OfferLetterModal: React.FC<{
             </div>
           </div>
         </div>
-      </div>
+      </motion.div>
     </div>
   );
 };
@@ -130,8 +136,13 @@ export const TasksGuideModal: React.FC<{
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
-      <div className="bg-white rounded-2xl border border-[#E0DFDC] shadow-2xl w-full max-w-4xl overflow-hidden my-8 animate-scaleIn">
+    <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+      <motion.div
+        initial={{ opacity: 0, scale: 0.96, y: 8 }}
+        animate={{ opacity: 1, scale: 1, y: 0 }}
+        transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+        className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-4xl overflow-hidden my-8"
+      >
         <div className="px-6 py-4 border-b border-[#E0DFDC] flex items-center justify-between bg-slate-50 no-print">
           <div className="font-bold text-[#191919]">
             {domainName} — Complete Tasks Guide
@@ -198,7 +209,7 @@ export const TasksGuideModal: React.FC<{
             ))}
           </div>
         </div>
-      </div>
+      </motion.div>
     </div>
   );
 };
@@ -210,8 +221,13 @@ export const CertificateModal: React.FC<{
   if (!certificate) return null;
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
-      <div className="bg-white rounded-2xl border border-[#E0DFDC] shadow-2xl w-full max-w-4xl overflow-hidden my-8 animate-scaleIn">
+    <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+      <motion.div
+        initial={{ opacity: 0, scale: 0.96, y: 8 }}
+        animate={{ opacity: 1, scale: 1, y: 0 }}
+        transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+        className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-4xl overflow-hidden my-8"
+      >
         <div className="px-6 py-4 border-b border-[#E0DFDC] flex items-center justify-between bg-slate-50 no-print">
           <div className="flex items-center gap-2 font-bold text-[#191919]">
             <Award className="w-5 h-5 text-[#0A66C2]" />
@@ -293,7 +309,7 @@ export const CertificateModal: React.FC<{
             </div>
           </div>
         </div>
-      </div>
+      </motion.div>
     </div>
   );
 };

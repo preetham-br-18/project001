@@ -1,0 +1,35 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidImageUpload() {
+      return request.resource != null
+        && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/(jpeg|jpg|png|webp)');
+    }
+
+    // Profile photos owned strictly by the authenticated user (Student, Company, or Admin)
+    match /profile_photos/{userId}/{fileName} {
+      allow get: if true;
+      allow list: if false;
+      allow write: if isSignedIn() && request.auth.uid == userId && isValidImageUpload();
+      allow delete: if isSignedIn() && request.auth.uid == userId;
+    }
+
+    // Company brand logos owned by the verified/registered company account owner
+    match /company_logos/{companyId}/{fileName} {
+      allow get: if true;
+      allow list: if false;
+      allow write: if isSignedIn() && request.auth.uid == companyId && isValidImageUpload();
+      allow delete: if isSignedIn() && request.auth.uid == companyId;
+    }
+
+    // Deny all other paths by default
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

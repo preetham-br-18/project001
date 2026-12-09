@@ -681,6 +681,7 @@ export interface CandidateVerifiedProject {
 export interface CandidateProfileView {
   studentId: string;
   displayName: string;
+  photoURL?: string;
   domainId: string;
   domainName: string;
   progress: number;

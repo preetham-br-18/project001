@@ -1,24 +1,48 @@
 @import "tailwindcss";
 
-@layer base {
-  body {
-    font-family: -apple-system, system-ui, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', 'Fira Sans', Ubuntu, Oxygen, sans-serif;
-    color: #191919;
-    background-color: #F4F2EE;
-    -webkit-font-smoothing: antialiased;
-    scroll-behavior: smooth;
-  }
+@theme {
+  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-serif: "Playfair Display", Georgia, Cambria, "Times New Roman", Times, serif;
 }
 
-:root {
-  --linkedin-blue: #0A66C2;
-  --linkedin-blue-hover: #004182;
-  --linkedin-bg: #F4F2EE;
-  --linkedin-card: #FFFFFF;
-  --linkedin-border: #E0DFDC;
-  --linkedin-text: #191919;
-  --linkedin-subtext: #666666;
-  --linkedin-green: #057642;
+@layer base {
+  :root {
+    --vi-canvas: #f8fafc;
+    --vi-surface: #ffffff;
+    --vi-surface-muted: #f1f5f9;
+    --vi-border: #e2e8f0;
+    --vi-text: #0f172a;
+    --vi-subtext: #475569;
+    --vi-primary: #0a66c2;
+    --vi-primary-hover: #004182;
+    --vi-indigo: #4f46e5;
+    --vi-success: #057642;
+  }
+
+  html {
+    scroll-behavior: smooth;
+    font-family: var(--font-sans);
+    background-color: var(--vi-canvas);
+    color: var(--vi-text);
+  }
+
+  body {
+    font-family: var(--font-sans);
+    color: var(--vi-text);
+    background-color: var(--vi-canvas);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    overflow-x: hidden;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid #0a66c2;
+    outline-offset: 2px;
+  }
 }
 
 @keyframes fadeIn {
@@ -30,28 +54,6 @@
     opacity: 1;
     transform: translateY(0);
   }
-}
-
-@keyframes pulseGlow {
-  0%, 100% {
-    box-shadow: 0 0 0 0 rgba(10, 102, 194, 0.2);
-  }
-  50% {
-    box-shadow: 0 0 0 8px rgba(10, 102, 194, 0);
-  }
-}
-
-@keyframes shimmer {
-  0% {
-    background-position: -200% 0;
-  }
-  100% {
-    background-position: 200% 0;
-  }
-}
-
-.animate-fadeIn {
-  animation: fadeIn 0.25s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
 @keyframes slideUp {
@@ -68,7 +70,7 @@
 @keyframes scaleIn {
   from {
     opacity: 0;
-    transform: scale(0.96);
+    transform: scale(0.97);
   }
   to {
     opacity: 1;
@@ -76,41 +78,75 @@
   }
 }
 
-@keyframes badgePulse {
-  0%, 100% {
-    transform: scale(1);
-    opacity: 1;
+@keyframes shimmer {
+  0% {
+    background-position: -200% 0;
   }
-  50% {
-    transform: scale(1.08);
-    opacity: 0.85;
+  100% {
+    background-position: 200% 0;
   }
+}
+
+.animate-fadeIn {
+  animation: fadeIn 0.24s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
 .animate-slideUp {
-  animation: slideUp 0.3s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  animation: slideUp 0.28s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
 .animate-scaleIn {
-  animation: scaleIn 0.25s cubic-bezier(0.16, 1, 0.3, 1) forwards;
-}
-
-.animate-badgePulse {
-  animation: badgePulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
-}
-
-.animate-pulseGlow {
-  animation: pulseGlow 2.5s infinite;
+  animation: scaleIn 0.22s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
 .animate-shimmer {
-  background: linear-gradient(90deg, rgba(255,255,255,0) 0%, rgba(255,255,255,0.4) 50%, rgba(255,255,255,0) 100%);
+  background: linear-gradient(
+    90deg,
+    rgba(241, 245, 249, 0.6) 0%,
+    rgba(226, 232, 240, 0.9) 50%,
+    rgba(241, 245, 249, 0.6) 100%
+  );
   background-size: 200% 100%;
-  animation: shimmer 2s infinite;
+  animation: shimmer 1.6s infinite linear;
+}
+
+.vi-card {
+  background-color: #ffffff;
+  border: 1px solid rgb(226 232 240 / 0.9);
+  box-shadow: 0 1px 2px 0 rgb(15 23 42 / 0.04);
+}
+
+.vi-card-interactive {
+  background-color: #ffffff;
+  border: 1px solid rgb(226 232 240 / 0.9);
+  box-shadow: 0 1px 2px 0 rgb(15 23 42 / 0.04);
+  transition: border-color 0.18s ease, box-shadow 0.18s ease, transform 0.18s ease;
+}
+
+.vi-card-interactive:hover {
+  border-color: rgb(148 163 184 / 0.65);
+  box-shadow: 0 8px 24px -8px rgb(15 23 42 / 0.09);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .animate-fadeIn,
+  .animate-slideUp,
+  .animate-scaleIn,
+  .animate-shimmer {
+    animation: none !important;
+    transform: none !important;
+  }
 }
 
 @media print {
-  header, footer, nav, button, .no-print {
+  header,
+  footer,
+  nav,
+  button,
+  .no-print {
     display: none !important;
   }
 
@@ -126,7 +162,8 @@
     margin: 0 auto !important;
   }
 
-  #printable-guide, #printable-offer {
+  #printable-guide,
+  #printable-offer {
     box-shadow: none !important;
     border: none !important;
     padding: 0 !important;

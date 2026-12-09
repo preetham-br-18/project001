@@ -592,12 +592,12 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
         {/* Clean Sidebar Navigation */}
-        <aside className="lg:col-span-3 bg-white rounded-2xl border border-[#E0DFDC] p-3 space-y-1.5">
-          <div className="px-3 py-2 border-b border-[#E0DFDC] mb-1">
-            <p className="text-xs font-bold uppercase tracking-wider text-[#666666]">
+        <aside className="lg:col-span-3 vi-card rounded-2xl p-3 space-y-1.5">
+          <div className="px-3 py-2 border-b border-slate-200 mb-1">
+            <p className="text-xs font-bold uppercase tracking-wider text-slate-500">
               Pricing & Monetization
             </p>
-            <p className="text-[11px] text-[#666666] mt-0.5">
+            <p className="text-[11px] text-slate-500 mt-0.5">
               Dynamic catalog, coupons & verified ledger
             </p>
           </div>
@@ -612,7 +612,7 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                 className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold transition-colors cursor-pointer ${
                   active
                     ? 'bg-[#EEF3F8] text-[#0A66C2]'
-                    : 'text-[#191919] hover:bg-slate-50'
+                    : 'text-slate-900 hover:bg-slate-50'
                 }`}
               >
                 <span className="flex items-center gap-2.5">
@@ -622,7 +622,7 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                 {typeof item.count === 'number' && (
                   <span
                     className={`px-2 py-0.5 rounded-md text-[11px] font-bold tabular-nums ${
-                      active ? 'bg-white text-[#0A66C2]' : 'bg-slate-100 text-[#666666]'
+                      active ? 'bg-white text-[#0A66C2]' : 'bg-slate-100 text-slate-600'
                     }`}
                   >
                     {item.count}
@@ -632,9 +632,9 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
             );
           })}
 
-          <div className="mt-3 pt-3 border-t border-[#E0DFDC] px-3 pb-1 space-y-1.5">
+          <div className="mt-3 pt-3 border-t border-slate-200 px-3 pb-1 space-y-1.5">
             <div className="flex items-center justify-between text-[11px]">
-              <span className="text-[#666666] font-medium">Payment Gateway</span>
+              <span className="text-slate-600 font-medium">Payment Gateway</span>
               <span
                 className={`font-bold ${
                   gatewayStatus.configured ? 'text-[#057642]' : 'text-amber-700'
@@ -646,7 +646,7 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
               </span>
             </div>
             {!gatewayStatus.configured && (
-              <p className="text-[11px] text-[#666666] leading-snug">
+              <p className="text-[11px] text-slate-500 leading-snug">
                 Set <code className="font-mono text-[10px]">CASHFREE_APP_ID</code>,{' '}
                 <code className="font-mono text-[10px]">CASHFREE_SECRET_KEY</code> &{' '}
                 <code className="font-mono text-[10px]">CASHFREE_ENV</code> in environment variables for online checkout. Admin manual grants work anytime.
@@ -661,9 +661,9 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
           {section === 'analytics' && (
             <div className="space-y-5">
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-4">
-                <div className="bg-white rounded-2xl border border-[#E0DFDC] p-4">
-                  <p className="text-xs font-medium text-[#666666]">Total Verified Revenue</p>
-                  <p className="text-2xl font-extrabold text-[#191919] mt-1 tabular-nums">
+                <div className="vi-card rounded-2xl p-4">
+                  <p className="text-xs font-medium text-slate-500">Total Verified Revenue</p>
+                  <p className="text-2xl font-extrabold text-slate-900 mt-1 tabular-nums">
                     {formatCurrency(analytics.totalRevenue)}
                   </p>
                   <p className="text-[11px] text-[#057642] mt-1 font-medium">
@@ -671,40 +671,40 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                   </p>
                 </div>
 
-                <div className="bg-white rounded-2xl border border-[#E0DFDC] p-4">
-                  <p className="text-xs font-medium text-[#666666]">Successful Purchases</p>
+                <div className="vi-card rounded-2xl p-4">
+                  <p className="text-xs font-medium text-slate-500">Successful Purchases</p>
                   <p className="text-2xl font-extrabold text-[#057642] mt-1 tabular-nums">
                     {analytics.successfulPurchases}
                   </p>
-                  <p className="text-[11px] text-[#666666] mt-1 tabular-nums">
+                  <p className="text-[11px] text-slate-600 mt-1 tabular-nums">
                     {analytics.activeProductsCount} active offerings
                   </p>
                 </div>
 
-                <div className="bg-white rounded-2xl border border-[#E0DFDC] p-4">
-                  <p className="text-xs font-medium text-[#666666]">Pending / Failed</p>
-                  <p className="text-2xl font-extrabold text-[#191919] mt-1 tabular-nums">
+                <div className="vi-card rounded-2xl p-4">
+                  <p className="text-xs font-medium text-slate-500">Pending / Failed</p>
+                  <p className="text-2xl font-extrabold text-slate-900 mt-1 tabular-nums">
                     {analytics.pendingPurchases} / {analytics.failedPurchases}
                   </p>
-                  <p className="text-[11px] text-[#666666] mt-1 tabular-nums">
+                  <p className="text-[11px] text-slate-600 mt-1 tabular-nums">
                     {analytics.refundedPurchases} refunded
                   </p>
                 </div>
 
-                <div className="bg-white rounded-2xl border border-[#E0DFDC] p-4">
-                  <p className="text-xs font-medium text-[#666666]">Active Offers & Coupons</p>
+                <div className="vi-card rounded-2xl p-4">
+                  <p className="text-xs font-medium text-slate-500">Active Offers & Coupons</p>
                   <p className="text-2xl font-extrabold text-[#0A66C2] mt-1 tabular-nums">
                     {analytics.activeOffersCount}
                   </p>
-                  <p className="text-[11px] text-[#666666] mt-1 tabular-nums">
+                  <p className="text-[11px] text-slate-600 mt-1 tabular-nums">
                     {analytics.expiredOffersCount} expired campaigns
                   </p>
                 </div>
 
-                <div className="bg-white rounded-2xl border border-[#E0DFDC] p-4 col-span-2">
-                  <p className="text-xs font-medium text-[#666666]">Most Purchased Packages</p>
+                <div className="vi-card rounded-2xl p-4 col-span-2">
+                  <p className="text-xs font-medium text-slate-500">Most Purchased Packages</p>
                   {analytics.topPackages.length === 0 ? (
-                    <p className="text-xs text-[#666666] mt-2">
+                    <p className="text-xs text-slate-600 mt-2">
                       No verified purchases recorded yet. Metrics update automatically as real transactions complete.
                     </p>
                   ) : (
@@ -714,11 +714,11 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                           key={pkg.productId}
                           className="flex items-center justify-between text-xs"
                         >
-                          <span className="font-semibold text-[#191919] truncate">
+                          <span className="font-semibold text-slate-900 truncate">
                             {pkg.productName}
                           </span>
                           <span className="font-bold text-[#0A66C2] tabular-nums shrink-0 ml-2">
-                            {pkg.purchaseCount} sold • {formatCurrency(pkg.revenue)}
+                            {pkg.purchaseCount} sold · {formatCurrency(pkg.revenue)}
                           </span>
                         </div>
                       ))}
@@ -728,15 +728,47 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
               </div>
 
               {/* Revenue by Product */}
-              <div className="bg-white rounded-2xl border border-[#E0DFDC] p-5 space-y-3">
-                <h2 className="text-base font-bold text-[#191919]">Revenue Breakdown by Product</h2>
+              <div className="vi-card rounded-2xl p-5 space-y-4">
+                <h2 className="text-base font-bold text-slate-900">Revenue Breakdown by Product</h2>
                 {analytics.revenueByProduct.length === 0 ? (
-                  <p className="text-xs text-[#666666]">
+                  <p className="text-xs text-slate-600">
                     Revenue rows will appear once verified or admin-granted purchases exist.
                   </p>
                 ) : (
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left text-xs">
+                  <div className="space-y-4">
+                    {(() => {
+                      const maxRev = Math.max(
+                        1,
+                        ...analytics.revenueByProduct.map((r) => r.revenue)
+                      );
+                      return (
+                        <div className="space-y-2.5 p-3.5 rounded-xl bg-slate-50/70 border border-slate-200/80">
+                          {analytics.revenueByProduct.slice(0, 6).map((row) => {
+                            const pct = Math.max(4, Math.round((row.revenue / maxRev) * 100));
+                            return (
+                              <div key={`bar-${row.productId}`} className="space-y-1 text-xs">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-semibold text-slate-800 truncate">
+                                    {row.productName}
+                                  </span>
+                                  <span className="font-bold text-[#057642] tabular-nums shrink-0">
+                                    {formatCurrency(row.revenue)}
+                                  </span>
+                                </div>
+                                <div className="w-full h-2 rounded-full bg-slate-200/80 overflow-hidden">
+                                  <div
+                                    className="h-full rounded-full bg-gradient-to-r from-[#0A66C2] to-indigo-600 transition-all duration-300"
+                                    style={{ width: `${pct}%` }}
+                                  />
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      );
+                    })()}
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-xs">
                       <thead>
                         <tr className="border-b border-[#E0DFDC] text-[#666666]">
                           <th className="py-2 pr-3 font-semibold">Product</th>
@@ -762,6 +794,7 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                         ))}
                       </tbody>
                     </table>
+                    </div>
                   </div>
                 )}
               </div>

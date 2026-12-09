@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Shield,
   CheckCircle2,
@@ -18,6 +18,8 @@ import {
   Briefcase,
   Ban,
   Trash2,
+  Camera,
+  Search,
 } from 'lucide-react';
 import {
   AuditLogRecord,
@@ -34,12 +36,18 @@ import { dataService } from '../services/dataService';
 import { exportToCsv } from '../utils/adminUtils';
 import { getSafeExternalHref } from '../utils/urlValidation';
 import { AdminPricingMonetization } from './AdminPricingMonetization';
+import { UserAvatar } from './UserAvatar';
+import { ProfilePhotoModal } from './ProfilePhotoUploader';
 
 type AdminSubTab = 'queue' | 'roster' | 'domains' | 'companies' | 'monetization' | 'audit';
 
 export const AdminPortal: React.FC = () => {
-  const { user, isAdmin, loading, adminRecord } = useAuth();
+  const { user, isAdmin, loading, adminRecord, updateUserPhoto } = useAuth();
   const [subTab, setSubTab] = useState<AdminSubTab>('queue');
+  const [showAdminPhotoModal, setShowAdminPhotoModal] = useState(false);
+  const [queueSearch, setQueueSearch] = useState('');
+  const [rosterSearch, setRosterSearch] = useState('');
+  const [rosterLimit, setRosterLimit] = useState(25);
   const [submissions, setSubmissions] = useState<TaskSubmission[]>([]);
   const [queueError, setQueueError] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<string>('all');
@@ -166,13 +174,37 @@ export const AdminPortal: React.FC = () => {
     };
   }, [loading, user?.uid, isAdmin]);
 
-  const filteredSubmissions = submissions.filter((s) => {
-    if (statusFilter === 'all') return true;
-    if (statusFilter === 'pending') {
-      return s.status === 'submitted' || s.status === 'pending_review' || s.status === 'under_review';
-    }
-    return s.status === statusFilter;
-  });
+  const filteredSubmissions = useMemo(() => {
+    const q = queueSearch.trim().toLowerCase();
+    return submissions.filter((s) => {
+      if (statusFilter === 'pending') {
+        if (s.status !== 'submitted' && s.status !== 'pending_review' && s.status !== 'under_review') {
+          return false;
+        }
+      } else if (statusFilter !== 'all' && s.status !== statusFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        (s.userName || '').toLowerCase().includes(q) ||
+        (s.userEmail || '').toLowerCase().includes(q) ||
+        (s.domainName || s.domainId || '').toLowerCase().includes(q) ||
+        (s.projectTitle || '').toLowerCase().includes(q)
+      );
+    });
+  }, [submissions, statusFilter, queueSearch]);
+
+  const filteredRosterUsers = useMemo(() => {
+    const q = rosterSearch.trim().toLowerCase();
+    if (!q) return users;
+    return users.filter(
+      (u) =>
+        (u.name || '').toLowerCase().includes(q) ||
+        (u.email || '').toLowerCase().includes(q) ||
+        (u.role || '').toLowerCase().includes(q) ||
+        (u.selectedDomain || '').toLowerCase().includes(q)
+    );
+  }, [users, rosterSearch]);
 
   const handleReviewDecision = async (decision: 'approved' | 'revision_required' | 'rejected') => {
     if (!selectedSub) return;
@@ -405,26 +437,49 @@ export const AdminPortal: React.FC = () => {
     );
   }
 
+  const approvedSubCount = submissions.filter((s) => s.status === 'approved' || s.status === 'passed').length;
+  const revisionSubCount = submissions.filter(
+    (s) => s.status === 'revision_required' || s.status === 'rejected'
+  ).length;
+  const totalSubCount = submissions.length;
+  const studentUsersCount = users.filter((u) => u.role === 'student').length;
+  const completedStudentsCount = users.filter((u) => u.role === 'student' && (u.progress ?? 0) >= 100).length;
+
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6 animate-fadeIn">
       {/* Header */}
-      <div className="bg-white rounded-2xl border border-[#E0DFDC] p-5 sm:p-6 flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div className="flex items-center gap-3">
-          <div className="w-11 h-11 rounded-xl bg-indigo-50 border border-indigo-200 flex items-center justify-center text-indigo-700">
-            <Shield className="w-6 h-6" />
-          </div>
-          <div>
+      <div className="vi-card rounded-2xl p-5 sm:p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div className="flex items-center gap-3.5 min-w-0">
+          <UserAvatar
+            name={user?.name || 'Admin'}
+            photoURL={user?.photoURL}
+            size="md"
+            shape="rounded"
+            onEditClick={() => setShowAdminPhotoModal(true)}
+            editLabel="Upload or change administrator profile photo"
+          />
+          <div className="min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
-              <h1 className="text-xl sm:text-2xl font-extrabold text-[#191919]">
+              <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900 tracking-tight">
                 Admin Verification & Operations Portal
               </h1>
-              <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-[#057642] text-[10px] font-bold uppercase">
-                {adminRecord?.status || 'active'} admin
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-100 text-[#057642] text-[10px] font-bold uppercase">
+                <Shield className="w-3 h-3" /> {adminRecord?.status || 'active'} admin
               </span>
             </div>
-            <p className="text-xs text-[#666666]">
-              Signed in as {user?.email || user?.uid} • {pendingCount} pending submissions • {users.length} total users
-            </p>
+            <div className="flex flex-wrap items-center gap-2 mt-1">
+              <p className="text-xs text-slate-600 tabular-nums">
+                Signed in as {user?.email || user?.uid} · {pendingCount} pending submissions · {users.length} total users
+              </p>
+              <button
+                type="button"
+                onClick={() => setShowAdminPhotoModal(true)}
+                className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0A66C2] hover:underline cursor-pointer"
+              >
+                <Camera className="w-3 h-3" />
+                {user?.photoURL ? 'Change Photo' : 'Upload Photo'}
+              </button>
+            </div>
           </div>
         </div>
 
@@ -437,7 +492,7 @@ export const AdminPortal: React.FC = () => {
               [
                 'companies',
                 pendingCompaniesCount + pendingOppsCount > 0
-                  ? `Companies (${companies.length}) • ${pendingCompaniesCount + pendingOppsCount} Pending`
+                  ? `Companies (${companies.length}) · ${pendingCompaniesCount + pendingOppsCount} Pending`
                   : `Companies (${companies.length})`,
               ],
               ['monetization', 'Pricing & Monetization'],
@@ -448,7 +503,7 @@ export const AdminPortal: React.FC = () => {
               key={id}
               type="button"
               onClick={() => setSubTab(id)}
-              className={`px-3.5 py-2 rounded-full text-xs font-semibold transition-colors cursor-pointer ${
+              className={`px-3.5 py-2 rounded-full text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 subTab === id
                   ? 'bg-[#0A66C2] text-white'
                   : id === 'companies' && pendingCompaniesCount + pendingOppsCount > 0
@@ -459,6 +514,48 @@ export const AdminPortal: React.FC = () => {
               {label}
             </button>
           ))}
+        </div>
+      </div>
+
+      {/* Real-Data Operations Overview Bar */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+        <div className="vi-card rounded-2xl p-4">
+          <p className="text-[11px] font-semibold text-slate-500">Submission Review Queue</p>
+          <p className="text-2xl font-extrabold text-slate-900 mt-1 tabular-nums">
+            {pendingCount}{' '}
+            <span className="text-xs font-semibold text-slate-500">/ {totalSubCount} total</span>
+          </p>
+          {totalSubCount > 0 && (
+            <svg className="w-full h-2 mt-2.5 rounded-full overflow-hidden" viewBox="0 0 100 6" preserveAspectRatio="none" aria-label="Submission review distribution">
+              <rect x="0" y="0" width={(approvedSubCount / totalSubCount) * 100} height="6" fill="#057642" />
+              <rect x={(approvedSubCount / totalSubCount) * 100} y="0" width={(pendingCount / totalSubCount) * 100} height="6" fill="#0A66C2" />
+              <rect x={((approvedSubCount + pendingCount) / totalSubCount) * 100} y="0" width={(revisionSubCount / totalSubCount) * 100} height="6" fill="#f59e0b" />
+            </svg>
+          )}
+        </div>
+        <div className="vi-card rounded-2xl p-4">
+          <p className="text-[11px] font-semibold text-slate-500">Registered Students</p>
+          <p className="text-2xl font-extrabold text-slate-900 mt-1 tabular-nums">{studentUsersCount}</p>
+          <p className="text-[11px] text-[#057642] font-semibold mt-1 tabular-nums">
+            {completedStudentsCount} reached 100% completion
+          </p>
+        </div>
+        <div className="vi-card rounded-2xl p-4">
+          <p className="text-[11px] font-semibold text-slate-500">Corporate Partners</p>
+          <p className="text-2xl font-extrabold text-slate-900 mt-1 tabular-nums">
+            {approvedCompaniesCount}{' '}
+            <span className="text-xs font-semibold text-slate-500">verified</span>
+          </p>
+          <p className="text-[11px] text-amber-700 font-semibold mt-1 tabular-nums">
+            {pendingCompaniesCount} awaiting approval
+          </p>
+        </div>
+        <div className="vi-card rounded-2xl p-4">
+          <p className="text-[11px] font-semibold text-slate-500">Opportunities & Applications</p>
+          <p className="text-2xl font-extrabold text-slate-900 mt-1 tabular-nums">{approvedOppsCount}</p>
+          <p className="text-[11px] text-[#0A66C2] font-semibold mt-1 tabular-nums">
+            {applications.length} student applications · {pendingOppsCount} jobs pending
+          </p>
         </div>
       </div>
 
@@ -481,7 +578,7 @@ export const AdminPortal: React.FC = () => {
       {/* TAB 1: VERIFICATION QUEUE */}
       {subTab === 'queue' && (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          <div className="lg:col-span-2 bg-white rounded-2xl border border-[#E0DFDC] p-5 space-y-4">
+          <div className="lg:col-span-2 vi-card rounded-2xl p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap gap-1.5">
                 {['all', 'pending', 'approved', 'revision_required', 'rejected'].map((st) => (
@@ -513,11 +610,22 @@ export const AdminPortal: React.FC = () => {
                     setSyncingQueue(false);
                   }
                 }}
-                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full border border-[#E0DFDC] text-xs font-semibold text-[#191919] hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full border border-slate-200 text-xs font-semibold text-slate-900 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${syncingQueue ? 'animate-spin' : ''}`} />
                 {syncingQueue ? 'Syncing...' : 'Sync Live'}
               </button>
+            </div>
+
+            <div className="relative">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+              <input
+                type="text"
+                value={queueSearch}
+                onChange={(e) => setQueueSearch(e.target.value)}
+                placeholder="Search submissions by student name, email, domain, or task title..."
+                className="w-full pl-9 pr-3 py-2 rounded-full border border-slate-200 bg-white text-xs focus:outline-none focus:border-[#0A66C2]"
+              />
             </div>
 
             {filteredSubmissions.length === 0 ? (
@@ -723,25 +831,40 @@ export const AdminPortal: React.FC = () => {
 
       {/* TAB 2: STUDENT ROSTER */}
       {subTab === 'roster' && (
-        <div className="bg-white rounded-2xl border border-[#E0DFDC] p-5 space-y-4">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2 font-bold text-[#191919]">
+        <div className="vi-card rounded-2xl p-5 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-2 font-bold text-slate-900">
               <Users className="w-5 h-5 text-[#0A66C2]" />
-              Registered Users ({users.length})
+              Registered Users ({filteredRosterUsers.length})
             </div>
-            <button
-              type="button"
-              onClick={handleExportStudents}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-slate-900 text-white text-xs font-semibold cursor-pointer"
-            >
-              <Download className="w-3.5 h-3.5" /> Export CSV
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5" />
+                <input
+                  type="text"
+                  value={rosterSearch}
+                  onChange={(e) => {
+                    setRosterSearch(e.target.value);
+                    setRosterLimit(25);
+                  }}
+                  placeholder="Search user name, email, role..."
+                  className="pl-8 pr-3 py-1.5 rounded-full border border-slate-200 bg-white text-xs focus:outline-none focus:border-[#0A66C2]"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={handleExportStudents}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" /> Export CSV
+              </button>
+            </div>
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs border-collapse">
               <thead>
-                <tr className="border-b border-[#E0DFDC] bg-slate-50 text-slate-500 uppercase">
-                  <th className="py-3 px-3">Name</th>
+                <tr className="border-b border-slate-200 bg-slate-50 text-slate-500 uppercase">
+                  <th className="py-3 px-3">User</th>
                   <th className="py-3 px-3">Email</th>
                   <th className="py-3 px-3">Role</th>
                   <th className="py-3 px-3">Domain</th>
@@ -750,13 +873,18 @@ export const AdminPortal: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {users.map((u) => (
-                  <tr key={u.uid}>
-                    <td className="py-3 px-3 font-semibold text-[#191919]">{u.name}</td>
-                    <td className="py-3 px-3 text-[#666666]">{u.email}</td>
+                {filteredRosterUsers.slice(0, rosterLimit).map((u) => (
+                  <tr key={u.uid} className="hover:bg-slate-50/60">
+                    <td className="py-3 px-3">
+                      <div className="flex items-center gap-2.5">
+                        <UserAvatar name={u.name} photoURL={u.photoURL} size="xs" shape="circle" />
+                        <span className="font-semibold text-slate-900">{u.name}</span>
+                      </div>
+                    </td>
+                    <td className="py-3 px-3 text-slate-600">{u.email}</td>
                     <td className="py-3 px-3 capitalize">{u.role}</td>
                     <td className="py-3 px-3">{u.selectedDomain || '—'}</td>
-                    <td className="py-3 px-3 font-bold text-[#0A66C2]">{u.progress ?? 0}%</td>
+                    <td className="py-3 px-3 font-bold text-[#0A66C2] tabular-nums">{u.progress ?? 0}%</td>
                     <td className="py-3 px-3">
                       <button
                         type="button"
@@ -775,6 +903,17 @@ export const AdminPortal: React.FC = () => {
               </tbody>
             </table>
           </div>
+          {filteredRosterUsers.length > rosterLimit && (
+            <div className="flex justify-center pt-1">
+              <button
+                type="button"
+                onClick={() => setRosterLimit((n) => n + 25)}
+                className="px-4 py-2 rounded-full border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer tabular-nums"
+              >
+                Show More ({filteredRosterUsers.length - rosterLimit} remaining)
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -1514,6 +1653,19 @@ export const AdminPortal: React.FC = () => {
             </div>
           )}
         </div>
+      )}
+      {showAdminPhotoModal && user?.uid && (
+        <ProfilePhotoModal
+          isOpen={showAdminPhotoModal}
+          onClose={() => setShowAdminPhotoModal(false)}
+          currentPhotoUrl={user.photoURL}
+          displayName={user.name}
+          targetId={user.uid}
+          mode="profile"
+          onSaved={async (newUrl) => {
+            await updateUserPhoto(newUrl);
+          }}
+        />
       )}
     </div>
   );

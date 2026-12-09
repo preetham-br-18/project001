@@ -368,7 +368,7 @@ export const OpportunitiesPortal: React.FC<OpportunitiesPortalProps> = ({
         </div>
 
         {/* Role Hero Card */}
-        <div className="bg-white rounded-2xl border border-[#E0DFDC] p-6 sm:p-7 space-y-5">
+        <div className="vi-card rounded-2xl p-6 sm:p-7 space-y-5">
           <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
             <div className="flex items-start gap-4">
               <CompanyLogoBadge
@@ -811,13 +811,13 @@ export const OpportunitiesPortal: React.FC<OpportunitiesPortalProps> = ({
   return (
     <div className="max-w-6xl mx-auto px-4 sm:px-6 py-6 sm:py-8 space-y-6 animate-fadeIn">
       {/* Top Header & Sub-Navigation */}
-      <div className="bg-white rounded-2xl border border-[#E0DFDC] p-5 sm:p-6 flex flex-col md:flex-row md:items-center justify-between gap-4">
+      <div className="vi-card rounded-2xl p-5 sm:p-6 flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-extrabold text-[#191919] flex items-center gap-2">
+          <h1 className="text-2xl font-extrabold text-slate-900 tracking-tight flex items-center gap-2">
             <Briefcase className="w-6 h-6 text-[#0A66C2]" />
             Partner Job Opportunities
           </h1>
-          <p className="text-sm text-[#666666] mt-1">
+          <p className="text-sm text-slate-600 mt-1">
             Discover vetted internships and entry-level roles from verified VirIntern hiring partners.
           </p>
         </div>
@@ -830,7 +830,7 @@ export const OpportunitiesPortal: React.FC<OpportunitiesPortalProps> = ({
                 setSelectedOpp(null);
                 setSection('browse');
               }}
-              className={`px-4 py-2 rounded-full text-xs font-semibold cursor-pointer whitespace-nowrap ${
+              className={`px-4 py-2 rounded-full text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
                 section === 'browse'
                   ? 'bg-[#0A66C2] text-white'
                   : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
@@ -844,7 +844,7 @@ export const OpportunitiesPortal: React.FC<OpportunitiesPortalProps> = ({
                 setSelectedOpp(null);
                 setSection('applications');
               }}
-              className={`px-4 py-2 rounded-full text-xs font-semibold cursor-pointer whitespace-nowrap inline-flex items-center gap-1.5 ${
+              className={`px-4 py-2 rounded-full text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 transition-colors ${
                 section === 'applications'
                   ? 'bg-[#0A66C2] text-white'
                   : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
@@ -918,7 +918,7 @@ export const OpportunitiesPortal: React.FC<OpportunitiesPortalProps> = ({
                 return (
                   <article
                     key={o.id}
-                    className="bg-white rounded-2xl border border-[#E0DFDC] hover:border-[#0A66C2]/50 transition-colors p-5 flex flex-col justify-between gap-4 text-xs"
+                    className="vi-card-interactive rounded-2xl p-5 flex flex-col justify-between gap-4 text-xs"
                   >
                     <div className="space-y-3">
                       <div className="flex items-start justify-between gap-3">

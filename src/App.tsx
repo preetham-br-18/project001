@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
 import { AlertCircle, X } from 'lucide-react';
 import { useAuth } from './contexts/AuthContext';
 import { ActiveTab, Navbar } from './components/Navbar';
@@ -8,6 +9,7 @@ import { AdminPortal } from './components/AdminPortal';
 import { CompanyPortal } from './components/CompanyPortal';
 import { LeaderboardView } from './components/LeaderboardView';
 import { CareerKitAndCerts } from './components/CareerKitAndCerts';
+import { DashboardSkeleton } from './components/SkeletonLoaders';
 import {
   CertificateVerifyView,
   DomainsCatalogView,
@@ -103,7 +105,7 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#F4F2EE] text-[#191919]">
+    <div className="min-h-screen flex flex-col bg-[#F8FAFC] text-slate-900">
       <Navbar
         activeTab={activeTab}
         onSelectTab={setActiveTab}
@@ -120,7 +122,7 @@ export default function App() {
             <button
               type="button"
               onClick={clearAuthError}
-              className="p-0.5 rounded hover:bg-red-100 text-red-600 cursor-pointer"
+              className="p-1 rounded hover:bg-red-100 text-red-600 cursor-pointer"
               aria-label="Dismiss authentication alert"
             >
               <X className="w-4 h-4" />
@@ -129,70 +131,81 @@ export default function App() {
         </div>
       )}
 
-      <main className="flex-1 pb-12">
+      <main className="flex-1 pb-16">
         {loading ? (
-          <div className="max-w-5xl mx-auto px-4 py-16 text-center text-sm text-[#666666]">
-            Loading VirIntern workspace...
-          </div>
+          <DashboardSkeleton />
         ) : (
-          <>
-            {activeTab === 'home' && (
-              <LandingView
-                onOpenAuth={openAuth}
-                onExploreDomains={() => setActiveTab('domains')}
-                onVerifyId={() => setActiveTab('verify')}
-              />
-            )}
-            {activeTab === 'domains' && (
-              <DomainsCatalogView onStartTrack={handleStartTrack} />
-            )}
-            {activeTab === 'leaderboard' && <LeaderboardView />}
-            {activeTab === 'verify' && <CertificateVerifyView />}
-            {activeTab === 'dashboard' && user && (
-              <StudentDashboard
-                onNavigateDomains={() => setActiveTab('domains')}
-                onNavigateCareer={() => setActiveTab('career')}
-                onNavigateOpportunities={(view = 'browse') => {
-                  setOpportunitiesInitialView(view);
-                  setActiveTab('opportunities');
-                }}
-              />
-            )}
-            {activeTab === 'career' && user && <CareerKitAndCerts />}
-            {activeTab === 'opportunities' && user && (
-              <OpportunitiesView initialView={opportunitiesInitialView} />
-            )}
-            {activeTab === 'profile' && user && <ProfileSettingsView />}
-            {activeTab === 'admin' && isAdmin && <AdminPortal />}
-            {activeTab === 'company' && user?.role === 'company' && <CompanyPortal />}
-          </>
+          <AnimatePresence mode="wait">
+            <motion.div
+              key={activeTab}
+              initial={{ opacity: 0, y: 4 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -4 }}
+              transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+            >
+              {activeTab === 'home' && (
+                <LandingView
+                  onOpenAuth={openAuth}
+                  onExploreDomains={() => setActiveTab('domains')}
+                  onVerifyId={() => setActiveTab('verify')}
+                />
+              )}
+              {activeTab === 'domains' && (
+                <DomainsCatalogView onStartTrack={handleStartTrack} />
+              )}
+              {activeTab === 'leaderboard' && <LeaderboardView />}
+              {activeTab === 'verify' && <CertificateVerifyView />}
+              {activeTab === 'dashboard' && user && (
+                <StudentDashboard
+                  onNavigateDomains={() => setActiveTab('domains')}
+                  onNavigateCareer={() => setActiveTab('career')}
+                  onNavigateOpportunities={(view = 'browse') => {
+                    setOpportunitiesInitialView(view);
+                    setActiveTab('opportunities');
+                  }}
+                />
+              )}
+              {activeTab === 'career' && user && <CareerKitAndCerts />}
+              {activeTab === 'opportunities' && user && (
+                <OpportunitiesView initialView={opportunitiesInitialView} />
+              )}
+              {activeTab === 'profile' && user && <ProfileSettingsView />}
+              {activeTab === 'admin' && isAdmin && <AdminPortal />}
+              {activeTab === 'company' && user?.role === 'company' && <CompanyPortal />}
+            </motion.div>
+          </AnimatePresence>
         )}
       </main>
 
-      <footer className="bg-white border-t border-[#E0DFDC] py-6 no-print">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-[#666666]">
-          <p className="font-semibold text-[#191919]">
-            VirIntern — Virtual Internship & Credentialing Platform
-          </p>
-          <div className="flex items-center gap-4">
+      <footer className="bg-white border-t border-slate-200/80 py-7 no-print">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-slate-500">
+          <div className="flex items-center gap-2.5">
+            <div className="w-7 h-7 rounded-lg bg-[#0A66C2] text-white font-extrabold text-[11px] flex items-center justify-center">
+              VI
+            </div>
+            <p className="font-semibold text-slate-900">
+              VirIntern <span className="font-normal text-slate-500">— Structured Virtual Internships & Talent Discovery</span>
+            </p>
+          </div>
+          <div className="flex items-center gap-5 font-medium">
             <button
               type="button"
               onClick={() => setActiveTab('domains')}
-              className="hover:text-[#0A66C2] cursor-pointer"
+              className="hover:text-[#0A66C2] transition-colors cursor-pointer whitespace-nowrap"
             >
               Tracks
             </button>
             <button
               type="button"
               onClick={() => setActiveTab('leaderboard')}
-              className="hover:text-[#0A66C2] cursor-pointer"
+              className="hover:text-[#0A66C2] transition-colors cursor-pointer whitespace-nowrap"
             >
               Leaderboard
             </button>
             <button
               type="button"
               onClick={() => setActiveTab('verify')}
-              className="hover:text-[#0A66C2] cursor-pointer"
+              className="hover:text-[#0A66C2] transition-colors cursor-pointer whitespace-nowrap"
             >
               Verify Certificate
             </button>

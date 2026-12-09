@@ -9,6 +9,7 @@ import {
   getDocFromServer,
   Firestore
 } from 'firebase/firestore';
+import { getStorage, FirebaseStorage } from 'firebase/storage';
 import {
   firebaseConfig,
   firestoreDatabaseId,
@@ -26,6 +27,7 @@ interface VirInternFirebaseSingletons {
   app?: FirebaseApp;
   auth?: Auth | null;
   db?: Firestore;
+  storage?: FirebaseStorage | null;
   configKey?: string;
   connectionTestStarted?: boolean;
 }
@@ -84,6 +86,11 @@ export const auth: Auth | null = isFirebaseConfigured
 
 // Initialize a single Firestore instance with auto-detected long polling + memoryLocalCache
 export const db: Firestore = getOrCreateFirestore(app);
+
+// Initialize a single Firebase Storage instance wired to the configured bucket
+export const storage: FirebaseStorage | null = isFirebaseConfigured
+  ? singletons.storage ?? (singletons.storage = getStorage(app))
+  : null;
 
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({
