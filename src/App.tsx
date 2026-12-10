@@ -24,7 +24,13 @@ import { ScrollProgressBar, VIRINTERN_EASE } from './components/MotionPrimitives
 
 export default function App() {
   const { user, loading, isAdmin, authError, clearAuthError, refreshUser } = useAuth();
-  const [activeTab, setActiveTab] = useState<ActiveTab>('home');
+  const initialVerifyParam =
+    typeof window !== 'undefined'
+      ? new URLSearchParams(window.location.search).get('verify')
+      : null;
+  const [activeTab, setActiveTab] = useState<ActiveTab>(
+    initialVerifyParam ? 'verify' : 'home'
+  );
   const [storeInitialSection, setStoreInitialSection] = useState<'catalog' | 'my-purchases'>('catalog');
   const [opportunitiesInitialView, setOpportunitiesInitialView] = useState<'browse' | 'applications'>('browse');
   const [authModalOpen, setAuthModalOpen] = useState(false);
@@ -41,11 +47,14 @@ export default function App() {
     const params =
       typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
     const requestedTab = params?.get('tab');
+    const verifyParam = params?.get('verify');
     const hasPaymentReturn = Boolean(
       params?.get('order_id') && params?.get('payment_status') === 'verify'
     );
     const destination: ActiveTab =
-      requestedTab === 'store'
+      verifyParam || requestedTab === 'verify'
+        ? 'verify'
+        : requestedTab === 'store'
         ? 'store'
         : requestedTab === 'career' || hasPaymentReturn
         ? 'career'
@@ -73,7 +82,9 @@ export default function App() {
 
       if (justSignedIn || activeTab === 'home') {
         if (justSignedIn) setAuthModalOpen(false);
-        navigateToDashboardForUser(user, isAdmin);
+        if (activeTab !== 'verify') {
+          navigateToDashboardForUser(user, isAdmin);
+        }
       } else if (activeTab === 'admin' && !isAdmin) {
         setActiveTab(user.role === 'company' ? 'company' : 'dashboard');
       }

@@ -36,8 +36,23 @@ import {
   CouponValidationResult,
   MonetizationAnalytics,
   ProductReview,
-  ProtectedPurchaseAccessPayload
+  ProtectedPurchaseAccessPayload,
+  DocumentTemplate,
+  DocumentTemplateType,
+  IssuedDocumentRecord,
+  IssuedDocumentSnapshot,
+  PublicVerifiedDocument
 } from '../types';
+import {
+  buildDefaultTemplateForDomain,
+  seedDefaultDocumentTemplates
+} from '../utils/domainDocumentThemes';
+import {
+  buildPrivacySafeStudentIdentifier,
+  generateUniqueDocumentId,
+  resolveTemplateForDomain,
+  toPublicVerifiedDocument
+} from '../utils/documentSecurity';
 import {
   applyOfferToProduct,
   computeDiscountPercentage,
@@ -1222,6 +1237,16 @@ class DataService {
         }
       });
 
+      es.addEventListener('document_templates_updated', (evt) => {
+        const payload = parsePayload(evt as MessageEvent);
+        this.emitLocal('document_templates_updated', payload);
+      });
+
+      es.addEventListener('issued_documents_updated', (evt) => {
+        const payload = parsePayload(evt as MessageEvent);
+        this.emitLocal('issued_documents_updated', payload);
+      });
+
       es.addEventListener('application_updated', (evt) => {
         const payload = parsePayload(evt as MessageEvent) as JobApplication | null;
         if (payload?.id) {
@@ -1656,6 +1681,9 @@ class DataService {
     } catch (error) {
       // Handled via local fallback
     }
+
+    // Automatically seed configurable Offer Letter & Completion Certificate templates for this domain
+    this.seedDomainDocumentTemplates(domain.id, domain.name).catch(() => {});
   }
 
   public async deleteDomain(id: string): Promise<void> {
@@ -2162,7 +2190,8 @@ class DataService {
         subject: `Welcome to VirIntern: Your ${domain.name} Internship has Started`,
         preview: `Congratulations! Your 1-Month Virtual Internship in ${domain.name} is officially active. Review your Task 1 instructions on the dashboard.`,
         type: 'internship_started'
-      }).catch(() => {})
+      }).catch(() => {}),
+      this.ensureOfferLetterForInternship(user, record).catch(() => {})
     ]).catch(() => {});
 
     return record;
@@ -4254,12 +4283,11 @@ class DataService {
     }
   }
 
-  // CERTIFICATES
+  // CERTIFICATES (Strictly unlocked at 100% completion, routed through domain-matched snapshot issuance)
   public async issueCertificates(user: UserProfile, internship: InternshipRecord): Promise<{ completion: CertificateRecord; appreciation: CertificateRecord }> {
-    const domainCode = internship.domainId.substring(0, 2).toUpperCase() || 'VI';
-    const randNum = Math.floor(100000 + Math.random() * 900000);
-    const year = new Date().getFullYear();
-    const certId = `VI-${year}-${domainCode}-${randNum}`;
+    if (!internship || Number(internship.progress || 0) < 100) {
+      throw new Error('Certificates unlock strictly once all 5 milestones reach 100% verified approval.');
+    }
 
     const resolvedStudentName = (user.name && user.name.trim().toLowerCase() !== 'student' && user.name.trim().toLowerCase() !== 'intern')
       ? user.name.trim()
@@ -4270,59 +4298,193 @@ class DataService {
              user.name)
           : user.name) || (user.email ? user.email.split('@')[0] : 'Student Intern');
 
+    let completionDoc: IssuedDocumentRecord | null = null;
+    let appreciationDoc: IssuedDocumentRecord | null = null;
+
+    try {
+      const headers = await this.getAuthHeaders();
+      const res = await fetchWithTimeout('/api/documents/certificates/generate', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          userId: user.uid,
+          studentName: resolvedStudentName,
+          domainId: internship.domainId,
+          domainName: internship.domainName,
+          internshipId: internship.id,
+          startDate: internship.startDate,
+          completionDate: new Date().toISOString(),
+          progress: internship.progress,
+          completedTasks: internship.completedTasks
+        })
+      }, 6000);
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.completionDocument && data?.appreciationDocument) {
+          completionDoc = data.completionDocument;
+          appreciationDoc = data.appreciationDocument;
+        }
+      }
+    } catch {
+      // Fallback below constructs exact domain-matched snapshots cleanly
+    }
+
+    if (!completionDoc || !appreciationDoc) {
+      const templates = await this.getDocumentTemplates(true);
+      const tpl = resolveTemplateForDomain(templates, internship.domainId, internship.domainName, 'certificate');
+      const nowIso = new Date().toISOString();
+      const readableIssue = new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+      const readableStart = new Date(internship.startDate).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+      const studentIdentifier = buildPrivacySafeStudentIdentifier(user.uid);
+      const snapshot: IssuedDocumentSnapshot = {
+        templateId: tpl.id,
+        templateVersion: tpl.version,
+        roleTitle: tpl.roleTitle,
+        headline: tpl.headline,
+        subheadline: tpl.subheadline,
+        introText: tpl.introText,
+        bodyText: tpl.bodyText,
+        termsOrCitation: tpl.termsOrCitation,
+        termsList: [...tpl.termsList],
+        signatoryName: tpl.signatoryName,
+        signatoryTitle: tpl.signatoryTitle,
+        signatoryDepartment: tpl.signatoryDepartment,
+        theme: { ...tpl.theme }
+      };
+
+      const existingIssued = this.getLocal<IssuedDocumentRecord[]>(`issued_docs_${user.uid}`, []);
+      completionDoc = existingIssued.find(d => d.domainId === internship.domainId && d.documentType === 'certificate' && d.status === 'valid') || null;
+      appreciationDoc = existingIssued.find(d => d.domainId === internship.domainId && d.documentType === 'appreciation_certificate' && d.status === 'valid') || null;
+
+      if (!completionDoc) {
+        const docId = generateUniqueDocumentId('certificate', tpl.theme.codePrefix);
+        completionDoc = {
+          id: docId,
+          documentId: docId,
+          documentType: 'certificate',
+          userId: user.uid,
+          studentName: resolvedStudentName,
+          studentIdentifier,
+          internshipId: internship.id,
+          domainId: internship.domainId,
+          domainName: internship.domainName,
+          roleTitle: tpl.roleTitle,
+          templateId: tpl.id,
+          templateVersion: tpl.version,
+          templateSnapshot: snapshot,
+          issueDate: readableIssue,
+          startDate: readableStart,
+          endDate: readableIssue,
+          completionDate: readableIssue,
+          durationLabel: '30 Days (1 Month)',
+          grade: 'Distinction',
+          status: 'valid',
+          verificationUrl: `/?verify=${encodeURIComponent(docId)}`,
+          createdAt: nowIso,
+          updatedAt: nowIso
+        };
+      }
+
+      if (!appreciationDoc) {
+        const docId = generateUniqueDocumentId('appreciation_certificate', tpl.theme.codePrefix);
+        appreciationDoc = {
+          id: docId,
+          documentId: docId,
+          documentType: 'appreciation_certificate',
+          userId: user.uid,
+          studentName: resolvedStudentName,
+          studentIdentifier,
+          internshipId: internship.id,
+          domainId: internship.domainId,
+          domainName: internship.domainName,
+          roleTitle: tpl.roleTitle,
+          templateId: tpl.id,
+          templateVersion: tpl.version,
+          templateSnapshot: {
+            ...snapshot,
+            headline: 'Certificate of Appreciation',
+            termsOrCitation: 'Recognized for exemplary practical execution & milestone excellence'
+          },
+          issueDate: readableIssue,
+          startDate: readableStart,
+          endDate: readableIssue,
+          completionDate: readableIssue,
+          durationLabel: '30 Days (1 Month)',
+          grade: 'High Commendation',
+          status: 'valid',
+          verificationUrl: `/?verify=${encodeURIComponent(docId)}`,
+          createdAt: nowIso,
+          updatedAt: nowIso
+        };
+      }
+    }
+
+    // Cache IssuedDocumentRecords locally + best-effort Firestore mirror
+    const localIssued = this.getLocal<IssuedDocumentRecord[]>(`issued_docs_${user.uid}`, []);
+    for (const item of [completionDoc, appreciationDoc]) {
+      const idx = localIssued.findIndex(d => d.documentId === item.documentId);
+      if (idx >= 0) localIssued[idx] = item;
+      else localIssued.unshift(item);
+    }
+    this.setLocal(`issued_docs_${user.uid}`, localIssued);
+    this.emit(`issued_docs_${user.uid}`, localIssued);
+
     const completionCert: CertificateRecord = {
-      certificateId: certId,
+      certificateId: completionDoc.documentId,
+      documentId: completionDoc.documentId,
       userId: user.uid,
-      studentName: resolvedStudentName,
-      internshipDomain: internship.domainName,
-      internshipTitle: `${internship.domainName} Virtual Internship`,
-      startDate: new Date(internship.startDate).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }),
-      completionDate: new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }),
-      issueDate: new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }),
+      studentName: completionDoc.studentName,
+      domainId: completionDoc.domainId,
+      internshipDomain: completionDoc.domainName,
+      internshipTitle: `${completionDoc.domainName} Virtual Internship`,
+      templateId: completionDoc.templateId,
+      templateVersion: completionDoc.templateVersion,
+      startDate: completionDoc.startDate,
+      completionDate: completionDoc.completionDate || completionDoc.endDate,
+      issueDate: completionDoc.issueDate,
       type: 'Completion',
-      grade: 'Distinction',
-      status: 'valid'
+      grade: completionDoc.grade || 'Distinction',
+      status: completionDoc.status
     };
 
     const appreciationCert: CertificateRecord = {
-      certificateId: `AP-${certId}`,
+      certificateId: appreciationDoc.documentId,
+      documentId: appreciationDoc.documentId,
       userId: user.uid,
-      studentName: resolvedStudentName,
-      internshipDomain: internship.domainName,
-      internshipTitle: `${internship.domainName} Practical Excellence`,
-      startDate: completionCert.startDate,
-      completionDate: completionCert.completionDate,
-      issueDate: completionCert.issueDate,
+      studentName: appreciationDoc.studentName,
+      domainId: appreciationDoc.domainId,
+      internshipDomain: appreciationDoc.domainName,
+      internshipTitle: `${appreciationDoc.domainName} Practical Excellence`,
+      templateId: appreciationDoc.templateId,
+      templateVersion: appreciationDoc.templateVersion,
+      startDate: appreciationDoc.startDate,
+      completionDate: appreciationDoc.completionDate || appreciationDoc.endDate,
+      issueDate: appreciationDoc.issueDate,
       type: 'Appreciation',
-      grade: 'High Commendation',
-      status: 'valid'
+      grade: appreciationDoc.grade || 'High Commendation',
+      status: appreciationDoc.status
     };
 
     const certs = this.getLocal<CertificateRecord[]>('certificates', []);
-    certs.push(completionCert, appreciationCert);
+    for (const c of [completionCert, appreciationCert]) {
+      if (!certs.some(existing => existing.certificateId === c.certificateId)) {
+        certs.push(c);
+      }
+    }
     this.setLocal('certificates', certs);
-
-    fetchWithTimeout('/api/certificates', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(completionCert)
-    }, 3000).catch(() => {});
-    fetchWithTimeout('/api/certificates', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(appreciationCert)
-    }, 3000).catch(() => {});
 
     try {
       await withTimeout(
         Promise.all([
-          setDoc(doc(db, 'certificates', completionCert.certificateId), completionCert),
-          setDoc(doc(db, 'certificates', appreciationCert.certificateId), appreciationCert),
+          setDoc(doc(db, 'certificates', completionCert.certificateId), cleanFirestoreData(completionCert)),
+          setDoc(doc(db, 'certificates', appreciationCert.certificateId), cleanFirestoreData(appreciationCert)),
+          setDoc(doc(db, 'issuedDocuments', completionDoc.documentId), cleanFirestoreData(completionDoc)),
+          setDoc(doc(db, 'issuedDocuments', appreciationDoc.documentId), cleanFirestoreData(appreciationDoc))
         ]),
         5000
       );
-    } catch (err) {
-      // fallback
+    } catch {
+      // fallback safely handled via server + local cache
     }
 
     return { completion: completionCert, appreciation: appreciationCert };
@@ -4360,8 +4522,32 @@ class DataService {
   }
 
   public async getUserCertificates(userId: string): Promise<CertificateRecord[]> {
-    const certs = this.getLocal<CertificateRecord[]>('certificates', []);
-    return certs.filter(c => c.userId === userId);
+    const localCerts = this.getLocal<CertificateRecord[]>('certificates', []).filter(c => c.userId === userId);
+    const issued = await this.getUserIssuedDocuments(userId);
+    const fromIssued: CertificateRecord[] = issued
+      .filter(d => d.documentType === 'certificate' || d.documentType === 'appreciation_certificate')
+      .map(d => ({
+        certificateId: d.documentId,
+        documentId: d.documentId,
+        userId: d.userId,
+        studentName: d.studentName,
+        domainId: d.domainId,
+        internshipDomain: d.domainName,
+        internshipTitle: d.roleTitle,
+        templateId: d.templateId,
+        templateVersion: d.templateVersion,
+        startDate: d.startDate,
+        completionDate: d.completionDate || d.endDate,
+        issueDate: d.issueDate,
+        type: d.documentType === 'appreciation_certificate' ? 'Appreciation' : 'Completion',
+        grade: d.grade || 'Distinction',
+        status: d.status
+      }));
+
+    const mergedMap = new Map<string, CertificateRecord>();
+    localCerts.forEach(c => mergedMap.set(c.certificateId, c));
+    fromIssued.forEach(c => mergedMap.set(c.certificateId, c));
+    return Array.from(mergedMap.values());
   }
 
   // REFERRAL SYSTEM (10% reward, prevents self-referrals and duplicates)
@@ -8819,6 +9005,457 @@ class DataService {
     }
     this.emit('paid_products_refresh', Date.now());
     return data;
+  }
+
+  // =========================================================================
+  // DOMAIN-SPECIFIC OFFER LETTER & CERTIFICATE GENERATION SYSTEM
+  // =========================================================================
+
+  public async getDocumentTemplates(activeOnly = false): Promise<DocumentTemplate[]> {
+    const fallbackSeed = seedDefaultDocumentTemplates(
+      this.getLocal<DomainItem[]>('domains', DEFAULT_DOMAINS)
+    );
+    const local = this.getLocal<DocumentTemplate[]>('document_templates', fallbackSeed);
+
+    try {
+      const headers = await this.getAuthHeaders();
+      const res = await fetchWithTimeout(
+        `/api/document-templates${activeOnly ? '?activeOnly=true' : ''}`,
+        { headers },
+        4500
+      );
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data?.templates) && data.templates.length > 0) {
+          if (!activeOnly) {
+            this.setLocal('document_templates', data.templates);
+            this.emit('document_templates', data.templates);
+          }
+          return data.templates as DocumentTemplate[];
+        }
+      }
+    } catch {
+      // Fallback safely to local / Firestore cache
+    }
+
+    return activeOnly ? local.filter((t) => t.isActive !== false) : local;
+  }
+
+  public subscribeDocumentTemplates(
+    callback: (templates: DocumentTemplate[]) => void
+  ): () => void {
+    const initial = this.getLocal<DocumentTemplate[]>(
+      'document_templates',
+      seedDefaultDocumentTemplates(this.getLocal<DomainItem[]>('domains', DEFAULT_DOMAINS))
+    );
+    callback(initial);
+
+    let disposed = false;
+    const unsubLocal = this.on('document_templates', (list) => {
+      if (!disposed) callback(list);
+    });
+
+    this.getDocumentTemplates(false)
+      .then((list) => {
+        if (!disposed && list.length > 0) callback(list);
+      })
+      .catch(() => {});
+
+    this.ensureLiveEvents();
+    const unsubSse = this.on('document_templates_updated', () => {
+      if (!disposed) {
+        this.getDocumentTemplates(false)
+          .then((list) => {
+            if (!disposed && list.length > 0) callback(list);
+          })
+          .catch(() => {});
+      }
+    });
+
+    return () => {
+      disposed = true;
+      unsubLocal();
+      unsubSse();
+    };
+  }
+
+  public async saveDocumentTemplate(
+    tpl: Partial<DocumentTemplate>
+  ): Promise<DocumentTemplate> {
+    const headers = await this.getAuthHeaders();
+    const res = await fetch('/api/document-templates', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(tpl),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.template) {
+      throw new Error(data?.error || 'Failed to save document template.');
+    }
+
+    const saved = data.template as DocumentTemplate;
+    const current = this.getLocal<DocumentTemplate[]>(
+      'document_templates',
+      seedDefaultDocumentTemplates(DEFAULT_DOMAINS)
+    );
+    const idx = current.findIndex((t) => t.id === saved.id);
+    if (idx >= 0) current[idx] = saved;
+    else current.push(saved);
+    this.setLocal('document_templates', current);
+    this.emit('document_templates', current);
+
+    try {
+      await withTimeout(
+        setDoc(doc(db, 'documentTemplates', saved.id), cleanFirestoreData(saved)),
+        4000
+      );
+    } catch {
+      // Server remains authoritative even if Spark rules/offline block
+    }
+
+    return saved;
+  }
+
+  public async toggleDocumentTemplateStatus(
+    templateId: string,
+    isActive: boolean
+  ): Promise<DocumentTemplate> {
+    const headers = await this.getAuthHeaders();
+    const res = await fetch(
+      `/api/document-templates/${encodeURIComponent(templateId)}/status`,
+      {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({ isActive }),
+      }
+    );
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.template) {
+      throw new Error(data?.error || 'Failed to update template status.');
+    }
+
+    const updated = data.template as DocumentTemplate;
+    const current = this.getLocal<DocumentTemplate[]>('document_templates', []);
+    const idx = current.findIndex((t) => t.id === updated.id);
+    if (idx >= 0) current[idx] = updated;
+    else current.push(updated);
+    this.setLocal('document_templates', current);
+    this.emit('document_templates', current);
+
+    try {
+      await withTimeout(
+        setDoc(doc(db, 'documentTemplates', updated.id), cleanFirestoreData(updated), { merge: true }),
+        4000
+      );
+    } catch {}
+
+    return updated;
+  }
+
+  public async seedDomainDocumentTemplates(
+    domainId: string,
+    domainName: string
+  ): Promise<DocumentTemplate[]> {
+    const localOffer = buildDefaultTemplateForDomain(
+      { id: domainId, name: domainName },
+      'offer_letter'
+    );
+    const localCert = buildDefaultTemplateForDomain(
+      { id: domainId, name: domainName },
+      'certificate'
+    );
+
+    const existingLocal = this.getLocal<DocumentTemplate[]>('document_templates', []);
+    const updatedLocal = [...existingLocal];
+    for (const def of [localOffer, localCert]) {
+      if (!updatedLocal.some((t) => t.id === def.id)) {
+        updatedLocal.push(def);
+      }
+    }
+    this.setLocal('document_templates', updatedLocal);
+    this.emit('document_templates', updatedLocal);
+
+    try {
+      const headers = await this.getAuthHeaders();
+      const res = await fetch('/api/document-templates/seed-domain', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ domainId, domainName }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && Array.isArray(data?.templates)) {
+        const synced = [...updatedLocal];
+        for (const tpl of data.templates as DocumentTemplate[]) {
+          const idx = synced.findIndex((t) => t.id === tpl.id);
+          if (idx >= 0) synced[idx] = tpl;
+          else synced.push(tpl);
+          setDoc(doc(db, 'documentTemplates', tpl.id), cleanFirestoreData(tpl)).catch(() => {});
+        }
+        this.setLocal('document_templates', synced);
+        this.emit('document_templates', synced);
+        return data.templates;
+      }
+    } catch {}
+
+    return [localOffer, localCert];
+  }
+
+  public async ensureOfferLetterForInternship(
+    user: UserProfile,
+    internship: InternshipRecord
+  ): Promise<IssuedDocumentRecord> {
+    const localDocs = this.getLocal<IssuedDocumentRecord[]>(`issued_docs_${user.uid}`, []);
+    const existingLocal = localDocs.find(
+      (d) =>
+        d.userId === user.uid &&
+        d.domainId === internship.domainId &&
+        d.documentType === 'offer_letter' &&
+        d.status === 'valid'
+    );
+
+    try {
+      const headers = await this.getAuthHeaders();
+      const res = await fetchWithTimeout(
+        '/api/documents/offer-letter/generate',
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            userId: user.uid,
+            studentName: user.name,
+            domainId: internship.domainId,
+            domainName: internship.domainName,
+            internshipId: internship.id || `${user.uid}_${internship.domainId}`,
+            startDate: internship.startDate,
+            endDate: internship.endDate,
+          }),
+        },
+        5000
+      );
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.document) {
+          const docRec = data.document as IssuedDocumentRecord;
+          const idx = localDocs.findIndex((d) => d.documentId === docRec.documentId);
+          if (idx >= 0) localDocs[idx] = docRec;
+          else localDocs.unshift(docRec);
+          this.setLocal(`issued_docs_${user.uid}`, localDocs);
+          this.emit(`issued_docs_${user.uid}`, localDocs);
+          setDoc(doc(db, 'issuedDocuments', docRec.documentId), cleanFirestoreData(docRec)).catch(() => {});
+          return docRec;
+        }
+      }
+    } catch {}
+
+    if (existingLocal) return existingLocal;
+
+    // Offline/local fallback snapshot preserving exact domainId match
+    const templates = await this.getDocumentTemplates(true);
+    const tpl = resolveTemplateForDomain(
+      templates,
+      internship.domainId,
+      internship.domainName,
+      'offer_letter'
+    );
+    const nowIso = new Date().toISOString();
+    const docId = generateUniqueDocumentId('offer_letter', tpl.theme.codePrefix);
+    const startReadable = new Date(internship.startDate).toLocaleDateString('en-US', {
+      month: 'short',
+      day: 'numeric',
+      year: 'numeric',
+    });
+    const endReadable = new Date(internship.endDate).toLocaleDateString('en-US', {
+      month: 'short',
+      day: 'numeric',
+      year: 'numeric',
+    });
+
+    const fallbackDoc: IssuedDocumentRecord = {
+      id: docId,
+      documentId: docId,
+      documentType: 'offer_letter',
+      userId: user.uid,
+      studentName: user.name || 'Student Intern',
+      studentIdentifier: buildPrivacySafeStudentIdentifier(user.uid),
+      internshipId: internship.id || `${user.uid}_${internship.domainId}`,
+      domainId: internship.domainId,
+      domainName: internship.domainName,
+      roleTitle: tpl.roleTitle,
+      templateId: tpl.id,
+      templateVersion: tpl.version,
+      templateSnapshot: {
+        templateId: tpl.id,
+        templateVersion: tpl.version,
+        roleTitle: tpl.roleTitle,
+        headline: tpl.headline,
+        subheadline: tpl.subheadline,
+        introText: tpl.introText,
+        bodyText: tpl.bodyText,
+        termsOrCitation: tpl.termsOrCitation,
+        termsList: [...tpl.termsList],
+        signatoryName: tpl.signatoryName,
+        signatoryTitle: tpl.signatoryTitle,
+        signatoryDepartment: tpl.signatoryDepartment,
+        theme: { ...tpl.theme },
+      },
+      issueDate: startReadable,
+      startDate: startReadable,
+      endDate: endReadable,
+      durationLabel: '30 Days (1 Month)',
+      status: 'valid',
+      verificationUrl: `/?verify=${encodeURIComponent(docId)}`,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    localDocs.unshift(fallbackDoc);
+    this.setLocal(`issued_docs_${user.uid}`, localDocs);
+    this.emit(`issued_docs_${user.uid}`, localDocs);
+    return fallbackDoc;
+  }
+
+  public async getUserIssuedDocuments(userId: string): Promise<IssuedDocumentRecord[]> {
+    const local = this.getLocal<IssuedDocumentRecord[]>(`issued_docs_${userId}`, []);
+    try {
+      const headers = await this.getAuthHeaders();
+      if (headers.Authorization) {
+        const res = await fetchWithTimeout('/api/documents/my', { headers }, 4500);
+        if (res.ok) {
+          const data = await res.json();
+          if (Array.isArray(data?.documents)) {
+            this.setLocal(`issued_docs_${userId}`, data.documents);
+            return data.documents as IssuedDocumentRecord[];
+          }
+        }
+      }
+    } catch {}
+    return local;
+  }
+
+  public async getAllIssuedDocumentsAdmin(): Promise<IssuedDocumentRecord[]> {
+    const headers = await this.getAuthHeaders();
+    const res = await fetch('/api/documents/admin', { headers });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !Array.isArray(data?.documents)) {
+      throw new Error(data?.error || 'Unable to load issued documents registry.');
+    }
+    return data.documents as IssuedDocumentRecord[];
+  }
+
+  public async revokeIssuedDocument(
+    documentId: string,
+    reason: string
+  ): Promise<IssuedDocumentRecord> {
+    const headers = await this.getAuthHeaders();
+    const res = await fetch(`/api/documents/${encodeURIComponent(documentId)}/revoke`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ reason }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.document) {
+      throw new Error(data?.error || 'Failed to revoke document.');
+    }
+    const updated = data.document as IssuedDocumentRecord;
+    try {
+      await withTimeout(
+        setDoc(doc(db, 'issuedDocuments', updated.documentId), cleanFirestoreData(updated), { merge: true }),
+        4000
+      );
+    } catch {}
+    return updated;
+  }
+
+  public async reissueIssuedDocument(
+    documentId: string,
+    reason?: string
+  ): Promise<IssuedDocumentRecord> {
+    const headers = await this.getAuthHeaders();
+    const res = await fetch(`/api/documents/${encodeURIComponent(documentId)}/reissue`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ reason }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.document) {
+      throw new Error(data?.error || 'Failed to reissue document.');
+    }
+    const reissued = data.document as IssuedDocumentRecord;
+    try {
+      await withTimeout(
+        setDoc(doc(db, 'issuedDocuments', reissued.documentId), cleanFirestoreData(reissued)),
+        4000
+      );
+    } catch {}
+    return reissued;
+  }
+
+  public async verifyPublicDocument(
+    documentId: string
+  ): Promise<PublicVerifiedDocument | null> {
+    const cleanId = String(documentId || '').trim();
+    if (!cleanId) return null;
+
+    try {
+      const res = await fetch(`/api/documents/verify/${encodeURIComponent(cleanId)}`);
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.verified) {
+          return data.verified as PublicVerifiedDocument;
+        }
+      }
+    } catch {}
+
+    // Fallback to legacy certificate lookup & sanitized conversion
+    const legacy = await this.getCertificate(cleanId);
+    if (!legacy) return null;
+
+    const templates = await this.getDocumentTemplates(true);
+    const tpl = resolveTemplateForDomain(
+      templates,
+      legacy.domainId || 'web-dev',
+      legacy.internshipDomain || 'Virtual Internship',
+      'certificate'
+    );
+
+    return toPublicVerifiedDocument({
+      id: legacy.certificateId,
+      documentId: legacy.certificateId,
+      documentType: legacy.type === 'Appreciation' ? 'appreciation_certificate' : 'certificate',
+      userId: legacy.userId,
+      studentName: legacy.studentName,
+      studentIdentifier: buildPrivacySafeStudentIdentifier(legacy.userId || legacy.certificateId),
+      domainId: legacy.domainId || tpl.domainId,
+      domainName: legacy.internshipDomain || tpl.domainName,
+      roleTitle: legacy.internshipTitle || tpl.roleTitle,
+      templateId: legacy.templateId || tpl.id,
+      templateVersion: Number(legacy.templateVersion || 1),
+      templateSnapshot: {
+        templateId: tpl.id,
+        templateVersion: tpl.version,
+        roleTitle: tpl.roleTitle,
+        headline: tpl.headline,
+        subheadline: tpl.subheadline,
+        introText: tpl.introText,
+        bodyText: tpl.bodyText,
+        termsOrCitation: tpl.termsOrCitation,
+        termsList: tpl.termsList,
+        signatoryName: tpl.signatoryName,
+        signatoryTitle: tpl.signatoryTitle,
+        signatoryDepartment: tpl.signatoryDepartment,
+        theme: tpl.theme,
+      },
+      issueDate: legacy.issueDate,
+      startDate: legacy.startDate,
+      endDate: legacy.completionDate,
+      completionDate: legacy.completionDate,
+      durationLabel: '30 Days (1 Month)',
+      grade: legacy.grade || 'Distinction',
+      status: legacy.status === 'revoked' ? 'revoked' : 'valid',
+      verificationUrl: `/?verify=${encodeURIComponent(legacy.certificateId)}`,
+      createdAt: '',
+      updatedAt: '',
+    });
   }
 }
 

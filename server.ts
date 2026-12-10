@@ -25,6 +25,24 @@ import {
   sanitizeUploadFileName,
   validateStoreAssetUpload,
 } from './src/utils/storeAssetSecurity.ts';
+import type {
+  DocumentTemplate,
+  DocumentTemplateType,
+  IssuedDocumentRecord,
+  IssuedDocumentSnapshot,
+  IssuedDocumentType,
+} from './src/types.ts';
+import {
+  buildDefaultTemplateForDomain,
+  seedDefaultDocumentTemplates,
+} from './src/utils/domainDocumentThemes.ts';
+import {
+  buildPrivacySafeStudentIdentifier,
+  generateUniqueDocumentId,
+  resolveTemplateForDomain,
+  toPublicVerifiedDocument,
+  validateDocumentTemplateInput,
+} from './src/utils/documentSecurity.ts';
 
 dotenv.config();
 
@@ -391,6 +409,103 @@ const auditLogsStore: AuditLogStoreItem[] = loadJsonFile<AuditLogStoreItem[]>('a
 const certificatesStore: Map<string, any> = new Map(
   Object.entries(loadJsonFile<Record<string, any>>('certificates.json', {}))
 );
+
+const INITIAL_DOMAIN_SUMMARIES: Array<{ id: string; name: string }> = [
+  { id: 'ai-ml', name: 'Artificial Intelligence and Machine Learning' },
+  { id: 'web-dev', name: 'Web Development' },
+  { id: 'data-science', name: 'Data Science and Data Analytics' },
+  { id: 'cybersecurity', name: 'Cybersecurity' },
+  { id: 'app-dev', name: 'App Development' },
+  { id: 'ui-ux', name: 'UI/UX Design' },
+  { id: 'business-analytics', name: 'Business Analytics' },
+  { id: 'cloud-computing', name: 'Cloud Computing' },
+  { id: 'iot', name: 'Internet of Things (IoT)' },
+  { id: 'digital-marketing', name: 'Digital Marketing' },
+  { id: 'software-engineering', name: 'Software Engineering' },
+  { id: 'python-dev', name: 'Python Programming' },
+  { id: 'java-dev', name: 'Java Programming' },
+  { id: 'database-management', name: 'Database Management' },
+  { id: 'blockchain-dev', name: 'Blockchain Development' },
+  { id: 'graphic-design', name: 'Graphic Design' },
+  { id: 'content-creation', name: 'Content Creation' },
+  { id: 'fintech', name: 'Finance and FinTech' },
+  { id: 'hr-management', name: 'Human Resources and Management' },
+  { id: 'entrepreneurship', name: 'Entrepreneurship and Business Development' },
+  { id: 'ece-engineering', name: 'Electronics & Communication (ECE)' },
+];
+
+const domainsStore: Map<string, { id: string; name: string; [key: string]: any }> = new Map(
+  Object.entries(loadJsonFile<Record<string, { id: string; name: string; [key: string]: any }>>('domains.json', {}))
+);
+if (domainsStore.size === 0) {
+  INITIAL_DOMAIN_SUMMARIES.forEach((d) => {
+    domainsStore.set(d.id, { ...d, isActive: true, durationDays: 30 });
+  });
+  saveJsonFile('domains.json', Object.fromEntries(domainsStore));
+}
+
+const documentTemplatesStore: Map<string, DocumentTemplate> = new Map(
+  Object.entries(loadJsonFile<Record<string, DocumentTemplate>>('document_templates.json', {}))
+);
+
+function ensureTemplatesSeededForDomains(domains: Array<{ id: string; name: string }>): boolean {
+  let changed = false;
+  const seeded = seedDefaultDocumentTemplates(domains);
+  for (const tpl of seeded) {
+    if (!documentTemplatesStore.has(tpl.id)) {
+      documentTemplatesStore.set(tpl.id, tpl);
+      changed = true;
+    }
+  }
+  if (changed) {
+    saveJsonFile('document_templates.json', Object.fromEntries(documentTemplatesStore));
+  }
+  return changed;
+}
+
+ensureTemplatesSeededForDomains(
+  Array.from(domainsStore.values()).map((d) => ({ id: d.id, name: d.name }))
+);
+
+const issuedDocumentsStore: Map<string, IssuedDocumentRecord> = new Map(
+  Object.entries(loadJsonFile<Record<string, IssuedDocumentRecord>>('issued_documents.json', {}))
+);
+
+function buildTemplateSnapshot(tpl: DocumentTemplate): IssuedDocumentSnapshot {
+  return {
+    templateId: tpl.id,
+    templateVersion: tpl.version,
+    roleTitle: tpl.roleTitle,
+    headline: tpl.headline,
+    subheadline: tpl.subheadline,
+    introText: tpl.introText,
+    bodyText: tpl.bodyText,
+    termsOrCitation: tpl.termsOrCitation,
+    termsList: Array.isArray(tpl.termsList) ? [...tpl.termsList] : [],
+    signatoryName: tpl.signatoryName,
+    signatoryTitle: tpl.signatoryTitle,
+    signatoryDepartment: tpl.signatoryDepartment,
+    theme: { ...tpl.theme },
+  };
+}
+
+function formatReadableDate(isoOrDate?: string): string {
+  const dt = isoOrDate ? new Date(isoOrDate) : new Date();
+  if (Number.isNaN(dt.getTime())) {
+    return new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+  }
+  return dt.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+}
+
+function resolveUniqueDocumentId(prefixType: IssuedDocumentType, codePrefix: string): string {
+  for (let i = 0; i < 12; i++) {
+    const candidate = generateUniqueDocumentId(prefixType, codePrefix);
+    if (!issuedDocumentsStore.has(candidate) && !certificatesStore.has(candidate)) {
+      return candidate;
+    }
+  }
+  return `${generateUniqueDocumentId(prefixType, codePrefix)}-${Date.now().toString(36).slice(-4).toUpperCase()}`;
+}
 
 // Dynamic Pricing, Paid Content, Offers, Store Assets, Reviews & Purchases stores
 interface ServerProductFaqItem {
@@ -3622,7 +3737,754 @@ app.post('/api/applications/:id/status', async (req, res) => {
   }
 });
 
-// 15. Public Credential Verification & Sync Endpoints
+// 15. Domain-Specific Document Templates, Issued Documents & Public QR Verification
+app.get('/api/document-templates', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    const isAdminCaller = Boolean(
+      authUser && isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)
+    );
+    const activeOnly = String(req.query.activeOnly || '').toLowerCase() === 'true';
+
+    let list = Array.from(documentTemplatesStore.values());
+    if (!isAdminCaller || activeOnly) {
+      list = list.filter((t) => t.isActive !== false);
+    }
+    list.sort((a, b) => {
+      const domCmp = a.domainName.localeCompare(b.domainName);
+      if (domCmp !== 0) return domCmp;
+      return a.documentType.localeCompare(b.documentType);
+    });
+    return res.json({ success: true, templates: list });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/document-templates', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
+      return res.status(403).json({ error: 'Administrator privileges required to manage document templates.' });
+    }
+
+    const validation = validateDocumentTemplateInput(req.body || {});
+    if (validation.ok === false) {
+      return res.status(400).json({ error: validation.error });
+    }
+
+    const sanitized = validation.sanitized;
+    const templateId = String(sanitized.id);
+    const existing = documentTemplatesStore.get(templateId);
+    const now = new Date().toISOString();
+
+    // Ensure dynamic domain exists in domainsStore too
+    if (!domainsStore.has(sanitized.domainId!)) {
+      domainsStore.set(sanitized.domainId!, {
+        id: sanitized.domainId!,
+        name: sanitized.domainName!,
+        isActive: true,
+        durationDays: 30,
+      });
+      saveJsonFile('domains.json', Object.fromEntries(domainsStore));
+    }
+
+    const savedTemplate: DocumentTemplate = {
+      id: templateId,
+      domainId: sanitized.domainId!,
+      domainName: sanitized.domainName!,
+      documentType: sanitized.documentType as DocumentTemplateType,
+      version: existing ? Number(existing.version || 1) + 1 : 1,
+      isActive: sanitized.isActive !== false,
+      roleTitle: sanitized.roleTitle!,
+      headline: sanitized.headline!,
+      subheadline: sanitized.subheadline || '',
+      introText: sanitized.introText || '',
+      bodyText: sanitized.bodyText || '',
+      termsOrCitation: sanitized.termsOrCitation || '',
+      termsList: sanitized.termsList || [],
+      signatoryName: sanitized.signatoryName!,
+      signatoryTitle: sanitized.signatoryTitle!,
+      signatoryDepartment: sanitized.signatoryDepartment || 'VirIntern Program Office',
+      theme: sanitized.theme!,
+      createdAt: existing?.createdAt || now,
+      updatedAt: now,
+      updatedByUid: authUser.uid,
+      updatedByEmail: authUser.email,
+    };
+
+    documentTemplatesStore.set(templateId, savedTemplate);
+    saveJsonFile('document_templates.json', Object.fromEntries(documentTemplatesStore));
+
+    auditLogsStore.unshift({
+      id: `audit_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      adminId: authUser.uid,
+      action: existing ? 'DOCUMENT_TEMPLATE_UPDATED' : 'DOCUMENT_TEMPLATE_CREATED',
+      targetType: 'TEMPLATE' as any,
+      targetId: templateId,
+      reason: `Saved v${savedTemplate.version} (${savedTemplate.documentType}) for ${savedTemplate.domainName}`,
+      timestamp: now,
+      metadata: {
+        domainId: savedTemplate.domainId,
+        documentType: savedTemplate.documentType,
+        version: savedTemplate.version,
+      },
+    });
+    saveJsonFile('audit_logs.json', auditLogsStore.slice(0, 500));
+    broadcastEvent('document_templates_updated', { template: savedTemplate });
+
+    return res.json({ success: true, template: savedTemplate });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.patch('/api/document-templates/:templateId/status', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
+      return res.status(403).json({ error: 'Administrator privileges required.' });
+    }
+    const templateId = String(req.params.templateId || '').trim();
+    const existing = documentTemplatesStore.get(templateId);
+    if (!existing) {
+      return res.status(404).json({ error: 'Document template not found.' });
+    }
+
+    const isActive = Boolean(req.body?.isActive);
+    const now = new Date().toISOString();
+    const updated: DocumentTemplate = {
+      ...existing,
+      isActive,
+      updatedAt: now,
+      updatedByUid: authUser.uid,
+      updatedByEmail: authUser.email,
+    };
+    documentTemplatesStore.set(templateId, updated);
+    saveJsonFile('document_templates.json', Object.fromEntries(documentTemplatesStore));
+
+    auditLogsStore.unshift({
+      id: `audit_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      adminId: authUser.uid,
+      action: isActive ? 'DOCUMENT_TEMPLATE_ACTIVATED' : 'DOCUMENT_TEMPLATE_DEACTIVATED',
+      targetType: 'TEMPLATE' as any,
+      targetId: templateId,
+      reason: `${isActive ? 'Activated' : 'Deactivated'} template ${templateId}`,
+      timestamp: now,
+    });
+    saveJsonFile('audit_logs.json', auditLogsStore.slice(0, 500));
+    broadcastEvent('document_templates_updated', { template: updated });
+
+    return res.json({ success: true, template: updated });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/document-templates/seed-domain', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
+      return res.status(403).json({ error: 'Administrator privileges required.' });
+    }
+
+    const domainId = String(req.body?.domainId || '').trim();
+    const domainName = String(req.body?.domainName || '').trim();
+    if (!domainId || !domainName) {
+      return res.status(400).json({ error: 'domainId and domainName are required.' });
+    }
+
+    if (!domainsStore.has(domainId)) {
+      domainsStore.set(domainId, {
+        id: domainId,
+        name: domainName,
+        isActive: true,
+        durationDays: Number(req.body?.durationDays || 30),
+      });
+      saveJsonFile('domains.json', Object.fromEntries(domainsStore));
+    }
+
+    const now = new Date().toISOString();
+    const offerTpl =
+      documentTemplatesStore.get(`${domainId}__offer_letter`) ||
+      buildDefaultTemplateForDomain({ id: domainId, name: domainName }, 'offer_letter', now);
+    const certTpl =
+      documentTemplatesStore.get(`${domainId}__certificate`) ||
+      buildDefaultTemplateForDomain({ id: domainId, name: domainName }, 'certificate', now);
+
+    documentTemplatesStore.set(offerTpl.id, offerTpl);
+    documentTemplatesStore.set(certTpl.id, certTpl);
+    saveJsonFile('document_templates.json', Object.fromEntries(documentTemplatesStore));
+    broadcastEvent('document_templates_updated', { domainId });
+
+    return res.json({
+      success: true,
+      templates: [offerTpl, certTpl],
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/documents/my', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser) {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+    const documents = Array.from(issuedDocumentsStore.values())
+      .filter((d) => d.userId === authUser.uid)
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    return res.json({ success: true, documents });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/documents/admin', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
+      return res.status(403).json({ error: 'Administrator privileges required.' });
+    }
+    const documents = Array.from(issuedDocumentsStore.values()).sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    );
+    return res.json({ success: true, documents });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/documents/offer-letter/generate', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser) {
+      return res.status(401).json({ error: 'Authentication required to generate an offer letter.' });
+    }
+
+    const isAdminCaller = isServerAuthorizedAdmin(
+      authUser.uid,
+      authUser.email,
+      authUser.emailVerified
+    );
+    const targetUserId = String(req.body?.userId || authUser.uid).trim();
+    if (!isAdminCaller && targetUserId !== authUser.uid) {
+      return res.status(403).json({ error: 'You cannot generate offer letters for another user.' });
+    }
+
+    const domainId = String(req.body?.domainId || '').trim();
+    const domainName = String(req.body?.domainName || domainId).trim();
+    const internshipId = String(req.body?.internshipId || `${targetUserId}_${domainId}`).trim();
+    if (!domainId) {
+      return res.status(400).json({ error: 'domainId is required.' });
+    }
+
+    // Verify internship record exists for non-admin callers
+    const serverInt =
+      internshipsStore.get(`${targetUserId}_${domainId}`) ||
+      internshipsStore.get(targetUserId);
+    if (!isAdminCaller && serverInt && serverInt.domainId && !serverIsSameDomain(serverInt.domainId, domainId, serverInt.domainName, domainName)) {
+      return res.status(403).json({ error: 'Internship domain mismatch detected.' });
+    }
+
+    // Return existing valid offer letter for (userId, domainId) to preserve template snapshot & ID
+    const existingValid = Array.from(issuedDocumentsStore.values()).find(
+      (d) =>
+        d.userId === targetUserId &&
+        d.domainId === domainId &&
+        d.documentType === 'offer_letter' &&
+        d.status === 'valid'
+    );
+    if (existingValid) {
+      return res.json({ success: true, document: existingValid, existing: true });
+    }
+
+    const templates = Array.from(documentTemplatesStore.values());
+    const tpl = resolveTemplateForDomain(templates, domainId, domainName, 'offer_letter');
+    // Strict domain match enforcement
+    if (tpl.domainId !== domainId) {
+      return res.status(500).json({ error: 'Resolved template does not match requested domainId.' });
+    }
+
+    const now = new Date().toISOString();
+    const startIso = req.body?.startDate || serverInt?.startDate || now;
+    const endIso =
+      req.body?.endDate ||
+      serverInt?.endDate ||
+      new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+
+    const storedUser = usersStore.get(targetUserId);
+    const resolvedStudentName =
+      String(req.body?.studentName || storedUser?.name || authUser.displayName || '').trim() ||
+      'Student Intern';
+
+    const documentId = resolveUniqueDocumentId('offer_letter', tpl.theme.codePrefix);
+    const issuedDoc: IssuedDocumentRecord = {
+      id: documentId,
+      documentId,
+      documentType: 'offer_letter',
+      userId: targetUserId,
+      studentName: resolvedStudentName,
+      studentIdentifier: buildPrivacySafeStudentIdentifier(targetUserId),
+      internshipId,
+      domainId,
+      domainName: tpl.domainName || domainName,
+      roleTitle: tpl.roleTitle,
+      templateId: tpl.id,
+      templateVersion: tpl.version,
+      templateSnapshot: buildTemplateSnapshot(tpl),
+      issueDate: formatReadableDate(startIso),
+      startDate: formatReadableDate(startIso),
+      endDate: formatReadableDate(endIso),
+      durationLabel: '30 Days (1 Month)',
+      status: 'valid',
+      verificationUrl: `/?verify=${encodeURIComponent(documentId)}`,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    issuedDocumentsStore.set(documentId, issuedDoc);
+    saveJsonFile('issued_documents.json', Object.fromEntries(issuedDocumentsStore));
+    broadcastEvent('issued_documents_updated', { document: issuedDoc });
+
+    return res.json({ success: true, document: issuedDoc, existing: false });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/documents/certificates/generate', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser) {
+      return res.status(401).json({ error: 'Authentication required to generate certificates.' });
+    }
+
+    const isAdminCaller = isServerAuthorizedAdmin(
+      authUser.uid,
+      authUser.email,
+      authUser.emailVerified
+    );
+    const targetUserId = String(req.body?.userId || authUser.uid).trim();
+    if (!isAdminCaller && targetUserId !== authUser.uid) {
+      return res.status(403).json({ error: 'Unauthorized certificate generation request.' });
+    }
+
+    const domainId = String(req.body?.domainId || '').trim();
+    const domainName = String(req.body?.domainName || domainId).trim();
+    if (!domainId) {
+      return res.status(400).json({ error: 'domainId is required.' });
+    }
+
+    // Strictly verify 100% completion from reconciled server state (unless admin)
+    const rawInt =
+      internshipsStore.get(`${targetUserId}_${domainId}`) ||
+      internshipsStore.get(targetUserId);
+    const reconciled = rawInt ? reconcileInternshipWithSubmissions(rawInt) : null;
+    const reqProgress = Number(req.body?.progress || 0);
+    const isEligible =
+      isAdminCaller ||
+      Boolean(
+        (reconciled &&
+          reconciled.progress >= 100 &&
+          Array.isArray(reconciled.completedTasks) &&
+          reconciled.completedTasks.length >= 5) ||
+          (reqProgress >= 100 &&
+            Array.isArray(req.body?.completedTasks) &&
+            req.body.completedTasks.length >= 5 &&
+            (!reconciled || reconciled.progress >= 100))
+      );
+
+    if (!isEligible) {
+      return res.status(403).json({
+        error: 'Certificates unlock strictly after achieving 100% completion across all 5 verified milestones.',
+      });
+    }
+
+    const existingCompletion = Array.from(issuedDocumentsStore.values()).find(
+      (d) =>
+        d.userId === targetUserId &&
+        d.domainId === domainId &&
+        d.documentType === 'certificate' &&
+        d.status === 'valid'
+    );
+    const existingAppreciation = Array.from(issuedDocumentsStore.values()).find(
+      (d) =>
+        d.userId === targetUserId &&
+        d.domainId === domainId &&
+        d.documentType === 'appreciation_certificate' &&
+        d.status === 'valid'
+    );
+    if (existingCompletion && existingAppreciation) {
+      return res.json({
+        success: true,
+        completionDocument: existingCompletion,
+        appreciationDocument: existingAppreciation,
+        existing: true,
+      });
+    }
+
+    const templates = Array.from(documentTemplatesStore.values());
+    const tpl = resolveTemplateForDomain(templates, domainId, domainName, 'certificate');
+    if (tpl.domainId !== domainId) {
+      return res.status(500).json({ error: 'Resolved certificate template does not match domainId.' });
+    }
+
+    const now = new Date().toISOString();
+    const startIso = req.body?.startDate || reconciled?.startDate || now;
+    const completionIso = req.body?.completionDate || now;
+    const storedUser = usersStore.get(targetUserId);
+    const studentName =
+      String(req.body?.studentName || storedUser?.name || authUser.displayName || '').trim() ||
+      'Student Intern';
+    const studentIdentifier = buildPrivacySafeStudentIdentifier(targetUserId);
+    const snapshot = buildTemplateSnapshot(tpl);
+
+    const compDoc = existingCompletion || (() => {
+      const docId = resolveUniqueDocumentId('certificate', tpl.theme.codePrefix);
+      const rec: IssuedDocumentRecord = {
+        id: docId,
+        documentId: docId,
+        documentType: 'certificate',
+        userId: targetUserId,
+        studentName,
+        studentIdentifier,
+        internshipId: String(req.body?.internshipId || `${targetUserId}_${domainId}`),
+        domainId,
+        domainName: tpl.domainName || domainName,
+        roleTitle: tpl.roleTitle,
+        templateId: tpl.id,
+        templateVersion: tpl.version,
+        templateSnapshot: snapshot,
+        issueDate: formatReadableDate(now),
+        startDate: formatReadableDate(startIso),
+        endDate: formatReadableDate(completionIso),
+        completionDate: formatReadableDate(completionIso),
+        durationLabel: '30 Days (1 Month)',
+        grade: 'Distinction',
+        status: 'valid',
+        verificationUrl: `/?verify=${encodeURIComponent(docId)}`,
+        createdAt: now,
+        updatedAt: now,
+      };
+      issuedDocumentsStore.set(docId, rec);
+      certificatesStore.set(docId, {
+        certificateId: docId,
+        documentId: docId,
+        userId: targetUserId,
+        studentName,
+        domainId,
+        internshipDomain: rec.domainName,
+        internshipTitle: `${rec.domainName} Virtual Internship`,
+        templateId: tpl.id,
+        templateVersion: tpl.version,
+        startDate: rec.startDate,
+        completionDate: rec.completionDate,
+        issueDate: rec.issueDate,
+        type: 'Completion',
+        grade: 'Distinction',
+        status: 'valid',
+      });
+      return rec;
+    })();
+
+    const appDoc = existingAppreciation || (() => {
+      const docId = resolveUniqueDocumentId('appreciation_certificate', tpl.theme.codePrefix);
+      const appSnapshot: IssuedDocumentSnapshot = {
+        ...snapshot,
+        headline: 'Certificate of Appreciation',
+        termsOrCitation: 'Recognized for exemplary practical execution & milestone excellence',
+      };
+      const rec: IssuedDocumentRecord = {
+        id: docId,
+        documentId: docId,
+        documentType: 'appreciation_certificate',
+        userId: targetUserId,
+        studentName,
+        studentIdentifier,
+        internshipId: String(req.body?.internshipId || `${targetUserId}_${domainId}`),
+        domainId,
+        domainName: tpl.domainName || domainName,
+        roleTitle: tpl.roleTitle,
+        templateId: tpl.id,
+        templateVersion: tpl.version,
+        templateSnapshot: appSnapshot,
+        issueDate: formatReadableDate(now),
+        startDate: formatReadableDate(startIso),
+        endDate: formatReadableDate(completionIso),
+        completionDate: formatReadableDate(completionIso),
+        durationLabel: '30 Days (1 Month)',
+        grade: 'High Commendation',
+        status: 'valid',
+        verificationUrl: `/?verify=${encodeURIComponent(docId)}`,
+        createdAt: now,
+        updatedAt: now,
+      };
+      issuedDocumentsStore.set(docId, rec);
+      certificatesStore.set(docId, {
+        certificateId: docId,
+        documentId: docId,
+        userId: targetUserId,
+        studentName,
+        domainId,
+        internshipDomain: rec.domainName,
+        internshipTitle: `${rec.domainName} Practical Excellence`,
+        templateId: tpl.id,
+        templateVersion: tpl.version,
+        startDate: rec.startDate,
+        completionDate: rec.completionDate,
+        issueDate: rec.issueDate,
+        type: 'Appreciation',
+        grade: 'High Commendation',
+        status: 'valid',
+      });
+      return rec;
+    })();
+
+    saveJsonFile('issued_documents.json', Object.fromEntries(issuedDocumentsStore));
+    saveJsonFile('certificates.json', Object.fromEntries(certificatesStore));
+    broadcastEvent('issued_documents_updated', { userId: targetUserId });
+
+    return res.json({
+      success: true,
+      completionDocument: compDoc,
+      appreciationDocument: appDoc,
+      existing: false,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/documents/:documentId/revoke', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
+      return res.status(403).json({ error: 'Administrator privileges required to revoke documents.' });
+    }
+    const documentId = String(req.params.documentId || '').trim();
+    const docRec = issuedDocumentsStore.get(documentId);
+    if (!docRec) {
+      return res.status(404).json({ error: 'Issued document not found.' });
+    }
+    const reason = String(req.body?.reason || '').trim();
+    if (reason.length < 3) {
+      return res.status(400).json({ error: 'Revocation reason is required (minimum 3 characters).' });
+    }
+
+    const now = new Date().toISOString();
+    docRec.status = 'revoked';
+    docRec.revokedAt = now;
+    docRec.revokedBy = authUser.email || authUser.uid;
+    docRec.revokedReason = reason;
+    docRec.updatedAt = now;
+
+    issuedDocumentsStore.set(documentId, docRec);
+    saveJsonFile('issued_documents.json', Object.fromEntries(issuedDocumentsStore));
+
+    const legacyCert = certificatesStore.get(documentId);
+    if (legacyCert) {
+      legacyCert.status = 'revoked';
+      certificatesStore.set(documentId, legacyCert);
+      saveJsonFile('certificates.json', Object.fromEntries(certificatesStore));
+    }
+
+    auditLogsStore.unshift({
+      id: `audit_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      adminId: authUser.uid,
+      action: 'DOCUMENT_REVOKED',
+      targetType: 'DOCUMENT' as any,
+      targetId: documentId,
+      reason,
+      timestamp: now,
+    });
+    saveJsonFile('audit_logs.json', auditLogsStore.slice(0, 500));
+    broadcastEvent('issued_documents_updated', { document: docRec });
+
+    return res.json({ success: true, document: docRec });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/documents/:documentId/reissue', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
+      return res.status(403).json({ error: 'Administrator privileges required to reissue documents.' });
+    }
+    const oldId = String(req.params.documentId || '').trim();
+    const oldDoc = issuedDocumentsStore.get(oldId);
+    if (!oldDoc) {
+      return res.status(404).json({ error: 'Original issued document not found.' });
+    }
+
+    const tplType: DocumentTemplateType =
+      oldDoc.documentType === 'offer_letter' ? 'offer_letter' : 'certificate';
+    const tpl = resolveTemplateForDomain(
+      Array.from(documentTemplatesStore.values()),
+      oldDoc.domainId,
+      oldDoc.domainName,
+      tplType
+    );
+
+    const now = new Date().toISOString();
+    const newId = resolveUniqueDocumentId(oldDoc.documentType, tpl.theme.codePrefix);
+    const snapshot = buildTemplateSnapshot(tpl);
+    if (oldDoc.documentType === 'appreciation_certificate') {
+      snapshot.headline = 'Certificate of Appreciation';
+    }
+
+    const newDoc: IssuedDocumentRecord = {
+      ...oldDoc,
+      id: newId,
+      documentId: newId,
+      templateId: tpl.id,
+      templateVersion: tpl.version,
+      templateSnapshot: snapshot,
+      roleTitle: tpl.roleTitle,
+      issueDate: formatReadableDate(now),
+      status: 'valid',
+      revokedAt: undefined,
+      revokedBy: undefined,
+      revokedReason: undefined,
+      replacesDocumentId: oldId,
+      verificationUrl: `/?verify=${encodeURIComponent(newId)}`,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    // Mark superseded record cleanly without mutating its frozen snapshot
+    if (oldDoc.status === 'valid') {
+      oldDoc.status = 'revoked';
+      oldDoc.revokedAt = now;
+      oldDoc.revokedBy = authUser.email || authUser.uid;
+      oldDoc.revokedReason = `Superseded by reissued credential ${newId}`;
+      oldDoc.updatedAt = now;
+      issuedDocumentsStore.set(oldId, oldDoc);
+    }
+
+    issuedDocumentsStore.set(newId, newDoc);
+    saveJsonFile('issued_documents.json', Object.fromEntries(issuedDocumentsStore));
+
+    if (oldDoc.documentType !== 'offer_letter') {
+      const oldLegacy = certificatesStore.get(oldId);
+      if (oldLegacy) {
+        oldLegacy.status = 'revoked';
+        certificatesStore.set(oldId, oldLegacy);
+      }
+      certificatesStore.set(newId, {
+        certificateId: newId,
+        documentId: newId,
+        userId: newDoc.userId,
+        studentName: newDoc.studentName,
+        domainId: newDoc.domainId,
+        internshipDomain: newDoc.domainName,
+        internshipTitle: `${newDoc.domainName} Virtual Internship`,
+        templateId: tpl.id,
+        templateVersion: tpl.version,
+        startDate: newDoc.startDate,
+        completionDate: newDoc.completionDate || newDoc.endDate,
+        issueDate: newDoc.issueDate,
+        type: newDoc.documentType === 'appreciation_certificate' ? 'Appreciation' : 'Completion',
+        grade: newDoc.grade || 'Distinction',
+        status: 'valid',
+      });
+      saveJsonFile('certificates.json', Object.fromEntries(certificatesStore));
+    }
+
+    auditLogsStore.unshift({
+      id: `audit_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      adminId: authUser.uid,
+      action: 'DOCUMENT_REISSUED',
+      targetType: 'DOCUMENT' as any,
+      targetId: newId,
+      reason: String(req.body?.reason || `Reissued ${oldId} as ${newId} using template v${tpl.version}`),
+      timestamp: now,
+      metadata: { replacesDocumentId: oldId, templateVersion: tpl.version },
+    });
+    saveJsonFile('audit_logs.json', auditLogsStore.slice(0, 500));
+    broadcastEvent('issued_documents_updated', { document: newDoc });
+
+    return res.json({ success: true, document: newDoc, supersededDocument: oldDoc });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/documents/verify/:documentId', (req, res) => {
+  try {
+    const rawId = String(req.params.documentId || '').trim();
+    if (!rawId) {
+      return res.status(400).json({ error: 'Document ID is required.' });
+    }
+    const lowerId = rawId.toLowerCase();
+
+    const docMatch =
+      issuedDocumentsStore.get(rawId) ||
+      Array.from(issuedDocumentsStore.values()).find(
+        (d) => d.documentId.toLowerCase() === lowerId
+      );
+
+    if (docMatch) {
+      return res.json({
+        success: true,
+        verified: toPublicVerifiedDocument(docMatch),
+      });
+    }
+
+    // Legacy fallback against certificatesStore (sanitized, zero PII)
+    const legacyCert =
+      certificatesStore.get(rawId) ||
+      Array.from(certificatesStore.values()).find(
+        (c) => c?.certificateId && String(c.certificateId).toLowerCase() === lowerId
+      );
+    if (!legacyCert) {
+      return res.status(404).json({ error: 'No matching credential or offer letter found.' });
+    }
+
+    const legacyDomainId = legacyCert.domainId || 'web-dev';
+    const tpl = resolveTemplateForDomain(
+      Array.from(documentTemplatesStore.values()),
+      legacyDomainId,
+      legacyCert.internshipDomain || 'Virtual Internship',
+      'certificate'
+    );
+
+    const sanitizedLegacy = toPublicVerifiedDocument({
+      id: legacyCert.certificateId,
+      documentId: legacyCert.certificateId,
+      documentType:
+        legacyCert.type === 'Appreciation' ? 'appreciation_certificate' : 'certificate',
+      userId: legacyCert.userId || '',
+      studentName: legacyCert.studentName,
+      studentIdentifier: buildPrivacySafeStudentIdentifier(legacyCert.userId || legacyCert.certificateId),
+      domainId: legacyDomainId,
+      domainName: legacyCert.internshipDomain || tpl.domainName,
+      roleTitle: legacyCert.internshipTitle || tpl.roleTitle,
+      templateId: legacyCert.templateId || tpl.id,
+      templateVersion: Number(legacyCert.templateVersion || 1),
+      templateSnapshot: buildTemplateSnapshot(tpl),
+      issueDate: legacyCert.issueDate || formatReadableDate(),
+      startDate: legacyCert.startDate || formatReadableDate(),
+      endDate: legacyCert.completionDate || formatReadableDate(),
+      completionDate: legacyCert.completionDate,
+      durationLabel: legacyCert.duration || '30 Days (1 Month)',
+      grade: legacyCert.grade || 'Distinction',
+      status: legacyCert.status === 'revoked' ? 'revoked' : 'valid',
+      verificationUrl: `/?verify=${encodeURIComponent(legacyCert.certificateId)}`,
+      createdAt: legacyCert.createdAt || new Date().toISOString(),
+      updatedAt: legacyCert.updatedAt || new Date().toISOString(),
+    });
+
+    return res.json({ success: true, verified: sanitizedLegacy });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// Public Legacy Certificate Lookup (zero PII)
 app.get('/api/certificates/:certificateId', (req, res) => {
   try {
     const rawId = String(req.params.certificateId || '').trim();
@@ -3637,17 +4499,39 @@ app.get('/api/certificates/:certificateId', (req, res) => {
     if (!cert) {
       return res.status(404).json({ error: 'Certificate not found' });
     }
-    return res.json({ success: true, certificate: cert });
+    const { userEmail: _omitEmail, ...safeCert } = cert;
+    return res.json({ success: true, certificate: safeCert });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
   }
 });
 
-app.post('/api/certificates', (req, res) => {
+app.post('/api/certificates', async (req, res) => {
   try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser) {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+    const isAdminCaller = isServerAuthorizedAdmin(
+      authUser.uid,
+      authUser.email,
+      authUser.emailVerified
+    );
     const cert = req.body;
     if (!cert || !cert.certificateId || !cert.userId || !cert.studentName) {
       return res.status(400).json({ error: 'certificateId, userId, and studentName are required' });
+    }
+    if (!isAdminCaller && String(cert.userId) !== authUser.uid) {
+      return res.status(403).json({ error: 'Cannot register certificate for another user.' });
+    }
+    if (!isAdminCaller) {
+      const rawInt =
+        internshipsStore.get(`${authUser.uid}_${cert.domainId || ''}`) ||
+        internshipsStore.get(authUser.uid);
+      const reconciled = rawInt ? reconcileInternshipWithSubmissions(rawInt) : null;
+      if (!reconciled || reconciled.progress < 100) {
+        return res.status(403).json({ error: '100% completion required before registering certificate.' });
+      }
     }
     certificatesStore.set(String(cert.certificateId), cert);
     saveJsonFile('certificates.json', Object.fromEntries(certificatesStore));

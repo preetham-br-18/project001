@@ -15,12 +15,13 @@ import {
   Laptop,
   Rotate3d,
 } from 'lucide-react';
-import { CertificateRecord, DomainItem } from '../types';
+import { DomainItem, PublicVerifiedDocument } from '../types';
 import { dataService } from '../services/dataService';
 import { useAuth } from '../contexts/AuthContext';
 import { DynamicIcon } from './IconHelper';
-import { CertificateModal } from './OfferLetterAndGuideModals';
 import { OpportunitiesPortal } from './OpportunitiesPortal';
+import { getSafeThemeColor } from '../utils/domainDocumentThemes';
+import { DomainEmblemArt } from './DomainDocumentArtwork';
 import { normalizeAndValidateExternalUrl } from '../utils/urlValidation';
 import { UserAvatar } from './UserAvatar';
 import { useToast } from './ToastProvider';
@@ -691,24 +692,42 @@ export const DomainsCatalogView: React.FC<{
 
 export const CertificateVerifyView: React.FC = () => {
   const [certId, setCertId] = useState('');
-  const [result, setResult] = useState<CertificateRecord | null>(null);
+  const [result, setResult] = useState<PublicVerifiedDocument | null>(null);
   const [searched, setSearched] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [viewModal, setViewModal] = useState<CertificateRecord | null>(null);
 
-  const handleVerify = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!certId.trim()) return;
+  const runLookup = async (idToCheck: string) => {
+    const clean = idToCheck.trim();
+    if (!clean) return;
     setLoading(true);
     setSearched(false);
     try {
-      const cert = await dataService.getCertificate(certId.trim());
-      setResult(cert);
+      const verified = await dataService.verifyPublicDocument(clean);
+      setResult(verified);
       setSearched(true);
     } finally {
       setLoading(false);
     }
   };
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const verifyParam = params.get('verify');
+    if (verifyParam && verifyParam.trim()) {
+      setCertId(verifyParam.trim());
+      runLookup(verifyParam.trim());
+    }
+  }, []);
+
+  const handleVerify = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await runLookup(certId);
+  };
+
+  const accentHex = getSafeThemeColor(result?.theme?.primaryColor, '#0A66C2');
+  const secondaryHex = getSafeThemeColor(result?.theme?.secondaryColor, '#06B6D4');
+  const surfaceHex = getSafeThemeColor(result?.theme?.surfaceTint, '#EFF6FF');
 
   return (
     <div className="max-w-3xl mx-auto px-4 sm:px-6 py-10 space-y-6">
@@ -719,10 +738,10 @@ export const CertificateVerifyView: React.FC = () => {
           </div>
           <div>
             <h1 className="text-xl font-extrabold text-slate-900 tracking-tight">
-              Public Credential Verification
+              Public Credential & Offer Verification
             </h1>
             <p className="text-xs text-slate-600 mt-0.5">
-              Verify the authenticity of any VirIntern Completion or Appreciation Certificate
+              Verify the authenticity of any VirIntern Offer Letter, Completion Certificate, or Appreciation Letter
             </p>
           </div>
         </div>
@@ -733,7 +752,7 @@ export const CertificateVerifyView: React.FC = () => {
             required
             value={certId}
             onChange={(e) => setCertId(e.target.value)}
-            placeholder="Enter Certificate ID (e.g. VI-2026-WD-104928)"
+            placeholder="Enter Document ID (e.g. VI-CERT-2026-AIML-104928 or VI-OFF-2026-WEB-481203)"
             className="flex-1 px-4 py-2.5 rounded-full border border-slate-200 text-sm font-mono focus:border-[#0A66C2]"
           />
           <button
@@ -747,7 +766,7 @@ export const CertificateVerifyView: React.FC = () => {
 
         {searched && !result && (
           <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-800">
-            No valid credential was found matching &ldquo;{certId}&rdquo;.
+            No matching VirIntern credential or offer letter was found for &ldquo;{certId}&rdquo;.
           </div>
         )}
 
@@ -760,49 +779,126 @@ export const CertificateVerifyView: React.FC = () => {
               transition={{ duration: 0.25, ease: VIRINTERN_EASE }}
               className="space-y-4"
             >
-              <div className="p-5 rounded-xl bg-emerald-50 border border-emerald-200 space-y-2 text-xs">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-1.5 font-bold text-[#057642] text-sm">
-                    <CheckCircle2 className="w-4 h-4" /> Authentic VirIntern Credential
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setViewModal(result)}
-                    className="text-xs font-semibold text-[#0A66C2] hover:underline cursor-pointer"
+              <div
+                style={{
+                  backgroundColor: result.authenticityVerified ? surfaceHex : '#FEF2F2',
+                  borderColor: result.authenticityVerified ? secondaryHex : '#FECACA',
+                }}
+                className="p-5 sm:p-6 rounded-2xl border space-y-4 text-xs"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-3">
+                    {result.theme && (
+                      <div className="w-10 h-10 rounded-xl bg-white border border-slate-200 p-1.5 shrink-0">
+                        <DomainEmblemArt
+                          emblemKey={result.theme.emblemKey}
+                          primaryColor={accentHex}
+                          secondaryColor={secondaryHex}
+                          className="w-full h-full"
+                        />
+                      </div>
+                    )}
+                    <div>
+                      <span
+                        className={`inline-flex items-center gap-1.5 font-bold text-sm ${
+                          result.authenticityVerified ? 'text-[#057642]' : 'text-red-700'
+                        }`}
+                      >
+                        <CheckCircle2 className="w-4 h-4" />
+                        {result.authenticityVerified
+                          ? 'Authentic VirIntern Credential (VALID)'
+                          : 'Credential Revoked / Inactive (REVOKED)'}
+                      </span>
+                      <p className="text-[11px] text-slate-600 mt-0.5">
+                        {result.documentTypeLabel} · Template v{result.templateVersion}
+                      </p>
+                    </div>
+                  </div>
+                  <span
+                    className={`px-3 py-1 rounded-full font-bold uppercase tracking-wider text-[11px] ${
+                      result.authenticityVerified
+                        ? 'bg-emerald-600 text-white'
+                        : 'bg-red-600 text-white'
+                    }`}
                   >
-                    View Printable Certificate
-                  </button>
+                    {result.status.toUpperCase()}
+                  </span>
                 </div>
-                <p>
-                  <span className="font-semibold">Recipient:</span> {result.studentName}
-                </p>
-                <p>
-                  <span className="font-semibold">Domain:</span> {result.internshipDomain}
-                </p>
-                <p>
-                  <span className="font-semibold">Type:</span> {result.type} ·{' '}
-                  <span className="font-semibold">Status:</span> {result.status.toUpperCase()}
-                </p>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-3 border-t border-slate-200/80">
+                  <div>
+                    <p className="text-[10px] uppercase tracking-wider font-semibold text-slate-500">
+                      Document ID
+                    </p>
+                    <p className="font-mono font-bold text-slate-900 mt-0.5 tabular-nums">
+                      {result.documentId}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[10px] uppercase tracking-wider font-semibold text-slate-500">
+                      Recipient Name
+                    </p>
+                    <p className="font-bold text-slate-900 mt-0.5">{result.studentName}</p>
+                  </div>
+                  <div>
+                    <p className="text-[10px] uppercase tracking-wider font-semibold text-slate-500">
+                      Student Identifier
+                    </p>
+                    <p className="font-mono font-semibold text-slate-800 mt-0.5 tabular-nums">
+                      {result.studentIdentifier}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[10px] uppercase tracking-wider font-semibold text-slate-500">
+                      Internship Domain & Role
+                    </p>
+                    <p style={{ color: accentHex }} className="font-bold mt-0.5">
+                      {result.domainName} ({result.roleTitle})
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[10px] uppercase tracking-wider font-semibold text-slate-500">
+                      Issue Date & Duration
+                    </p>
+                    <p className="font-semibold text-slate-800 mt-0.5 tabular-nums">
+                      {result.issueDate} · {result.durationLabel}
+                    </p>
+                  </div>
+                  {result.grade && (
+                    <div>
+                      <p className="text-[10px] uppercase tracking-wider font-semibold text-slate-500">
+                        Standing / Grade
+                      </p>
+                      <p className="font-semibold text-slate-800 mt-0.5">{result.grade}</p>
+                    </div>
+                  )}
+                </div>
+
+                {result.status === 'revoked' && result.revokedReason && (
+                  <div className="p-3 rounded-xl bg-white border border-red-200 text-red-700 font-medium">
+                    Revocation Notice: {result.revokedReason}
+                  </div>
+                )}
               </div>
 
-              <Suspense fallback={null}>
-                <Section3DShowcase
-                  kind="certificate"
-                  ariaLabel={`3D Preview of verified certificate for ${result.studentName}`}
-                  className="h-[280px] sm:h-[320px]"
-                  certificateMeta={{
-                    recipient: result.studentName,
-                    domain: result.internshipDomain,
-                    certId: result.certificateId,
-                  }}
-                />
-              </Suspense>
+              {result.authenticityVerified && result.documentType !== 'offer_letter' && (
+                <Suspense fallback={null}>
+                  <Section3DShowcase
+                    kind="certificate"
+                    ariaLabel={`3D Preview of verified credential for ${result.studentName}`}
+                    className="h-[260px] sm:h-[300px]"
+                    certificateMeta={{
+                      recipient: result.studentName,
+                      domain: result.domainName,
+                      certId: result.documentId,
+                    }}
+                  />
+                </Suspense>
+              )}
             </motion.div>
           )}
         </AnimatePresence>
       </div>
-
-      <CertificateModal certificate={viewModal} onClose={() => setViewModal(null)} />
     </div>
   );
 };

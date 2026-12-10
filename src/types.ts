@@ -324,7 +324,7 @@ export interface AuditLog {
   actorId: string;
   actorEmail?: string;
   action: string;
-  targetType: 'assignment' | 'task' | 'domain' | 'submission' | 'certificate' | 'user' | 'product' | 'offer' | 'purchase' | 'opportunity' | 'application' | 'TASK' | 'USER' | 'DOMAIN' | 'SUBMISSION' | 'CERTIFICATE' | 'PRICING' | 'OFFER' | 'PURCHASE' | 'OPPORTUNITY' | 'APPLICATION';
+  targetType: 'assignment' | 'task' | 'domain' | 'submission' | 'certificate' | 'user' | 'product' | 'offer' | 'purchase' | 'opportunity' | 'application' | 'document' | 'template' | 'TASK' | 'USER' | 'DOMAIN' | 'SUBMISSION' | 'CERTIFICATE' | 'PRICING' | 'OFFER' | 'PURCHASE' | 'OPPORTUNITY' | 'APPLICATION' | 'DOCUMENT' | 'TEMPLATE';
   targetId: string;
   reason?: string;
   metadata?: Record<string, any>;
@@ -425,9 +425,10 @@ export interface PackageConfig {
 }
 
 export interface CertificateRecord {
-  certificateId: string; // e.g. VI-2026-WD-104928
+  certificateId: string; // e.g. VI-2026-WD-104928 or VI-CERT-2026-WEB-104928
   userId: string;
   studentName: string;
+  domainId?: string;
   internshipDomain: string;
   internshipTitle: string;
   startDate: string;
@@ -436,6 +437,9 @@ export interface CertificateRecord {
   type: 'Completion' | 'Appreciation';
   grade?: string;
   status: 'valid' | 'revoked';
+  templateId?: string;
+  templateVersion?: number;
+  documentId?: string;
 }
 
 export interface ReferralRecord {
@@ -487,7 +491,7 @@ export interface AuditLogRecord {
   adminId: string;
   adminEmail?: string;
   action: string;
-  targetType: 'SUBMISSION' | 'EVALUATION' | 'LEADERBOARD' | 'USER' | 'TASK' | 'PRICING' | 'OFFER' | 'PURCHASE' | 'OPPORTUNITY' | 'APPLICATION';
+  targetType: 'SUBMISSION' | 'EVALUATION' | 'LEADERBOARD' | 'USER' | 'TASK' | 'PRICING' | 'OFFER' | 'PURCHASE' | 'OPPORTUNITY' | 'APPLICATION' | 'DOCUMENT' | 'TEMPLATE';
   targetId: string;
   previousScore?: number;
   newScore?: number;
@@ -933,4 +937,159 @@ export interface ProtectedPurchaseAccessPayload {
     isDeactivatedOrRemoved: boolean;
   };
 }
+
+export type DocumentTemplateType = 'offer_letter' | 'certificate';
+export type IssuedDocumentType =
+  | 'offer_letter'
+  | 'certificate'
+  | 'completion_certificate'
+  | 'appreciation_certificate';
+
+export type DocumentPatternStyle =
+  | 'neural_mesh'
+  | 'code_grid'
+  | 'analytics_bars'
+  | 'security_circuit'
+  | 'mobile_wireframe'
+  | 'bezier_geometry'
+  | 'executive_waves'
+  | 'cloud_topology'
+  | 'iot_waves'
+  | 'growth_orbit'
+  | 'architecture_blueprint'
+  | 'terminal_matrix'
+  | 'enterprise_columns'
+  | 'schema_nodes'
+  | 'blockchain_hex'
+  | 'typography_prism'
+  | 'editorial_frames'
+  | 'fintech_ledger'
+  | 'people_constellation'
+  | 'venture_compass'
+  | 'signal_waveform';
+
+export type DocumentEmblemKey =
+  | 'ai_brain'
+  | 'web_browser'
+  | 'data_chart'
+  | 'cyber_shield'
+  | 'mobile_app'
+  | 'ui_layers'
+  | 'biz_trend'
+  | 'cloud_cluster'
+  | 'iot_antenna'
+  | 'marketing_signal'
+  | 'eng_gears'
+  | 'python_shell'
+  | 'java_core'
+  | 'db_cylinder'
+  | 'chain_cube'
+  | 'graphic_pen'
+  | 'media_aperture'
+  | 'fintech_vault'
+  | 'hr_network'
+  | 'startup_rocket'
+  | 'ece_chip';
+
+export interface DocumentThemeConfig {
+  primaryColor: string;
+  secondaryColor: string;
+  surfaceTint: string;
+  patternStyle: DocumentPatternStyle;
+  emblemKey: DocumentEmblemKey;
+  codePrefix: string;
+  badgeText: string;
+}
+
+export interface DocumentTemplate {
+  id: string; // e.g. `${domainId}__offer_letter` or `${domainId}__certificate`
+  domainId: string;
+  domainName: string;
+  documentType: DocumentTemplateType;
+  version: number;
+  isActive: boolean;
+  roleTitle: string;
+  headline: string;
+  subheadline: string;
+  introText: string;
+  bodyText: string;
+  termsOrCitation: string;
+  termsList: string[];
+  signatoryName: string;
+  signatoryTitle: string;
+  signatoryDepartment: string;
+  theme: DocumentThemeConfig;
+  updatedBy?: string;
+  updatedByUid?: string;
+  updatedByEmail?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface IssuedDocumentSnapshot {
+  templateId?: string;
+  templateVersion?: number;
+  roleTitle?: string;
+  headline: string;
+  subheadline: string;
+  introText: string;
+  bodyText: string;
+  termsOrCitation: string;
+  termsList: string[];
+  signatoryName: string;
+  signatoryTitle: string;
+  signatoryDepartment: string;
+  theme: DocumentThemeConfig;
+}
+
+export interface IssuedDocumentRecord {
+  id?: string;
+  documentId: string;
+  documentType: IssuedDocumentType;
+  userId: string;
+  studentName: string;
+  studentIdentifier: string; // Privacy-safe public student reference e.g. VI-INT-2026-4F9A
+  internshipId?: string;
+  domainId: string;
+  domainName: string;
+  roleTitle: string;
+  startDate?: string;
+  endDate?: string;
+  completionDate?: string;
+  durationLabel: string;
+  issueDate: string;
+  grade?: string;
+  completionPercentage?: number;
+  templateId: string;
+  templateVersion: number;
+  templateSnapshot: IssuedDocumentSnapshot;
+  status: 'valid' | 'revoked';
+  revokedReason?: string;
+  revokedAt?: string;
+  revokedBy?: string;
+  replacesDocumentId?: string;
+  verificationUrl?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PublicVerifiedDocument {
+  documentId: string;
+  documentType: IssuedDocumentType;
+  documentTypeLabel: string;
+  studentName: string;
+  studentIdentifier: string;
+  domainId: string;
+  domainName: string;
+  roleTitle: string;
+  issueDate: string;
+  durationLabel: string;
+  grade?: string;
+  status: 'valid' | 'revoked';
+  revokedReason?: string;
+  templateVersion: number;
+  authenticityVerified: boolean;
+  theme?: DocumentThemeConfig;
+}
+
 

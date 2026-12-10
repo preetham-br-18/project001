@@ -21,11 +21,13 @@ import {
   Briefcase,
   ArrowRight,
   ShoppingBag,
+  Download,
 } from 'lucide-react';
 import {
   DomainItem,
   DomainLeaderboardEntry,
   InternshipRecord,
+  IssuedDocumentRecord,
   ProjectTask,
   TaskSubmission,
 } from '../types';
@@ -35,8 +37,10 @@ import { generateStudentTasks } from '../services/domainProjectsService';
 import { youtubeService, SubscriptionVerificationResult } from '../services/youtubeService';
 import { YOUTUBE_CONFIG } from '../firebase/config';
 import { DynamicIcon } from './IconHelper';
-import { OfferLetterModal, TasksGuideModal } from './OfferLetterAndGuideModals';
+import { CertificateModal, OfferLetterModal, TasksGuideModal } from './OfferLetterAndGuideModals';
 import { validateTaskSubmissionInput } from '../utils/submissionValidation';
+import { downloadVirInternDocumentPdf } from '../utils/documentPdfGenerator';
+import { getDocumentTypeLabel } from '../utils/documentSecurity';
 import { UserAvatar } from './UserAvatar';
 import {
   AnimatedCounter,
@@ -66,6 +70,8 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   const [internship, setInternship] = useState<InternshipRecord | null>(null);
   const [submissions, setSubmissions] = useState<TaskSubmission[]>([]);
   const [cohortLeaderboard, setCohortLeaderboard] = useState<DomainLeaderboardEntry[]>([]);
+  const [issuedDocs, setIssuedDocs] = useState<IssuedDocumentRecord[]>([]);
+  const [previewDocModal, setPreviewDocModal] = useState<IssuedDocumentRecord | null>(null);
   const [selectedTaskNum, setSelectedTaskNum] = useState<number>(1);
   const [showOfferModal, setShowOfferModal] = useState(false);
   const [showGuideModal, setShowGuideModal] = useState(false);
@@ -118,6 +124,11 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
       user.uid,
       setCohortLeaderboard
     );
+    dataService
+      .ensureOfferLetterForInternship(user, internship)
+      .then(() => dataService.getUserIssuedDocuments(user.uid))
+      .then(setIssuedDocs)
+      .catch(() => {});
     return () => unsubLb();
   }, [internship?.domainId, user?.uid]);
 
@@ -1272,6 +1283,72 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         </div>
       )}
 
+      {/* Official Document History (Offer Letters & Certificates) */}
+      {issuedDocs.length > 0 && (
+        <div className="vi-card rounded-2xl p-5 sm:p-6 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h3 className="font-bold text-sm text-slate-900">
+                Official Document History
+              </h3>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                Domain-specific Offer Letters and Certificates issued under your account
+              </p>
+            </div>
+            <span className="text-[11px] font-semibold text-slate-500 tabular-nums">
+              {issuedDocs.length} Issued
+            </span>
+          </div>
+          <div className="divide-y divide-slate-100">
+            {issuedDocs.map((docItem) => (
+              <div
+                key={docItem.documentId}
+                className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+              >
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-bold text-slate-900">
+                      {getDocumentTypeLabel(docItem.documentType)}
+                    </span>
+                    <span className="text-slate-400">·</span>
+                    <span className="font-semibold text-[#0A66C2]">{docItem.domainName}</span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                        docItem.status === 'valid'
+                          ? 'bg-emerald-50 text-emerald-700'
+                          : 'bg-red-50 text-red-700'
+                      }`}
+                    >
+                      {docItem.status.toUpperCase()}
+                    </span>
+                  </div>
+                  <p className="font-mono text-[11px] text-slate-500 mt-0.5 tabular-nums">
+                    {docItem.documentId} · Issued {docItem.issueDate} · v{docItem.templateVersion}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setPreviewDocModal(docItem)}
+                    className="px-3 py-1 rounded-full border border-slate-200 hover:bg-slate-50 font-semibold text-slate-700 cursor-pointer"
+                  >
+                    Preview
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => downloadVirInternDocumentPdf(docItem)}
+                    className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-[#0A66C2] hover:bg-[#004182] text-white font-semibold cursor-pointer"
+                  >
+                    <Download className="w-3 h-3" />
+                    PDF
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       <OfferLetterModal
         isOpen={showOfferModal}
         onClose={() => setShowOfferModal(false)}
@@ -1284,6 +1361,22 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         domainName={internship.domainName}
         tasks={tasks}
       />
+      {previewDocModal?.documentType === 'offer_letter' && (
+        <OfferLetterModal
+          isOpen
+          onClose={() => setPreviewDocModal(null)}
+          user={user}
+          internship={internship}
+          preloadedDocument={previewDocModal}
+        />
+      )}
+      {previewDocModal && previewDocModal.documentType !== 'offer_letter' && (
+        <CertificateModal
+          certificate={null}
+          issuedDocument={previewDocModal}
+          onClose={() => setPreviewDocModal(null)}
+        />
+      )}
     </div>
   );
 };

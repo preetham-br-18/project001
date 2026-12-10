@@ -198,16 +198,69 @@ service cloud.firestore {
     function isValidCertificate(data, certId) {
       return data.keys().hasAll(['certificateId', 'userId', 'studentName', 'type', 'status']) &&
         data.keys().hasOnly([
-          'certificateId', 'userId', 'studentName', 'userEmail', 'domainId',
-          'internshipDomain', 'internshipTitle', 'type', 'status', 'issuedAt',
-          'issuedDate', 'issueDate', 'startDate', 'completionDate', 'duration',
-          'verificationCode', 'score', 'grade', 'mentorName', 'signedBy',
-          'createdAt', 'updatedAt'
+          'certificateId', 'documentId', 'userId', 'studentName', 'userEmail', 'domainId',
+          'internshipDomain', 'internshipTitle', 'templateId', 'templateVersion',
+          'type', 'status', 'issuedAt', 'issuedDate', 'issueDate', 'startDate',
+          'completionDate', 'duration', 'verificationCode', 'score', 'grade',
+          'mentorName', 'signedBy', 'createdAt', 'updatedAt'
         ]) &&
         data.certificateId is string && data.certificateId == certId && data.certificateId.size() <= 128 &&
         data.userId is string && data.userId.size() <= 128 &&
         data.studentName is string && data.studentName.size() <= 150 &&
         data.type is string && data.type in ['Completion', 'Appreciation', 'Excellence'] &&
+        data.status is string && data.status in ['valid', 'revoked'];
+    }
+
+    function isValidDocumentTemplate(data, templateId) {
+      return data.keys().hasAll([
+          'id', 'domainId', 'domainName', 'documentType', 'version',
+          'isActive', 'roleTitle', 'headline', 'signatoryName', 'signatoryTitle', 'theme'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'domainId', 'domainName', 'documentType', 'version',
+          'isActive', 'roleTitle', 'headline', 'subheadline', 'introText',
+          'bodyText', 'termsOrCitation', 'termsList', 'signatoryName',
+          'signatoryTitle', 'signatoryDepartment', 'theme',
+          'createdAt', 'updatedAt', 'updatedByUid', 'updatedByEmail'
+        ]) &&
+        data.id is string && data.id == templateId && data.id.size() <= 160 &&
+        data.domainId is string && data.domainId.size() >= 1 && data.domainId.size() <= 128 &&
+        data.domainName is string && data.domainName.size() >= 1 && data.domainName.size() <= 160 &&
+        data.documentType is string && data.documentType in ['offer_letter', 'certificate'] &&
+        data.version is number && data.version >= 1 &&
+        data.isActive is bool &&
+        data.roleTitle is string && data.roleTitle.size() >= 1 && data.roleTitle.size() <= 160 &&
+        data.headline is string && data.headline.size() >= 1 && data.headline.size() <= 200 &&
+        data.signatoryName is string && data.signatoryName.size() >= 1 && data.signatoryName.size() <= 140 &&
+        data.signatoryTitle is string && data.signatoryTitle.size() >= 1 && data.signatoryTitle.size() <= 160 &&
+        data.theme is map;
+    }
+
+    function isValidIssuedDocument(data, documentId) {
+      return data.keys().hasAll([
+          'id', 'documentId', 'documentType', 'userId', 'studentName',
+          'studentIdentifier', 'domainId', 'domainName', 'roleTitle',
+          'templateId', 'templateVersion', 'templateSnapshot', 'issueDate', 'status'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'documentId', 'documentType', 'userId', 'studentName',
+          'studentIdentifier', 'internshipId', 'domainId', 'domainName',
+          'roleTitle', 'templateId', 'templateVersion', 'templateSnapshot',
+          'issueDate', 'startDate', 'endDate', 'completionDate', 'durationLabel',
+          'grade', 'status', 'revokedAt', 'revokedBy', 'revokedReason',
+          'replacesDocumentId', 'verificationUrl', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == documentId && data.id.size() <= 128 &&
+        data.documentId is string && data.documentId == documentId &&
+        data.documentType is string && data.documentType in ['offer_letter', 'certificate', 'appreciation_certificate'] &&
+        data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+        data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 150 &&
+        data.studentIdentifier is string && data.studentIdentifier.size() >= 4 && data.studentIdentifier.size() <= 64 &&
+        data.domainId is string && data.domainId.size() >= 1 && data.domainId.size() <= 128 &&
+        data.domainName is string && data.domainName.size() >= 1 && data.domainName.size() <= 160 &&
+        data.templateId is string && data.templateId.size() >= 1 && data.templateId.size() <= 160 &&
+        data.templateVersion is number && data.templateVersion >= 1 &&
+        data.templateSnapshot is map &&
         data.status is string && data.status in ['valid', 'revoked'];
     }
 
@@ -871,6 +924,38 @@ service cloud.firestore {
         )
       );
       allow update, delete: if isAdmin() && isValidId(certificateId);
+    }
+
+    match /documentTemplates/{templateId} {
+      allow get, list: if isAuthenticated();
+      allow create, update: if isAdmin() && isValidId(templateId) && isValidDocumentTemplate(incoming(), templateId);
+      allow delete: if isAdmin() && isValidId(templateId);
+    }
+
+    match /issuedDocuments/{documentId} {
+      allow get: if isAuthenticated() && isValidId(documentId) && (
+        isAdmin() ||
+        (resource != null && resource.data.userId == request.auth.uid)
+      );
+      allow list: if isAuthenticated() && (isAdmin() || resource.data.userId == request.auth.uid);
+      allow create: if isAuthenticated() && isValidId(documentId) && isValidIssuedDocument(incoming(), documentId) && (
+        isAdmin() ||
+        (
+          incoming().userId == request.auth.uid &&
+          incoming().status == 'valid' &&
+          !('revokedAt' in incoming()) &&
+          !('revokedBy' in incoming()) &&
+          !('revokedReason' in incoming()) &&
+          (
+            incoming().documentType == 'offer_letter' ||
+            (
+              exists(/databases/$(database)/documents/internships/$(request.auth.uid)) &&
+              get(/databases/$(database)/documents/internships/$(request.auth.uid)).data.progress == 100
+            )
+          )
+        )
+      );
+      allow update, delete: if isAdmin() && isValidId(documentId);
     }
 
     match /notifications/{notificationId} {

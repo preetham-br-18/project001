@@ -1,17 +1,56 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { motion } from 'framer-motion';
-import { X, Printer, Award, CheckCircle2, FileText, ShieldCheck } from 'lucide-react';
-import { CertificateRecord, InternshipRecord, ProjectTask, UserProfile } from '../types';
+import { X, Printer, Award, CheckCircle2, FileText, Loader2 } from 'lucide-react';
+import {
+  CertificateRecord,
+  InternshipRecord,
+  IssuedDocumentRecord,
+  ProjectTask,
+  UserProfile,
+} from '../types';
+import { dataService } from '../services/dataService';
+import {
+  buildPrivacySafeStudentIdentifier,
+  getDocumentTypeLabel,
+  resolveTemplateForDomain,
+} from '../utils/documentSecurity';
+import { OfficialDocumentPreview } from './OfficialDocumentPreview';
 
 export const OfferLetterModal: React.FC<{
   isOpen: boolean;
   onClose: () => void;
   user: UserProfile;
   internship: InternshipRecord;
-}> = ({ isOpen, onClose, user, internship }) => {
-  if (!isOpen) return null;
+  preloadedDocument?: IssuedDocumentRecord | null;
+}> = ({ isOpen, onClose, user, internship, preloadedDocument }) => {
+  const [issuedDoc, setIssuedDoc] = useState<IssuedDocumentRecord | null>(
+    preloadedDocument || null
+  );
+  const [loading, setLoading] = useState(false);
 
-  const refId = `VI-OFFER-${new Date().getFullYear()}-${user.uid.slice(0, 6).toUpperCase()}`;
+  useEffect(() => {
+    if (!isOpen) return;
+    if (preloadedDocument) {
+      setIssuedDoc(preloadedDocument);
+      return;
+    }
+    let active = true;
+    setLoading(true);
+    dataService
+      .ensureOfferLetterForInternship(user, internship)
+      .then((docRec) => {
+        if (active) setIssuedDoc(docRec);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [isOpen, user.uid, internship.domainId, preloadedDocument]);
+
+  if (!isOpen) return null;
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
@@ -19,108 +58,31 @@ export const OfferLetterModal: React.FC<{
         initial={{ opacity: 0, scale: 0.96, y: 8 }}
         animate={{ opacity: 1, scale: 1, y: 0 }}
         transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-        className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-3xl overflow-hidden my-8"
+        className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-4xl overflow-hidden my-8"
       >
         <div className="px-6 py-4 border-b border-[#E0DFDC] flex items-center justify-between bg-slate-50 no-print">
           <div className="flex items-center gap-2 font-bold text-[#191919]">
             <FileText className="w-5 h-5 text-[#0A66C2]" />
-            Official Internship Offer Letter
+            Official {internship.domainName} Offer Letter
           </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => window.print()}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[#0A66C2] hover:bg-[#004182] text-white text-xs font-semibold cursor-pointer"
-            >
-              <Printer className="w-3.5 h-3.5" />
-              Print / Save PDF
-            </button>
-            <button
-              type="button"
-              onClick={onClose}
-              className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-200 cursor-pointer"
-            >
-              <X className="w-5 h-5" />
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-200 cursor-pointer"
+          >
+            <X className="w-5 h-5" />
+          </button>
         </div>
 
-        <div id="printable-offer" className="p-8 sm:p-12 space-y-6 text-slate-800 bg-white">
-          <div className="flex items-start justify-between border-b-2 border-[#0A66C2] pb-6">
-            <div className="flex items-center gap-3">
-              <div className="w-12 h-12 rounded-xl bg-[#0A66C2] text-white font-extrabold text-lg flex items-center justify-center">
-                VI
-              </div>
-              <div>
-                <h1 className="text-2xl font-extrabold text-[#191919]">VirIntern</h1>
-                <p className="text-xs text-[#666666] uppercase tracking-widest font-semibold">
-                  Virtual Internship & Credentialing Platform
-                </p>
-              </div>
+        <div className="p-4 sm:p-8 bg-slate-100 max-h-[82vh] overflow-y-auto">
+          {loading || !issuedDoc ? (
+            <div className="py-16 flex flex-col items-center justify-center gap-2 text-xs text-slate-600">
+              <Loader2 className="w-6 h-6 animate-spin text-[#0A66C2]" />
+              <span>Preparing domain-matched official offer letter...</span>
             </div>
-            <div className="text-right text-xs text-slate-600">
-              <p className="font-semibold text-[#191919]">Ref: {refId}</p>
-              <p>Date: {new Date(internship.startDate).toLocaleDateString()}</p>
-            </div>
-          </div>
-
-          <div className="text-center py-2">
-            <h2 className="text-xl font-bold uppercase tracking-wider text-[#0A66C2]">
-              Official Letter of Internship Appointment
-            </h2>
-          </div>
-
-          <div className="space-y-4 text-sm leading-relaxed">
-            <p>
-              Dear <span className="font-bold text-[#191919]">{user.name}</span>,
-            </p>
-            <p>
-              We are pleased to offer you an official{' '}
-              <span className="font-semibold">1-Month Virtual Internship</span> position with{' '}
-              <span className="font-semibold">VirIntern</span> in the{' '}
-              <span className="font-bold text-[#0A66C2]">{internship.domainName}</span> track.
-            </p>
-            <div className="bg-slate-50 border border-[#E0DFDC] rounded-xl p-4 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-              <div>
-                <span className="text-slate-500">Intern Name:</span>
-                <p className="font-bold text-[#191919]">{user.name}</p>
-              </div>
-              <div>
-                <span className="text-slate-500">Track / Domain:</span>
-                <p className="font-bold text-[#191919]">{internship.domainName}</p>
-              </div>
-              <div>
-                <span className="text-slate-500">Program Duration:</span>
-                <p className="font-bold text-[#191919]">
-                  {new Date(internship.startDate).toLocaleDateString()} –{' '}
-                  {new Date(internship.endDate).toLocaleDateString()} (30 Days)
-                </p>
-              </div>
-              <div>
-                <span className="text-slate-500">Mode & Structure:</span>
-                <p className="font-bold text-[#191919]">Virtual / 5 Sequential Milestones</p>
-              </div>
-            </div>
-            <p>
-              During this structured virtual program, you will complete five industry-aligned
-              project milestones evaluated by VirIntern mentors and automated rubric systems. Upon
-              achieving 100% completion across all milestones, you will be eligible for a
-              verifiable VirIntern Completion Certificate and Appreciation Letter.
-            </p>
-          </div>
-
-          <div className="pt-8 border-t border-[#E0DFDC] flex items-end justify-between">
-            <div>
-              <p className="font-serif italic text-lg text-[#0A66C2]">VirIntern Mentorship Board</p>
-              <p className="text-xs font-semibold text-slate-600 mt-1">
-                Authorized Signatory • VirIntern Program Office
-              </p>
-            </div>
-            <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-bold">
-              <ShieldCheck className="w-4 h-4" />
-              Verified Offer
-            </div>
-          </div>
+          ) : (
+            <OfficialDocumentPreview documentRecord={issuedDoc} />
+          )}
         </div>
       </motion.div>
     </div>
@@ -216,9 +178,111 @@ export const TasksGuideModal: React.FC<{
 
 export const CertificateModal: React.FC<{
   certificate: CertificateRecord | null;
+  issuedDocument?: IssuedDocumentRecord | null;
   onClose: () => void;
-}> = ({ certificate, onClose }) => {
-  if (!certificate) return null;
+}> = ({ certificate, issuedDocument, onClose }) => {
+  const [resolvedDoc, setResolvedDoc] = useState<IssuedDocumentRecord | null>(
+    issuedDocument || null
+  );
+
+  useEffect(() => {
+    if (issuedDocument) {
+      setResolvedDoc(issuedDocument);
+      return;
+    }
+    if (!certificate) {
+      setResolvedDoc(null);
+      return;
+    }
+
+    let active = true;
+    const loadMatchedDoc = async () => {
+      try {
+        const userDocs = certificate.userId
+          ? await dataService.getUserIssuedDocuments(certificate.userId)
+          : [];
+        const exact = userDocs.find(
+          (d) => d.documentId === certificate.certificateId
+        );
+        if (exact && active) {
+          setResolvedDoc(exact);
+          return;
+        }
+
+        const templates = await dataService.getDocumentTemplates(true);
+        const domId = certificate.domainId || 'web-dev';
+        const tpl = resolveTemplateForDomain(
+          templates,
+          domId,
+          certificate.internshipDomain,
+          'certificate'
+        );
+        const docType =
+          certificate.type === 'Appreciation'
+            ? 'appreciation_certificate'
+            : 'certificate';
+
+        if (active) {
+          setResolvedDoc({
+            id: certificate.certificateId,
+            documentId: certificate.certificateId,
+            documentType: docType,
+            userId: certificate.userId,
+            studentName: certificate.studentName,
+            studentIdentifier: buildPrivacySafeStudentIdentifier(
+              certificate.userId || certificate.certificateId
+            ),
+            internshipId: `${certificate.userId}_${domId}`,
+            domainId: tpl.domainId,
+            domainName: certificate.internshipDomain || tpl.domainName,
+            roleTitle: tpl.roleTitle,
+            templateId: certificate.templateId || tpl.id,
+            templateVersion: Number(certificate.templateVersion || tpl.version),
+            templateSnapshot: {
+              templateId: tpl.id,
+              templateVersion: tpl.version,
+              roleTitle: tpl.roleTitle,
+              headline:
+                docType === 'appreciation_certificate'
+                  ? 'Certificate of Appreciation'
+                  : tpl.headline,
+              subheadline: tpl.subheadline,
+              introText: tpl.introText,
+              bodyText: tpl.bodyText,
+              termsOrCitation:
+                docType === 'appreciation_certificate'
+                  ? 'Recognized for exemplary practical execution & milestone excellence'
+                  : tpl.termsOrCitation,
+              termsList: tpl.termsList,
+              signatoryName: tpl.signatoryName,
+              signatoryTitle: tpl.signatoryTitle,
+              signatoryDepartment: tpl.signatoryDepartment,
+              theme: tpl.theme,
+            },
+            issueDate: certificate.issueDate,
+            startDate: certificate.startDate,
+            endDate: certificate.completionDate,
+            completionDate: certificate.completionDate,
+            durationLabel: '30 Days (1 Month)',
+            grade: certificate.grade || 'Distinction',
+            status: certificate.status,
+            verificationUrl: `/?verify=${encodeURIComponent(certificate.certificateId)}`,
+            createdAt: '',
+            updatedAt: '',
+          });
+        }
+      } catch {
+        // fallback ignored
+      }
+    };
+
+    loadMatchedDoc();
+    return () => {
+      active = false;
+    };
+  }, [certificate, issuedDocument]);
+
+  if (!certificate && !issuedDocument) return null;
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
@@ -226,88 +290,33 @@ export const CertificateModal: React.FC<{
         initial={{ opacity: 0, scale: 0.96, y: 8 }}
         animate={{ opacity: 1, scale: 1, y: 0 }}
         transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-        className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-4xl overflow-hidden my-8"
+        className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-5xl overflow-hidden my-8"
       >
         <div className="px-6 py-4 border-b border-[#E0DFDC] flex items-center justify-between bg-slate-50 no-print">
           <div className="flex items-center gap-2 font-bold text-[#191919]">
             <Award className="w-5 h-5 text-[#0A66C2]" />
-            Verified Certificate of {certificate.type}
+            {resolvedDoc
+              ? getDocumentTypeLabel(resolvedDoc.documentType)
+              : `Verified Certificate of ${certificate?.type}`}
           </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => window.print()}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[#0A66C2] hover:bg-[#004182] text-white text-xs font-semibold cursor-pointer"
-            >
-              <Printer className="w-3.5 h-3.5" />
-              Print / Download PDF
-            </button>
-            <button
-              type="button"
-              onClick={onClose}
-              className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-200 cursor-pointer"
-            >
-              <X className="w-5 h-5" />
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-200 cursor-pointer"
+          >
+            <X className="w-5 h-5" />
+          </button>
         </div>
 
-        <div className="p-6 sm:p-10 bg-slate-100">
-          <div
-            id="printable-certificate"
-            className="bg-white border-8 border-indigo-950 rounded-xl p-8 sm:p-12 text-center space-y-6 shadow-lg"
-          >
-            <div className="flex items-center justify-center gap-3">
-              <div className="w-11 h-11 rounded-xl bg-[#0A66C2] text-white font-extrabold flex items-center justify-center">
-                VI
-              </div>
-              <span className="text-2xl font-extrabold text-[#191919]">VirIntern</span>
+        <div className="p-4 sm:p-8 bg-slate-100 max-h-[84vh] overflow-y-auto">
+          {resolvedDoc ? (
+            <OfficialDocumentPreview documentRecord={resolvedDoc} />
+          ) : (
+            <div className="py-16 flex flex-col items-center justify-center gap-2 text-xs text-slate-600">
+              <Loader2 className="w-6 h-6 animate-spin text-[#0A66C2]" />
+              <span>Loading credential template...</span>
             </div>
-
-            <div className="space-y-1">
-              <p className="text-xs font-bold tracking-[0.25em] uppercase text-[#0A66C2]">
-                Certificate of {certificate.type}
-              </p>
-              <h2 className="text-3xl sm:text-4xl font-serif font-bold text-indigo-950">
-                {certificate.studentName}
-              </h2>
-            </div>
-
-            <p className="max-w-xl mx-auto text-sm sm:text-base text-slate-600 leading-relaxed">
-              has successfully completed all five verified project milestones in the{' '}
-              <span className="font-bold text-[#191919]">{certificate.internshipTitle}</span>{' '}
-              ({certificate.internshipDomain}) virtual internship program from{' '}
-              <span className="font-semibold">
-                {new Date(certificate.startDate).toLocaleDateString()}
-              </span>{' '}
-              to{' '}
-              <span className="font-semibold">
-                {new Date(certificate.completionDate).toLocaleDateString()}
-              </span>
-              .
-            </p>
-
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-6 border-t border-slate-200 text-xs">
-              <div>
-                <p className="text-slate-400 uppercase font-semibold">Credential ID</p>
-                <p className="font-mono font-bold text-[#191919] mt-0.5">
-                  {certificate.certificateId}
-                </p>
-              </div>
-              <div>
-                <p className="text-slate-400 uppercase font-semibold">Issue Date</p>
-                <p className="font-bold text-[#191919] mt-0.5">
-                  {new Date(certificate.issueDate).toLocaleDateString()}
-                </p>
-              </div>
-              <div>
-                <p className="text-slate-400 uppercase font-semibold">Status & Grade</p>
-                <p className="font-bold text-[#057642] mt-0.5">
-                  {certificate.status.toUpperCase()} • {certificate.grade || 'A+ Distinction'}
-                </p>
-              </div>
-            </div>
-          </div>
+          )}
         </div>
       </motion.div>
     </div>

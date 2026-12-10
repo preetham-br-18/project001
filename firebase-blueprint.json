@@ -410,6 +410,51 @@
         "updatedAt": { "type": "string", "maxLength": 64 }
       },
       "required": ["id", "opportunityId", "opportunityTitle", "companyId", "companyName", "studentId", "studentName", "studentEmail", "coverMessage", "status", "appliedAt", "updatedAt"]
+    },
+    "DocumentTemplate": {
+      "title": "DocumentTemplate",
+      "description": "Domain-specific configurable design & content template for official offer letters and completion certificates",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 160 },
+        "domainId": { "type": "string", "maxLength": 128 },
+        "domainName": { "type": "string", "maxLength": 160 },
+        "documentType": { "type": "string", "enum": ["offer_letter", "certificate"] },
+        "version": { "type": "number" },
+        "isActive": { "type": "boolean" },
+        "roleTitle": { "type": "string", "maxLength": 160 },
+        "headline": { "type": "string", "maxLength": 200 },
+        "signatoryName": { "type": "string", "maxLength": 140 },
+        "signatoryTitle": { "type": "string", "maxLength": 160 },
+        "theme": { "type": "object" },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "domainId", "domainName", "documentType", "version", "isActive", "roleTitle", "headline", "signatoryName", "signatoryTitle", "theme"]
+    },
+    "IssuedDocument": {
+      "title": "IssuedDocument",
+      "description": "Persisted official student Offer Letter or Certificate with immutable template snapshot and QR verification metadata",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "documentId": { "type": "string", "maxLength": 128 },
+        "documentType": { "type": "string", "enum": ["offer_letter", "certificate", "appreciation_certificate"] },
+        "userId": { "type": "string", "maxLength": 128 },
+        "studentName": { "type": "string", "maxLength": 150 },
+        "studentIdentifier": { "type": "string", "maxLength": 64 },
+        "domainId": { "type": "string", "maxLength": 128 },
+        "domainName": { "type": "string", "maxLength": 160 },
+        "roleTitle": { "type": "string", "maxLength": 160 },
+        "templateId": { "type": "string", "maxLength": 160 },
+        "templateVersion": { "type": "number" },
+        "templateSnapshot": { "type": "object" },
+        "issueDate": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["valid", "revoked"] },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "documentId", "documentType", "userId", "studentName", "studentIdentifier", "domainId", "domainName", "roleTitle", "templateId", "templateVersion", "templateSnapshot", "issueDate", "status"]
     }
   },
   "firestore": {
@@ -480,6 +525,14 @@
     "/applications/{applicationId}": {
       "schema": { "$ref": "#/entities/JobApplication" },
       "description": "Student job applications isolated to owning student, owning approved company, and admins"
+    },
+    "/documentTemplates/{templateId}": {
+      "schema": { "$ref": "#/entities/DocumentTemplate" },
+      "description": "Versioned domain-specific Offer Letter and Certificate templates managed by administrators"
+    },
+    "/issuedDocuments/{documentId}": {
+      "schema": { "$ref": "#/entities/IssuedDocument" },
+      "description": "Official issued Offer Letters and Certificates storing immutable template snapshots"
     }
   }
 }

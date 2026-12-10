@@ -36,10 +36,11 @@ import { dataService } from '../services/dataService';
 import { exportToCsv } from '../utils/adminUtils';
 import { getSafeExternalHref } from '../utils/urlValidation';
 import { AdminPricingMonetization } from './AdminPricingMonetization';
+import { AdminDocumentTemplates } from './AdminDocumentTemplates';
 import { UserAvatar } from './UserAvatar';
 import { AnimatedCounter, VIRINTERN_EASE } from './MotionPrimitives';
 
-type AdminSubTab = 'queue' | 'roster' | 'domains' | 'companies' | 'monetization' | 'audit';
+type AdminSubTab = 'queue' | 'roster' | 'domains' | 'templates' | 'companies' | 'monetization' | 'audit';
 
 export const AdminPortal: React.FC = () => {
   const { user, isAdmin, loading, adminRecord } = useAuth();
@@ -67,6 +68,7 @@ export const AdminPortal: React.FC = () => {
   // New Domain form
   const [newDomainName, setNewDomainName] = useState('');
   const [newDomainDesc, setNewDomainDesc] = useState('');
+  const [templateFocusDomainId, setTemplateFocusDomainId] = useState<string | undefined>(undefined);
 
   const [syncingQueue, setSyncingQueue] = useState(false);
 
@@ -256,6 +258,8 @@ export const AdminPortal: React.FC = () => {
       durationDays: 30,
       createdAt: new Date().toISOString(),
     });
+    setTemplateFocusDomainId(slug);
+    setActionMsg(`Added "${newDomainName.trim()}" and initialized Offer Letter & Certificate templates.`);
     setNewDomainName('');
     setNewDomainDesc('');
   };
@@ -476,6 +480,7 @@ export const AdminPortal: React.FC = () => {
               ['queue', `Verification Queue (${submissions.length})`],
               ['roster', `Student Roster (${users.length})`],
               ['domains', `Domains (${domains.length})`],
+              ['templates', 'Doc Templates & Certs'],
               [
                 'companies',
                 pendingCompaniesCount + pendingOppsCount > 0
@@ -1007,18 +1012,38 @@ export const AdminPortal: React.FC = () => {
                 </div>
                 <div className="flex items-center justify-between pt-2 text-xs">
                   <span className="text-slate-500">{d.durationDays} days</span>
-                  <button
-                    type="button"
-                    onClick={() => dataService.deleteDomain(d.id)}
-                    className="text-red-600 hover:underline cursor-pointer"
-                  >
-                    Remove
-                  </button>
+                  <div className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTemplateFocusDomainId(d.id);
+                        setSubTab('templates');
+                      }}
+                      className="text-[#0A66C2] font-semibold hover:underline cursor-pointer"
+                    >
+                      Edit Doc Templates
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => dataService.deleteDomain(d.id)}
+                      className="text-red-600 hover:underline cursor-pointer"
+                    >
+                      Remove
+                    </button>
+                  </div>
                 </div>
               </div>
             ))}
           </div>
         </div>
+      )}
+
+      {/* TAB 3B: DOCUMENT TEMPLATES & ISSUED CREDENTIALS */}
+      {subTab === 'templates' && (
+        <AdminDocumentTemplates
+          domains={domains}
+          initialDomainId={templateFocusDomainId}
+        />
       )}
 
       {/* TAB 4: COMPANIES & OPPORTUNITIES */}
