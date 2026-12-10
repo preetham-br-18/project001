@@ -53,6 +53,9 @@ import {
   validateDocumentTemplateInput,
 } from './src/utils/documentSecurity.ts';
 
+if (fs.existsSync(path.resolve(process.cwd(), '.env.local'))) {
+  dotenv.config({ path: path.resolve(process.cwd(), '.env.local') });
+}
 dotenv.config();
 
 const app = express();
@@ -4925,43 +4928,84 @@ app.delete('/api/paid-products/:id', async (req, res) => {
 app.get('/api/admin/store/storage-status', async (req, res) => {
   try {
     const authUser = await verifyFirebaseAuthRequest(req);
-    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
-      return res.status(403).json({ error: 'Authorized administrator access required.' });
+    if (!authUser) {
+      return res.status(401).json({ error: 'Administrator sign-in token missing or expired.' });
     }
-    return res.json({ success: true, status: resolveStorageStatus() });
+    if (!isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
+      return res.status(403).json({ error: 'Permission denied: authorized administrator access required.' });
+    }
+    const status = resolveStorageStatus();
+    if (status.provider === 'supabase' && status.configured) {
+      const conn = await privateStorageAdapter.verifySupabaseConnection();
+      if (!conn.ok) {
+        return res.json({
+          success: true,
+          status: {
+            ...status,
+            configured: false,
+            persistent: false,
+            directUploadSupported: false,
+            summary: 'Supabase Storage Connection Issue',
+            warning: conn.error || 'Could not verify Supabase Storage bucket access.',
+          },
+        });
+      }
+    }
+    return res.json({ success: true, status });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
   }
 });
 
-// Phase 1: Initialize upload (returns direct signed PUT target for Supabase or binary proxy URL)
+// Phase 1: Initialize upload (verifies admin auth, metadata, Supabase bucket access, and returns upload target)
 app.post('/api/admin/store/upload-init', async (req, res) => {
   try {
     const authUser = await verifyFirebaseAuthRequest(req);
-    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
-      return res.status(403).json({ error: 'Authorized administrator access required.' });
+    if (!authUser) {
+      return res.status(401).json({
+        error: 'Administrator sign-in token missing or expired. Refresh the page or sign in again.',
+        code: 'AUTH_REQUIRED',
+      });
+    }
+    if (!isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
+      return res.status(403).json({
+        error: 'Permission denied: authorized administrator access is required to upload Store files.',
+        code: 'PERMISSION_DENIED',
+      });
     }
     const { kind, fileName, mimeType, sizeBytes, productId } = req.body || {};
     const validated = validateStoreAssetMetadata({ kind, fileName, mimeType, sizeBytes });
     if (validated.ok === false) {
-      return res.status(400).json({ error: validated.error });
+      return res.status(400).json({ error: validated.error, code: 'VALIDATION_FAILED' });
     }
 
     const storageStatus = resolveStorageStatus();
-    if (!storageStatus.configured && storageStatus.isServerless) {
+    if (!storageStatus.configured && (storageStatus.isServerless || storageStatus.provider === 'supabase')) {
       return res.status(503).json({
         error:
           storageStatus.warning ||
-          'Supabase Storage (SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, SUPABASE_STORAGE_BUCKET=VirIntern) is required in serverless mode.',
+          'Missing Supabase Storage configuration (SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, SUPABASE_STORAGE_BUCKET=VirIntern).',
+        code: 'MISSING_STORAGE_CONFIG',
         storageStatus,
       });
     }
 
+    const adapter = getStorageAdapterForKind(validated.kind);
+    if (storageStatus.provider === 'supabase') {
+      const conn = await adapter.verifySupabaseConnection();
+      if (!conn.ok) {
+        return res.status(conn.statusCode || 502).json({
+          error: conn.error || 'Failed to access Supabase Storage bucket.',
+          code: conn.code || 'SUPABASE_ERROR',
+          storageStatus,
+        });
+      }
+    }
+
     const prefix = validated.kind === 'cover' ? 'cov' : validated.kind === 'preview' ? 'prv' : 'dlv';
-    const assetId = `${prefix}_${Date.now()}_${crypto.randomBytes(5).toString('hex')}`;
+    const assetId = `${prefix}_${Date.now()}_${crypto.randomBytes(8).toString('hex')}`;
     const ext = path.extname(validated.fileName) || '';
     const storedFileName = `${assetId}${ext}`;
-    const adapter = getStorageAdapterForKind(validated.kind);
     const target = await adapter.createDirectUploadTarget({
       assetId,
       kind: validated.kind,
@@ -4992,7 +5036,10 @@ app.post('/api/admin/store/upload-init', async (req, res) => {
       maxBytes: STORE_ASSET_LIMITS_BYTES[validated.kind],
     });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message || 'Failed to initialize asset upload.' });
+    return res.status(500).json({
+      error: err?.message || 'Unexpected server error while initializing file upload session.',
+      code: 'UPLOAD_INIT_FAILED',
+    });
   }
 });
 
@@ -5003,8 +5050,11 @@ app.post(
   async (req, res) => {
     try {
       const authUser = await verifyFirebaseAuthRequest(req);
-      if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
-        return res.status(403).json({ error: 'Authorized administrator access required.' });
+      if (!authUser) {
+        return res.status(401).json({ error: 'Administrator sign-in token missing or expired.' });
+      }
+      if (!isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
+        return res.status(403).json({ error: 'Permission denied: authorized administrator access required.' });
       }
       const assetId = String(req.query.assetId || '').trim();
       if (!isValidAssetId(assetId)) {
@@ -6270,6 +6320,24 @@ app.post('/api/admin/purchases/grant-direct', async (req, res) => {
 // Healthcheck endpoint for fast startup probes
 app.get('/api/health', (_req, res) => {
   return res.json({ status: 'ok', port, timestamp: new Date().toISOString() });
+});
+
+// Ensure unmatched /api/* routes and /api middleware errors always return JSON (never SPA HTML)
+app.use('/api', (req, res) => {
+  return res.status(404).json({
+    error: `Upload/API endpoint not found: ${req.method} ${req.originalUrl}`,
+    code: 'API_ROUTE_NOT_FOUND',
+  });
+});
+
+app.use('/api', (err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  const statusCode =
+    err?.statusCode || err?.status || (err?.type === 'entity.too.large' ? 413 : 500);
+  const message =
+    err?.type === 'entity.too.large'
+      ? 'Uploaded file exceeds the maximum allowed payload size (25 MB).'
+      : err?.message || 'Unexpected backend API error.';
+  return res.status(statusCode).json({ error: message, code: 'API_ERROR' });
 });
 
 // Recalculate leaderboard cleanly on startup from verified real evaluations

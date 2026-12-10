@@ -8948,8 +8948,35 @@ class DataService {
     try {
       const headers = await this.getAuthHeaders();
       const res = await fetch('/api/admin/store/storage-status', { headers });
-      if (!res.ok) return null;
-      const data = await res.json().catch(() => ({}));
+      const rawText = await res.text();
+      const trimmed = rawText.trimStart();
+      if (trimmed.startsWith('<')) {
+        return {
+          provider: 'supabase',
+          configured: false,
+          persistent: false,
+          directUploadSupported: false,
+          isServerless: false,
+          maxUploadBytes: 25 * 1024 * 1024,
+          summary: 'Storage API Route Unavailable',
+          warning: `The backend API route /api/admin/store/storage-status returned HTML (HTTP ${res.status}). Ensure the Express server is running.`,
+          missingVars: [],
+        };
+      }
+      const data = JSON.parse(rawText || '{}');
+      if (!res.ok) {
+        return {
+          provider: 'supabase',
+          configured: false,
+          persistent: false,
+          directUploadSupported: false,
+          isServerless: false,
+          maxUploadBytes: 25 * 1024 * 1024,
+          summary: `Storage Check Error (HTTP ${res.status})`,
+          warning: data?.error || `Storage check failed with HTTP ${res.status}.`,
+          missingVars: [],
+        };
+      }
       return data?.status || null;
     } catch {
       return null;
@@ -8993,6 +9020,11 @@ class DataService {
     publicUrl: string | null;
   }> {
     const headers = await this.getAuthHeaders();
+    if (!headers.Authorization) {
+      throw new Error(
+        'Administrator authentication token is missing or expired. Please sign out and sign back in as an admin.'
+      );
+    }
 
     // Legacy base64 path support
     if (!params.file) {
@@ -9010,7 +9042,7 @@ class DataService {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.assetId) {
-        throw new Error(data?.error || 'Asset upload failed.');
+        throw new Error(data?.error || `Asset upload failed (HTTP ${res.status}).`);
       }
       params.onProgress?.(100);
       return data;
@@ -9029,21 +9061,56 @@ class DataService {
     params.onProgress?.(4);
 
     // Step 1: Initialize upload session on server
-    const initRes = await fetch('/api/admin/store/upload-init', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        kind: params.kind,
-        fileName: precheck.fileName,
-        mimeType: precheck.mimeType,
-        sizeBytes: precheck.sizeBytes,
-        productId: params.productId,
-      }),
-      signal: params.signal,
-    });
-    const initData = await initRes.json().catch(() => ({}));
-    if (!initRes.ok || !initData?.assetId || !initData?.target?.uploadUrl) {
-      throw new Error(initData?.error || 'Could not initialize file upload session.');
+    let initRes: Response;
+    try {
+      initRes = await fetch('/api/admin/store/upload-init', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          kind: params.kind,
+          fileName: precheck.fileName,
+          mimeType: precheck.mimeType,
+          sizeBytes: precheck.sizeBytes,
+          productId: params.productId,
+        }),
+        signal: params.signal,
+      });
+    } catch (networkErr: any) {
+      if (networkErr?.name === 'AbortError') throw networkErr;
+      throw new Error(
+        `Upload API route unreachable (/api/admin/store/upload-init): ${networkErr?.message || 'network failure'}.`
+      );
+    }
+
+    const rawInitText = await initRes.text();
+    const trimmedInit = rawInitText.trimStart();
+    if (trimmedInit.startsWith('<')) {
+      throw new Error(
+        `Upload API route unavailable (/api/admin/store/upload-init returned HTML HTTP ${initRes.status}). Make sure the Express backend server is running and serving /api routes.`
+      );
+    }
+
+    let initData: any = {};
+    try {
+      initData = rawInitText ? JSON.parse(rawInitText) : {};
+    } catch {
+      throw new Error(
+        `Upload API returned invalid JSON (HTTP ${initRes.status}): ${trimmedInit.slice(0, 120) || 'empty response'}.`
+      );
+    }
+
+    if (!initRes.ok) {
+      throw new Error(
+        initData?.error ||
+          initData?.message ||
+          `Upload initialization failed (HTTP ${initRes.status}).`
+      );
+    }
+    if (!initData?.assetId || !initData?.target?.uploadUrl) {
+      throw new Error(
+        initData?.error ||
+          'Upload initialization succeeded without a storage target URL. Verify Supabase Storage configuration on the server.'
+      );
     }
 
     const assetId = String(initData.assetId);

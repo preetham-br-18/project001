@@ -213,7 +213,29 @@ describe('VirIntern Store Admin Workflow, Upload Reliability & Storage Layer', (
       req.on('end', () => {
         const bodyBuf = Buffer.concat(chunks);
 
+        if (req.method === 'GET' && pathname === '/storage/v1/bucket/VirIntern') {
+          if (req.headers.apikey !== 'sb_secret_test_private_key') {
+            res.writeHead(401, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ message: 'Invalid API key' }));
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ id: 'VirIntern', name: 'VirIntern', public: false }));
+          return;
+        }
+
+        if (req.method === 'GET' && pathname.startsWith('/storage/v1/bucket/')) {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ statusCode: '404', error: 'Bucket not found', message: 'Bucket not found' }));
+          return;
+        }
+
         if (req.method === 'POST' && pathname.startsWith('/storage/v1/object/upload/sign/VirIntern/')) {
+          if (req.headers.apikey !== 'sb_secret_test_private_key') {
+            res.writeHead(401, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ message: 'Invalid API key' }));
+            return;
+          }
           const key = decodeURIComponent(pathname.replace('/storage/v1/object/upload/sign/VirIntern/', ''));
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ url: `/object/upload/sign/VirIntern/${key}?token=upload_tok_123` }));
@@ -291,6 +313,66 @@ describe('VirIntern Store Admin Workflow, Upload Reliability & Storage Layer', (
         SUPABASE_STORAGE_BUCKET: 'VirIntern',
       } as NodeJS.ProcessEnv);
 
+      // 1. Verify Supabase connection check succeeds for private VirIntern bucket
+      const connOk = await adapter.verifySupabaseConnection();
+      assert.equal(connOk.ok, true);
+      assert.equal(connOk.bucket, 'VirIntern');
+      assert.equal(connOk.isPublic, false);
+
+      // 2. Verify diagnostic failures (missing env, wrong credentials, missing bucket)
+      const missingAdapter = new StoreStorageAdapter(tmpDir, {
+        STORE_STORAGE_PROVIDER: 'supabase',
+      } as NodeJS.ProcessEnv);
+      const connMissing = await missingAdapter.verifySupabaseConnection();
+      assert.equal(connMissing.ok, false);
+      assert.equal(connMissing.code, 'MISSING_SUPABASE_ENV');
+      assert.match(connMissing.error || '', /SUPABASE_URL/);
+
+      const badAuthAdapter = new StoreStorageAdapter(tmpDir, {
+        STORE_STORAGE_PROVIDER: 'supabase',
+        SUPABASE_URL: baseUrl,
+        SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_wrong_key',
+        SUPABASE_STORAGE_BUCKET: 'VirIntern',
+      } as NodeJS.ProcessEnv);
+      const connBadAuth = await badAuthAdapter.verifySupabaseConnection();
+      assert.equal(connBadAuth.ok, false);
+      assert.equal(connBadAuth.code, 'SUPABASE_AUTH_FAILED');
+      assert.ok(!(connBadAuth.error || '').includes('sb_secret_wrong_key'));
+
+      const wrongBucketAdapter = new StoreStorageAdapter(tmpDir, {
+        STORE_STORAGE_PROVIDER: 'supabase',
+        SUPABASE_URL: baseUrl,
+        SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_test_private_key',
+        SUPABASE_STORAGE_BUCKET: 'WrongBucket',
+      } as NodeJS.ProcessEnv);
+      const connWrongBucket = await wrongBucketAdapter.verifySupabaseConnection();
+      assert.equal(connWrongBucket.ok, false);
+      assert.equal(connWrongBucket.code, 'SUPABASE_BUCKET_NOT_FOUND');
+      assert.match(connWrongBucket.error || '', /WrongBucket/);
+
+      // 3. Cover image upload initialization + storage in private VirIntern bucket
+      const coverTarget = await adapter.createDirectUploadTarget({
+        assetId: 'cov_supa_1',
+        kind: 'cover',
+        storedFileName: 'cov_supa_1.png',
+        mimeType: 'image/png',
+      });
+      assert.equal(coverTarget.provider, 'supabase');
+      assert.equal(coverTarget.mode, 'direct_put');
+      assert.equal(coverTarget.headers['Content-Type'], 'image/png');
+      assert.equal(coverTarget.headers['x-upsert'], undefined);
+      assert.ok(coverTarget.uploadUrl.startsWith(`${baseUrl}/storage/v1/object/upload/sign/VirIntern/store/cover/`));
+
+      const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
+      const storedCover = await adapter.putObject({
+        kind: 'cover',
+        storedFileName: 'cov_supa_1.png',
+        mimeType: 'image/png',
+        buffer: pngBytes,
+      });
+      assert.equal(storedCover.storageKey, 'store/cover/cov_supa_1.png');
+
+      // 4. Deliverable PDF upload initialization + storage + replacement
       const directTarget = await adapter.createDirectUploadTarget({
         assetId: 'dlv_supa_1',
         kind: 'deliverable',
@@ -299,7 +381,7 @@ describe('VirIntern Store Admin Workflow, Upload Reliability & Storage Layer', (
       });
       assert.equal(directTarget.provider, 'supabase');
       assert.equal(directTarget.mode, 'direct_put');
-      assert.ok(directTarget.uploadUrl.startsWith(`${baseUrl}/storage/v1/object/upload/sign/VirIntern/`));
+      assert.ok(directTarget.uploadUrl.startsWith(`${baseUrl}/storage/v1/object/upload/sign/VirIntern/store/deliverable/`));
       assert.ok(!directTarget.uploadUrl.includes('sb_secret_test_private_key'));
 
       const pdfBytes = Buffer.from('%PDF-1.7\nVirIntern Supabase Ebook\n');
@@ -355,9 +437,9 @@ describe('VirIntern Store Admin Workflow, Upload Reliability & Storage Layer', (
       assert.equal(headAfterDelete.exists, false);
 
       // Verify modern sb_secret_ key was sent solely via `apikey`, never `Authorization: Bearer`
-      assert.ok(receivedAuthHeaders.length >= 5);
+      const validKeyCalls = receivedAuthHeaders.filter((h) => h.apikey === 'sb_secret_test_private_key');
+      assert.ok(validKeyCalls.length >= 6);
       for (const h of receivedAuthHeaders) {
-        assert.equal(h.apikey, 'sb_secret_test_private_key');
         assert.equal(h.authorization, undefined);
       }
     } finally {

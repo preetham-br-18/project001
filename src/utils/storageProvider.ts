@@ -42,6 +42,20 @@ export interface DirectUploadTarget {
   storageKey: string;
 }
 
+export interface SupabaseConnectionCheckResult {
+  ok: boolean;
+  statusCode: number;
+  code?:
+    | 'MISSING_SUPABASE_ENV'
+    | 'SUPABASE_UNREACHABLE'
+    | 'SUPABASE_AUTH_FAILED'
+    | 'SUPABASE_BUCKET_NOT_FOUND'
+    | 'SUPABASE_ERROR';
+  bucket?: string;
+  isPublic?: boolean;
+  error?: string;
+}
+
 export interface SignedDownloadResult {
   signedUrl: string;
   expiresInSeconds: number;
@@ -147,7 +161,7 @@ export function resolveStorageStatus(env: NodeJS.ProcessEnv = process.env): Stor
       maxUploadBytes: isServerless ? 4 * 1024 * 1024 : 25 * 1024 * 1024,
       bucketName: supa.bucket,
       summary: 'Supabase Storage selected but missing credentials',
-      warning: `Missing Supabase Storage environment variables: ${supa.missing.join(', ')}.`,
+      warning: `Missing or invalid Supabase Storage environment variables: ${supa.missing.join(', ')}.`,
       missingVars: supa.missing,
     };
   }
@@ -196,6 +210,87 @@ export class StoreStorageAdapter {
     return resolveStorageStatus(this.env);
   }
 
+  async verifySupabaseConnection(): Promise<SupabaseConnectionCheckResult> {
+    const supa = getSupabaseConfig(this.env);
+    if (!supa.ready) {
+      return {
+        ok: false,
+        statusCode: 503,
+        code: 'MISSING_SUPABASE_ENV',
+        bucket: supa.bucket,
+        error: `Missing or invalid Supabase environment variable(s): ${supa.missing.join(', ')}.`,
+      };
+    }
+
+    const bucketUrl = `${supa.url}/storage/v1/bucket/${encodeRfc3986Path(supa.bucket)}`;
+    try {
+      const res = await fetch(bucketUrl, {
+        method: 'GET',
+        headers: buildSupabaseAuthHeaders(supa.serviceRoleKey),
+      });
+
+      if (res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { public?: boolean; name?: string; id?: string };
+        return {
+          ok: true,
+          statusCode: 200,
+          bucket: data?.name || data?.id || supa.bucket,
+          isPublic: Boolean(data?.public),
+        };
+      }
+
+      const errBody = await res.text().catch(() => '');
+      const lowerBody = errBody.toLowerCase();
+
+      if (
+        res.status === 404 ||
+        lowerBody.includes('bucket not found') ||
+        lowerBody.includes('nosuchbucket')
+      ) {
+        return {
+          ok: false,
+          statusCode: 404,
+          code: 'SUPABASE_BUCKET_NOT_FOUND',
+          bucket: supa.bucket,
+          error: `Supabase Storage bucket "${supa.bucket}" was not found. Create the private bucket "${supa.bucket}" or verify SUPABASE_STORAGE_BUCKET.`,
+        };
+      }
+
+      if (
+        res.status === 401 ||
+        res.status === 403 ||
+        lowerBody.includes('invalid api key') ||
+        lowerBody.includes('invalid jwt') ||
+        lowerBody.includes('unauthorized')
+      ) {
+        return {
+          ok: false,
+          statusCode: 502,
+          code: 'SUPABASE_AUTH_FAILED',
+          bucket: supa.bucket,
+          error:
+            'Invalid Supabase credentials or permission denied. Check SUPABASE_SERVICE_ROLE_KEY on the backend server.',
+        };
+      }
+
+      return {
+        ok: false,
+        statusCode: 502,
+        code: 'SUPABASE_ERROR',
+        bucket: supa.bucket,
+        error: `Supabase Storage returned HTTP ${res.status} when checking bucket "${supa.bucket}".`,
+      };
+    } catch {
+      return {
+        ok: false,
+        statusCode: 502,
+        code: 'SUPABASE_UNREACHABLE',
+        bucket: supa.bucket,
+        error: 'Unable to connect to Supabase Storage. Verify SUPABASE_URL and server network access.',
+      };
+    }
+  }
+
   async createDirectUploadTarget(params: {
     assetId: string;
     kind: StoreAssetKind;
@@ -205,8 +300,14 @@ export class StoreStorageAdapter {
     const status = this.getStatus();
     const storageKey = buildStoreObjectKey(params.kind, params.storedFileName);
 
-    if (status.provider === 'supabase' && status.configured) {
+    if (status.provider === 'supabase') {
       const supa = getSupabaseConfig(this.env);
+      if (!supa.ready) {
+        throw new Error(
+          `Missing or invalid Supabase environment variable(s): ${supa.missing.join(', ')}.`
+        );
+      }
+
       const signEndpoint = `${supa.url}/storage/v1/object/upload/sign/${encodeRfc3986Path(
         supa.bucket
       )}/${encodeRfc3986Path(storageKey)}`;
@@ -218,14 +319,16 @@ export class StoreStorageAdapter {
             'Content-Type': 'application/json',
             'x-upsert': 'true',
           },
-          body: JSON.stringify({}),
+          body: JSON.stringify({ upsert: true }),
         });
+
         if (res.ok) {
-          const payload = (await res.json()) as { url?: string };
-          if (payload?.url) {
-            const fullUrl = payload.url.startsWith('http')
-              ? payload.url
-              : `${supa.url}/storage/v1${payload.url.startsWith('/') ? '' : '/'}${payload.url}`;
+          const payload = (await res.json().catch(() => ({}))) as { url?: string; signedUrl?: string };
+          const rawUrl = payload?.signedUrl || payload?.url;
+          if (rawUrl) {
+            const fullUrl = rawUrl.startsWith('http')
+              ? rawUrl
+              : `${supa.url}/storage/v1${rawUrl.startsWith('/') ? '' : '/'}${rawUrl}`;
             return {
               mode: 'direct_put',
               provider: 'supabase',
@@ -233,14 +336,39 @@ export class StoreStorageAdapter {
               method: 'PUT',
               headers: {
                 'Content-Type': params.mimeType,
-                'x-upsert': 'true',
               },
               storageKey,
             };
           }
+        } else {
+          const errText = await res.text().catch(() => '');
+          const lower = errText.toLowerCase();
+          if (res.status === 404 || lower.includes('bucket not found')) {
+            throw new Error(
+              `Supabase bucket "${supa.bucket}" not found. Verify SUPABASE_STORAGE_BUCKET is set to "VirIntern".`
+            );
+          }
+          if (
+            res.status === 401 ||
+            res.status === 403 ||
+            lower.includes('invalid api key') ||
+            lower.includes('invalid jwt')
+          ) {
+            throw new Error(
+              'Invalid Supabase credentials or permission denied. Check SUPABASE_SERVICE_ROLE_KEY on the backend server.'
+            );
+          }
         }
-      } catch {
-        // Fall through to authenticated server binary proxy upload into Supabase
+      } catch (err: any) {
+        if (
+          err?.message &&
+          (err.message.includes('Supabase bucket') ||
+            err.message.includes('Invalid Supabase credentials') ||
+            err.message.includes('Missing or invalid Supabase'))
+        ) {
+          throw err;
+        }
+        // Other transient signed-URL generation failures fall through to backend binary proxy upload
       }
     }
 
