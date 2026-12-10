@@ -420,7 +420,20 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
         redirectTarget: '_modal',
       });
 
-      if (result?.redirect) {
+      if (result?.error) {
+        const failureMsg =
+          result.error.message || 'Payment was cancelled or declined during Cashfree checkout.';
+        await dataService
+          .recordPaymentFailure(orderRes.purchase.id, failureMsg)
+          .catch(() => {});
+        setCheckoutBanner({
+          status: 'failed',
+          title: 'Payment Not Completed',
+          message: failureMsg,
+          orderId: orderRes.orderId,
+          purchaseId: orderRes.purchase.id,
+        });
+      } else if (result?.redirect) {
         setActionNotice({
           type: 'info',
           text: 'Redirecting to Cashfree secure checkout...',
@@ -925,6 +938,11 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
                     {selectedProduct.digitalFormat && (
                       <span className="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-700 text-[11px] font-semibold">
                         {selectedProduct.digitalFormat}
+                      </span>
+                    )}
+                    {selectedProduct.version && (
+                      <span className="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-700 text-[11px] font-mono font-semibold">
+                        v{selectedProduct.version}
                       </span>
                     )}
                     {selectedProduct.pageCount ? (

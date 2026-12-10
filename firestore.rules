@@ -294,7 +294,8 @@ service cloud.firestore {
       return data.keys().hasAll(['id', 'name', 'category', 'originalPrice', 'sellingPrice', 'isActive', 'isVisible']) &&
         data.keys().hasOnly([
           'id', 'name', 'subtitle', 'description', 'fullDetails', 'category',
-          'catalogScope', 'productType', 'thumbnailUrl',
+          'catalogScope', 'productType', 'status', 'version', 'uploadStatus', 'storageProvider', 'digitalFileSha256',
+          'thumbnailUrl',
           'originalPrice', 'sellingPrice', 'discountPercentage', 'discountAmount',
           'features', 'whatYouWillLearn', 'chapters', 'whoShouldBuy', 'faq',
           'previewSampleText', 'previewFileUrl', 'previewFileName',
@@ -310,7 +311,12 @@ service cloud.firestore {
         (!('subtitle' in data) || (data.subtitle is string && data.subtitle.size() <= 240)) &&
         data.category is string && data.category.size() >= 1 && data.category.size() <= 100 &&
         (!('catalogScope' in data) || (data.catalogScope is string && data.catalogScope in ['career_kit', 'store'])) &&
-        (!('productType' in data) || (data.productType is string && data.productType in ['ebook', 'guide', 'prep_kit', 'bundle', 'template', 'course_material'])) &&
+        (!('productType' in data) || (data.productType is string && data.productType in ['ebook', 'pdf', 'notes', 'template', 'guide', 'prep_kit', 'bundle', 'course_material', 'other'])) &&
+        (!('status' in data) || (data.status is string && data.status in ['draft', 'published', 'unpublished'])) &&
+        (!('version' in data) || (data.version is string && data.version.size() <= 24)) &&
+        (!('uploadStatus' in data) || (data.uploadStatus is string && data.uploadStatus in ['none', 'uploading', 'ready', 'failed'])) &&
+        (!('storageProvider' in data) || (data.storageProvider is string && data.storageProvider.size() <= 64)) &&
+        (!('digitalFileSha256' in data) || (data.digitalFileSha256 is string && data.digitalFileSha256.size() <= 128)) &&
         data.originalPrice is number && data.originalPrice >= 0 &&
         data.sellingPrice is number && data.sellingPrice >= 0 && data.sellingPrice <= data.originalPrice &&
         data.isActive is bool &&

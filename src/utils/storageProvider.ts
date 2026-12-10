@@ -1,0 +1,510 @@
+import crypto from 'crypto';
+import fs from 'fs';
+import {
+  StoreAssetKind,
+  StoreStorageProviderId,
+  resolveContainedAssetPath,
+} from './storeAssetSecurity';
+
+export interface StorageProviderStatus {
+  provider: StoreStorageProviderId;
+  configured: boolean;
+  persistent: boolean;
+  directUploadSupported: boolean;
+  isServerless: boolean;
+  maxUploadBytes: number;
+  bucketName?: string;
+  summary: string;
+  warning?: string;
+  missingVars: string[];
+}
+
+export interface StoredObjectResult {
+  provider: StoreStorageProviderId;
+  storageKey: string;
+  sizeBytes: number;
+  sha256: string;
+}
+
+export interface HeadObjectResult {
+  exists: boolean;
+  sizeBytes: number;
+  mimeType?: string;
+  etag?: string;
+}
+
+export interface DirectUploadTarget {
+  mode: 'direct_put' | 'server_binary';
+  provider: StoreStorageProviderId;
+  uploadUrl: string;
+  method: 'PUT' | 'POST';
+  headers: Record<string, string>;
+  storageKey: string;
+}
+
+export interface SignedDownloadResult {
+  signedUrl: string;
+  expiresInSeconds: number;
+}
+
+export const DEFAULT_SUPABASE_STORAGE_BUCKET = 'VirIntern';
+
+function sha256Hex(data: Buffer | string): string {
+  return crypto.createHash('sha256').update(data).digest('hex');
+}
+
+function encodeRfc3986Path(pathStr: string): string {
+  return pathStr
+    .split('/')
+    .map((segment) =>
+      encodeURIComponent(segment).replace(
+        /[!'()*]/g,
+        (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`
+      )
+    )
+    .join('/');
+}
+
+/**
+ * Supports both modern Supabase secret keys (`sb_secret_...`, non-JWT passed via `apikey`)
+ * and legacy JWT `service_role` keys (`eyJ...`, passed via `apikey` + `Authorization: Bearer`).
+ */
+export function buildSupabaseAuthHeaders(secretOrServiceRoleKey: string): Record<string, string> {
+  const key = String(secretOrServiceRoleKey || '').trim();
+  if (!key) return {};
+
+  const isModernSecretKey = key.startsWith('sb_secret_') || key.split('.').length !== 3;
+  if (isModernSecretKey) {
+    return {
+      apikey: key,
+    };
+  }
+
+  return {
+    apikey: key,
+    Authorization: `Bearer ${key}`,
+  };
+}
+
+export function getSupabaseConfig(env: NodeJS.ProcessEnv = process.env) {
+  const url = (env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
+  const serviceRoleKey = (
+    env.SUPABASE_SERVICE_ROLE_KEY ||
+    env.SUPABASE_SECRET_KEY ||
+    ''
+  ).trim();
+  const bucket = (env.SUPABASE_STORAGE_BUCKET || DEFAULT_SUPABASE_STORAGE_BUCKET).trim() || DEFAULT_SUPABASE_STORAGE_BUCKET;
+
+  let validUrl = Boolean(url);
+  if (url) {
+    try {
+      const parsed = new URL(url);
+      validUrl = parsed.protocol === 'https:' || parsed.protocol === 'http:';
+    } catch {
+      validUrl = false;
+    }
+  }
+
+  const missing: string[] = [];
+  if (!validUrl) missing.push('SUPABASE_URL');
+  if (!serviceRoleKey) missing.push('SUPABASE_SERVICE_ROLE_KEY');
+  if (!bucket) missing.push('SUPABASE_STORAGE_BUCKET');
+
+  return {
+    ready: missing.length === 0,
+    missing,
+    url,
+    serviceRoleKey,
+    bucket,
+  };
+}
+
+export function resolveStorageStatus(env: NodeJS.ProcessEnv = process.env): StorageProviderStatus {
+  const requested = (env.STORE_STORAGE_PROVIDER || 'auto').trim().toLowerCase();
+  const isServerless = Boolean(env.VERCEL || env.VERCEL_ENV || env.AWS_LAMBDA_FUNCTION_NAME);
+  const supa = getSupabaseConfig(env);
+
+  if (requested === 'supabase' || (requested === 'auto' && supa.ready)) {
+    if (supa.ready) {
+      return {
+        provider: 'supabase',
+        configured: true,
+        persistent: true,
+        directUploadSupported: true,
+        isServerless,
+        maxUploadBytes: 25 * 1024 * 1024,
+        bucketName: supa.bucket,
+        summary: `Supabase Storage (${supa.bucket}) — Persistent Private Bucket`,
+        missingVars: [],
+      };
+    }
+    return {
+      provider: 'supabase',
+      configured: false,
+      persistent: false,
+      directUploadSupported: false,
+      isServerless,
+      maxUploadBytes: isServerless ? 4 * 1024 * 1024 : 25 * 1024 * 1024,
+      bucketName: supa.bucket,
+      summary: 'Supabase Storage selected but missing credentials',
+      warning: `Missing Supabase Storage environment variables: ${supa.missing.join(', ')}.`,
+      missingVars: supa.missing,
+    };
+  }
+
+  if (isServerless) {
+    return {
+      provider: 'local',
+      configured: false,
+      persistent: false,
+      directUploadSupported: false,
+      isServerless: true,
+      maxUploadBytes: 4 * 1024 * 1024,
+      bucketName: supa.bucket,
+      summary: 'Serverless Environment Without Supabase Storage',
+      warning:
+        'Serverless filesystems reset between deployments. Configure Supabase Storage (SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, SUPABASE_STORAGE_BUCKET=VirIntern) in environment variables.',
+      missingVars: supa.missing.length > 0 ? supa.missing : ['SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY'],
+    };
+  }
+
+  return {
+    provider: 'local',
+    configured: true,
+    persistent: true,
+    directUploadSupported: false,
+    isServerless: false,
+    maxUploadBytes: 25 * 1024 * 1024,
+    bucketName: supa.bucket,
+    summary: `Local Server Storage (.data/store_assets) — Configure SUPABASE_URL & SUPABASE_SERVICE_ROLE_KEY for Supabase bucket "${supa.bucket}"`,
+    missingVars: supa.missing,
+  };
+}
+
+export function buildStoreObjectKey(kind: StoreAssetKind, storedFileName: string): string {
+  const safeBase = storedFileName.replace(/[^a-zA-Z0-9._-]/g, '_');
+  return `store/${kind}/${safeBase}`;
+}
+
+export class StoreStorageAdapter {
+  constructor(
+    private readonly localAssetsDir: string,
+    private readonly env: NodeJS.ProcessEnv = process.env
+  ) {}
+
+  getStatus(): StorageProviderStatus {
+    return resolveStorageStatus(this.env);
+  }
+
+  async createDirectUploadTarget(params: {
+    assetId: string;
+    kind: StoreAssetKind;
+    storedFileName: string;
+    mimeType: string;
+  }): Promise<DirectUploadTarget> {
+    const status = this.getStatus();
+    const storageKey = buildStoreObjectKey(params.kind, params.storedFileName);
+
+    if (status.provider === 'supabase' && status.configured) {
+      const supa = getSupabaseConfig(this.env);
+      const signEndpoint = `${supa.url}/storage/v1/object/upload/sign/${encodeRfc3986Path(
+        supa.bucket
+      )}/${encodeRfc3986Path(storageKey)}`;
+      try {
+        const res = await fetch(signEndpoint, {
+          method: 'POST',
+          headers: {
+            ...buildSupabaseAuthHeaders(supa.serviceRoleKey),
+            'Content-Type': 'application/json',
+            'x-upsert': 'true',
+          },
+          body: JSON.stringify({}),
+        });
+        if (res.ok) {
+          const payload = (await res.json()) as { url?: string };
+          if (payload?.url) {
+            const fullUrl = payload.url.startsWith('http')
+              ? payload.url
+              : `${supa.url}/storage/v1${payload.url.startsWith('/') ? '' : '/'}${payload.url}`;
+            return {
+              mode: 'direct_put',
+              provider: 'supabase',
+              uploadUrl: fullUrl,
+              method: 'PUT',
+              headers: {
+                'Content-Type': params.mimeType,
+                'x-upsert': 'true',
+              },
+              storageKey,
+            };
+          }
+        }
+      } catch {
+        // Fall through to authenticated server binary proxy upload into Supabase
+      }
+    }
+
+    return {
+      mode: 'server_binary',
+      provider: status.provider,
+      uploadUrl: `/api/admin/store/upload-binary?assetId=${encodeURIComponent(params.assetId)}`,
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+      },
+      storageKey,
+    };
+  }
+
+  async putObject(params: {
+    kind: StoreAssetKind;
+    storedFileName: string;
+    mimeType: string;
+    buffer: Buffer;
+    storageKey?: string;
+  }): Promise<StoredObjectResult> {
+    const status = this.getStatus();
+    if (!status.configured && (status.isServerless || status.provider === 'supabase')) {
+      throw new Error(
+        status.warning ||
+          'Supabase Storage must be configured with SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, and SUPABASE_STORAGE_BUCKET.'
+      );
+    }
+
+    const storageKey = params.storageKey || buildStoreObjectKey(params.kind, params.storedFileName);
+    const sha256 = sha256Hex(params.buffer);
+
+    if (status.provider === 'supabase') {
+      const supa = getSupabaseConfig(this.env);
+      const uploadUrl = `${supa.url}/storage/v1/object/${encodeRfc3986Path(
+        supa.bucket
+      )}/${encodeRfc3986Path(storageKey)}`;
+      const res = await fetch(uploadUrl, {
+        method: 'POST',
+        headers: {
+          ...buildSupabaseAuthHeaders(supa.serviceRoleKey),
+          'Content-Type': params.mimeType,
+          'x-upsert': 'true',
+        },
+        body: new Uint8Array(params.buffer),
+      });
+      if (!res.ok) {
+        const text = await res.text().catch(() => '');
+        throw new Error(`Supabase Storage upload failed (${res.status}): ${text.slice(0, 180)}`);
+      }
+      return {
+        provider: 'supabase',
+        storageKey,
+        sizeBytes: params.buffer.length,
+        sha256,
+      };
+    }
+
+    // Local persistent volume (used only in non-serverless local dev when Supabase credentials are not set)
+    fs.mkdirSync(this.localAssetsDir, { recursive: true });
+    const targetPath = resolveContainedAssetPath(this.localAssetsDir, params.storedFileName);
+    if (!targetPath) {
+      throw new Error('Resolved invalid asset filename path.');
+    }
+    fs.writeFileSync(targetPath, params.buffer);
+    return {
+      provider: 'local',
+      storageKey: params.storedFileName,
+      sizeBytes: params.buffer.length,
+      sha256,
+    };
+  }
+
+  async headObject(params: {
+    provider?: StoreStorageProviderId;
+    storageKey: string;
+    storedFileName: string;
+  }): Promise<HeadObjectResult> {
+    const provider = params.provider || this.getStatus().provider;
+
+    if (provider === 'supabase') {
+      const supa = getSupabaseConfig(this.env);
+      if (!supa.ready) {
+        return { exists: false, sizeBytes: 0 };
+      }
+
+      const authHeaders = buildSupabaseAuthHeaders(supa.serviceRoleKey);
+      const encodedBucket = encodeRfc3986Path(supa.bucket);
+      const encodedKey = encodeRfc3986Path(params.storageKey);
+
+      const infoUrl = `${supa.url}/storage/v1/object/info/authenticated/${encodedBucket}/${encodedKey}`;
+      const infoRes = await fetch(infoUrl, {
+        method: 'GET',
+        headers: authHeaders,
+      });
+      if (infoRes.ok) {
+        const data = (await infoRes.json().catch(() => ({}))) as {
+          size?: number;
+          content_type?: string;
+          metadata?: { size?: number; mimetype?: string; eTag?: string };
+        };
+        const len = Number(data?.metadata?.size ?? data?.size ?? 0);
+        if (len > 0) {
+          return {
+            exists: true,
+            sizeBytes: len,
+            mimeType: data?.metadata?.mimetype || data?.content_type,
+            etag: data?.metadata?.eTag,
+          };
+        }
+      }
+
+      const headUrl = `${supa.url}/storage/v1/object/authenticated/${encodedBucket}/${encodedKey}`;
+      const headRes = await fetch(headUrl, {
+        method: 'HEAD',
+        headers: authHeaders,
+      });
+      if (!headRes.ok) {
+        return { exists: false, sizeBytes: 0 };
+      }
+      const headerLen = Number(headRes.headers.get('content-length') || '0');
+      return {
+        exists: headerLen > 0,
+        sizeBytes: headerLen,
+        mimeType: headRes.headers.get('content-type') || undefined,
+        etag: headRes.headers.get('etag') || undefined,
+      };
+    }
+
+    const localPath = resolveContainedAssetPath(this.localAssetsDir, params.storedFileName);
+    if (!localPath || !fs.existsSync(localPath)) {
+      return { exists: false, sizeBytes: 0 };
+    }
+    const stat = fs.statSync(localPath);
+    return {
+      exists: stat.isFile() && stat.size > 0,
+      sizeBytes: stat.size,
+    };
+  }
+
+  async createSignedDownloadUrl(params: {
+    provider?: StoreStorageProviderId;
+    storageKey?: string;
+    storedFileName: string;
+    expiresSeconds?: number;
+    downloadFileName?: string;
+  }): Promise<SignedDownloadResult | null> {
+    const provider = params.provider || this.getStatus().provider;
+    if (provider !== 'supabase') {
+      return null;
+    }
+
+    const supa = getSupabaseConfig(this.env);
+    if (!supa.ready) {
+      throw new Error(`Supabase Storage is not configured: missing ${supa.missing.join(', ')}`);
+    }
+
+    const key = params.storageKey || params.storedFileName;
+    const expiresInSeconds = Math.max(30, Math.min(300, Math.round(params.expiresSeconds ?? 120)));
+    const signUrl = `${supa.url}/storage/v1/object/sign/${encodeRfc3986Path(
+      supa.bucket
+    )}/${encodeRfc3986Path(key)}`;
+
+    const res = await fetch(signUrl, {
+      method: 'POST',
+      headers: {
+        ...buildSupabaseAuthHeaders(supa.serviceRoleKey),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ expiresIn: expiresInSeconds }),
+    });
+    if (!res.ok) {
+      return null;
+    }
+
+    const payload = (await res.json().catch(() => ({}))) as { signedURL?: string; signedUrl?: string };
+    const rawPath = payload.signedURL || payload.signedUrl;
+    if (!rawPath) {
+      return null;
+    }
+
+    let resolvedUrl = rawPath.startsWith('http')
+      ? rawPath
+      : `${supa.url}/storage/v1${rawPath.startsWith('/') ? '' : '/'}${rawPath}`;
+
+    if (params.downloadFileName) {
+      const sep = resolvedUrl.includes('?') ? '&' : '?';
+      resolvedUrl = `${resolvedUrl}${sep}download=${encodeURIComponent(params.downloadFileName)}`;
+    }
+
+    return {
+      signedUrl: resolvedUrl,
+      expiresInSeconds,
+    };
+  }
+
+  async getObjectBuffer(params: {
+    provider?: StoreStorageProviderId;
+    storageKey?: string;
+    storedFileName: string;
+  }): Promise<{ buffer: Buffer; mimeType?: string } | null> {
+    const provider = params.provider || this.getStatus().provider;
+    const key = params.storageKey || params.storedFileName;
+
+    if (provider === 'supabase') {
+      const supa = getSupabaseConfig(this.env);
+      if (!supa.ready) return null;
+
+      const getUrl = `${supa.url}/storage/v1/object/authenticated/${encodeRfc3986Path(
+        supa.bucket
+      )}/${encodeRfc3986Path(key)}`;
+      const res = await fetch(getUrl, {
+        method: 'GET',
+        headers: buildSupabaseAuthHeaders(supa.serviceRoleKey),
+      });
+      if (!res.ok) return null;
+      const arr = await res.arrayBuffer();
+      return {
+        buffer: Buffer.from(arr),
+        mimeType: res.headers.get('content-type') || undefined,
+      };
+    }
+
+    const localPath = resolveContainedAssetPath(this.localAssetsDir, params.storedFileName);
+    if (!localPath || !fs.existsSync(localPath)) {
+      return null;
+    }
+    return {
+      buffer: fs.readFileSync(localPath),
+    };
+  }
+
+  async deleteObject(params: {
+    provider?: StoreStorageProviderId;
+    storageKey?: string;
+    storedFileName: string;
+  }): Promise<boolean> {
+    const provider = params.provider || this.getStatus().provider;
+    const key = params.storageKey || params.storedFileName;
+
+    if (provider === 'supabase') {
+      try {
+        const supa = getSupabaseConfig(this.env);
+        if (!supa.ready) return false;
+
+        const delUrl = `${supa.url}/storage/v1/object/${encodeRfc3986Path(
+          supa.bucket
+        )}/${encodeRfc3986Path(key)}`;
+        const res = await fetch(delUrl, {
+          method: 'DELETE',
+          headers: buildSupabaseAuthHeaders(supa.serviceRoleKey),
+        });
+        return res.ok || res.status === 404;
+      } catch {
+        return false;
+      }
+    }
+
+    const localPath = resolveContainedAssetPath(this.localAssetsDir, params.storedFileName);
+    if (localPath && fs.existsSync(localPath)) {
+      fs.unlinkSync(localPath);
+      return true;
+    }
+    return false;
+  }
+}

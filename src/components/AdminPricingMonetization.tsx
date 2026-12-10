@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
 import {
   BarChart3,
@@ -25,6 +25,9 @@ import {
   Upload,
   FileText,
   BookOpen,
+  HardDrive,
+  RotateCcw,
+  X,
 } from 'lucide-react';
 import {
   DigitalProductFormat,
@@ -32,28 +35,52 @@ import {
   PaidProduct,
   ProductCatalogScope,
   ProductFaqItem,
+  ProductStatus,
   PurchaseRecord,
   UserProfile,
 } from '../types';
 import { dataService } from '../services/dataService';
 import {
+  ProductFieldValidationErrors,
   STORE_CATEGORY_SECTIONS,
+  applyProductStatusFlags,
   computeDiscountPercentage,
   computeMonetizationAnalytics,
   computeSellingPriceFromFixedDiscount,
   computeSellingPriceFromPercent,
+  deriveProductStatus,
   formatCurrency,
   getOfferStatus,
   isProductAvailableForPurchase,
   isStoreProduct,
   validateOfferDraft,
-  validateProductDraft,
+  validateProductDraftFields,
 } from '../utils/pricingUtils';
+import {
+  STORE_ASSET_LIMITS_BYTES,
+  formatFileSizeBytes,
+  validateClientStoreFile,
+} from '../utils/storeUploadValidation';
+import { StoreProductCover } from './StoreProductCover';
 import { exportToCsv } from '../utils/adminUtils';
 import { useAuth } from '../contexts/AuthContext';
 import { AnimatedCounter, VIRINTERN_EASE } from './MotionPrimitives';
 
 type MonetizationSection = 'analytics' | 'products' | 'offers' | 'purchases';
+type AssetUploadKind = 'cover' | 'preview' | 'deliverable';
+
+interface AssetUploadTracker {
+  status: 'idle' | 'uploading' | 'ready' | 'failed';
+  progress: number;
+  error?: string;
+  lastFile?: File;
+}
+
+const DEFAULT_UPLOAD_TRACKERS: Record<AssetUploadKind, AssetUploadTracker> = {
+  cover: { status: 'idle', progress: 0 },
+  preview: { status: 'idle', progress: 0 },
+  deliverable: { status: 'idle', progress: 0 },
+};
 
 interface AdminPricingMonetizationProps {
   users: UserProfile[];
@@ -74,11 +101,14 @@ const ALL_CATEGORIES = Array.from(
 
 const STORE_FORMATS: Array<{ value: DigitalProductFormat; label: string }> = [
   { value: 'ebook', label: 'Ebook' },
+  { value: 'pdf', label: 'PDF Resource' },
+  { value: 'notes', label: 'Notes & Cheat Sheets' },
+  { value: 'template', label: 'Templates' },
   { value: 'guide', label: 'Interview / Study Guide' },
   { value: 'prep_kit', label: 'Preparation Kit' },
   { value: 'bundle', label: 'Digital Bundle' },
-  { value: 'template', label: 'Career Templates' },
   { value: 'course_material', label: 'Course Material' },
+  { value: 'other', label: 'Other Digital Resource' },
 ];
 
 const emptyProductDraft = (
@@ -93,6 +123,9 @@ const emptyProductDraft = (
   category: scope === 'store' ? 'Interview Preparation' : 'Career Kit',
   catalogScope: scope,
   productType: scope === 'store' ? 'ebook' : 'bundle',
+  status: scope === 'store' ? 'draft' : 'published',
+  version: '1.0',
+  uploadStatus: 'none',
   thumbnailUrl: '',
   originalPrice: scope === 'store' ? 699 : 999,
   sellingPrice: scope === 'store' ? 249 : 199,
@@ -111,12 +144,13 @@ const emptyProductDraft = (
   previewFileName: '',
   digitalFileId: '',
   digitalFileName: '',
+  digitalFileSizeBytes: undefined,
   digitalFormat: scope === 'store' ? 'PDF • Digital Ebook' : '',
   pageCount: scope === 'store' ? 120 : undefined,
   accessDuration: 'Lifetime',
   currency: 'INR',
-  isActive: true,
-  isVisible: true,
+  isActive: scope !== 'store',
+  isVisible: scope !== 'store',
   isFeatured: false,
   isBestSeller: false,
   isNewArrival: scope === 'store',
@@ -172,6 +206,19 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
     mode: 'sandbox',
   });
 
+  const [storageStatus, setStorageStatus] = useState<{
+    provider: string;
+    configured: boolean;
+    persistent: boolean;
+    directUploadSupported: boolean;
+    isServerless: boolean;
+    maxUploadBytes: number;
+    bucketName?: string;
+    summary: string;
+    warning?: string;
+    missingVars: string[];
+  } | null>(null);
+
   const [toast, setToast] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
 
@@ -179,17 +226,20 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
   const [productSearch, setProductSearch] = useState('');
   const [productCategoryFilter, setProductCategoryFilter] = useState('All');
   const [productScopeFilter, setProductScopeFilter] = useState<'all' | 'store' | 'career_kit'>('all');
+  const [productStatusFilter, setProductStatusFilter] = useState<'all' | ProductStatus>('all');
   const [editingProduct, setEditingProduct] = useState<PaidProduct | null>(null);
+  const [previewProduct, setPreviewProduct] = useState<PaidProduct | null>(null);
+  const [productFieldErrors, setProductFieldErrors] = useState<ProductFieldValidationErrors>({});
   const [isNewProduct, setIsNewProduct] = useState(false);
+  const [originalPriceOptionalBlank, setOriginalPriceOptionalBlank] = useState(false);
   const [newFeatureText, setNewFeatureText] = useState('');
   const [newLearnText, setNewLearnText] = useState('');
   const [newChapterText, setNewChapterText] = useState('');
   const [newAudienceText, setNewAudienceText] = useState('');
   const [newFaqQuestion, setNewFaqQuestion] = useState('');
   const [newFaqAnswer, setNewFaqAnswer] = useState('');
-  const [uploadingAssetKind, setUploadingAssetKind] = useState<
-    'cover' | 'preview' | 'deliverable' | null
-  >(null);
+  const [uploadStates, setUploadStates] = useState<Record<AssetUploadKind, AssetUploadTracker>>(DEFAULT_UPLOAD_TRACKERS);
+  const uploadControllersRef = useRef<Partial<Record<AssetUploadKind, AbortController>>>({});
   const [fixedDiscountInput, setFixedDiscountInput] = useState<number>(0);
 
   // Quick price editor modal
@@ -230,6 +280,7 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
     const unsubOffers = dataService.subscribeOffers(setOffers, true);
     const unsubPurchases = dataService.subscribePurchases(setPurchases, 'all');
     dataService.getGatewayStatus().then(setGatewayStatus).catch(() => {});
+    dataService.getStoreStorageStatus().then(setStorageStatus).catch(() => {});
 
     return () => {
       unsubProd();
@@ -242,13 +293,23 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
     setToast({ type, text });
     setTimeout(() => {
       setToast((prev) => (prev?.text === text ? null : prev));
-    }, 5000);
+    }, 6000);
   };
 
   const analytics = useMemo(
     () => computeMonetizationAnalytics(products, offers, purchases),
     [products, offers, purchases]
   );
+
+  const purchaseCountByProductId = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const p of purchases) {
+      if (p.status === 'successful') {
+        counts.set(p.productId, (counts.get(p.productId) || 0) + 1);
+      }
+    }
+    return counts;
+  }, [purchases]);
 
   const filteredProducts = useMemo(() => {
     const q = productSearch.trim().toLowerCase();
@@ -259,16 +320,20 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
         if (productScopeFilter === 'career_kit') return !isStoreProduct(p);
         return true;
       })
+      .filter((p) =>
+        productStatusFilter === 'all' ? true : deriveProductStatus(p) === productStatusFilter
+      )
       .filter((p) => (productCategoryFilter === 'All' ? true : p.category === productCategoryFilter))
       .filter(
         (p) =>
           !q ||
           p.name.toLowerCase().includes(q) ||
           p.id.toLowerCase().includes(q) ||
-          p.category.toLowerCase().includes(q)
+          p.category.toLowerCase().includes(q) ||
+          (p.digitalFileName || '').toLowerCase().includes(q)
       )
       .sort((a, b) => (a.displayOrder ?? 999) - (b.displayOrder ?? 999));
-  }, [products, productSearch, productCategoryFilter, productScopeFilter]);
+  }, [products, productSearch, productCategoryFilter, productScopeFilter, productStatusFilter]);
 
   const filteredOffers = useMemo(() => {
     const q = offerSearch.trim().toLowerCase();
@@ -297,7 +362,6 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
       );
   }, [purchases, purchaseSearch, purchaseStatusFilter]);
 
-  // Handlers — Products
   const resetEditorSubInputs = () => {
     setNewFeatureText('');
     setNewLearnText('');
@@ -305,20 +369,39 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
     setNewAudienceText('');
     setNewFaqQuestion('');
     setNewFaqAnswer('');
+    setProductFieldErrors({});
+  };
+
+  const abortActiveUploads = () => {
+    Object.values(uploadControllersRef.current).forEach((ctrl) => {
+      try {
+        ctrl?.abort();
+      } catch {}
+    });
+    uploadControllersRef.current = {};
+    setUploadStates(DEFAULT_UPLOAD_TRACKERS);
   };
 
   const openNewProduct = (scope: ProductCatalogScope = 'career_kit') => {
+    abortActiveUploads();
     const draft = emptyProductDraft(products.length + 1, scope);
     setFixedDiscountInput(Math.max(0, draft.originalPrice - draft.sellingPrice));
+    setOriginalPriceOptionalBlank(false);
     setIsNewProduct(true);
     setEditingProduct(draft);
     resetEditorSubInputs();
   };
 
   const openEditProduct = (prod: PaidProduct) => {
+    abortActiveUploads();
+    const derived = deriveProductStatus(prod);
     setIsNewProduct(false);
+    setOriginalPriceOptionalBlank(prod.originalPrice === prod.sellingPrice);
     setEditingProduct({
       ...prod,
+      status: derived,
+      version: prod.version || '1.0',
+      uploadStatus: prod.digitalFileId ? prod.uploadStatus || 'ready' : prod.uploadStatus || 'none',
       catalogScope: prod.catalogScope || (isStoreProduct(prod) ? 'store' : 'career_kit'),
       features: [...(prod.features || [])],
       whatYouWillLearn: [...(prod.whatYouWillLearn || [])],
@@ -326,30 +409,78 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
       whoShouldBuy: [...(prod.whoShouldBuy || [])],
       faq: [...(prod.faq || [])],
     });
+    setUploadStates({
+      cover: { status: prod.thumbnailUrl ? 'ready' : 'idle', progress: prod.thumbnailUrl ? 100 : 0 },
+      preview: { status: prod.previewFileUrl ? 'ready' : 'idle', progress: prod.previewFileUrl ? 100 : 0 },
+      deliverable: {
+        status: prod.digitalFileId ? (prod.uploadStatus === 'failed' ? 'failed' : 'ready') : 'idle',
+        progress: prod.digitalFileId ? 100 : 0,
+      },
+    });
     setFixedDiscountInput(Math.max(0, prod.originalPrice - prod.sellingPrice));
     resetEditorSubInputs();
   };
 
   const handleUploadStoreAsset = async (
     file: File | undefined,
-    kind: 'cover' | 'preview' | 'deliverable'
+    kind: AssetUploadKind
   ) => {
     if (!file || !editingProduct) return;
-    setUploadingAssetKind(kind);
+
+    // Prevent duplicate concurrent uploads for the same kind
+    if (uploadStates[kind].status === 'uploading') {
+      showNotice('error', `A ${kind} upload is already in progress. Wait or cancel before starting another.`);
+      return;
+    }
+
+    const precheck = validateClientStoreFile(file, kind);
+    if (precheck.ok === false) {
+      setUploadStates((prev) => ({
+        ...prev,
+        [kind]: { status: 'failed', progress: 0, error: precheck.error, lastFile: file },
+      }));
+      if (kind === 'deliverable') {
+        setEditingProduct((prev) =>
+          prev ? { ...prev, uploadStatus: 'failed', uploadErrorMessage: precheck.error } : prev
+        );
+      }
+      showNotice('error', precheck.error);
+      return;
+    }
+
+    const controller = new AbortController();
+    uploadControllersRef.current[kind] = controller;
+
+    setUploadStates((prev) => ({
+      ...prev,
+      [kind]: { status: 'uploading', progress: 3, lastFile: file },
+    }));
+    if (kind === 'deliverable') {
+      setEditingProduct((prev) =>
+        prev ? { ...prev, uploadStatus: 'uploading', uploadErrorMessage: undefined } : prev
+      );
+      setProductFieldErrors((prev) => ({ ...prev, digitalFileId: undefined }));
+    }
+
     try {
-      const base64Data = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result || ''));
-        reader.onerror = () => reject(new Error('Failed to read selected file.'));
-        reader.readAsDataURL(file);
-      });
       const res = await dataService.uploadStoreAsset({
         kind,
-        fileName: file.name,
-        mimeType: file.type || 'application/octet-stream',
-        base64Data,
+        file,
         productId: editingProduct.id || undefined,
+        signal: controller.signal,
+        onProgress: (pct) => {
+          setUploadStates((prev) => ({
+            ...prev,
+            [kind]: { ...prev[kind], status: 'uploading', progress: pct },
+          }));
+        },
       });
+
+      setUploadStates((prev) => ({
+        ...prev,
+        [kind]: { status: 'ready', progress: 100, lastFile: file },
+      }));
+
       setEditingProduct((prev) => {
         if (!prev) return prev;
         if (kind === 'cover' && res.publicUrl) {
@@ -368,26 +499,82 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
             digitalFileId: res.assetId,
             digitalFileName: res.fileName,
             digitalFileSizeBytes: res.sizeBytes,
+            digitalFileSha256: res.sha256,
+            storageProvider: res.storageProvider,
+            uploadStatus: 'ready',
+            uploadErrorMessage: undefined,
           };
         }
         return prev;
       });
+
       showNotice(
         'success',
         kind === 'deliverable'
-          ? `Attached protected deliverable "${res.fileName}" (${Math.max(1, Math.round(res.sizeBytes / 1024))} KB).`
-          : `Uploaded ${kind} file "${res.fileName}".`
+          ? `Verified protected deliverable "${res.fileName}" (${formatFileSizeBytes(res.sizeBytes)}) in ${res.storageProvider || 'storage'}.`
+          : `Uploaded & verified ${kind} "${res.fileName}" (${formatFileSizeBytes(res.sizeBytes)}).`
       );
     } catch (err: any) {
-      showNotice('error', err?.message || `Failed to upload ${kind} file.`);
+      const isCancelled = err?.name === 'AbortError';
+      const errMsg = isCancelled
+        ? 'Upload cancelled.'
+        : err?.message || `Failed to upload ${kind} file.`;
+      setUploadStates((prev) => ({
+        ...prev,
+        [kind]: {
+          status: isCancelled ? 'idle' : 'failed',
+          progress: 0,
+          error: isCancelled ? undefined : errMsg,
+          lastFile: file,
+        },
+      }));
+      if (kind === 'deliverable' && !isCancelled) {
+        setEditingProduct((prev) =>
+          prev ? { ...prev, uploadStatus: 'failed', uploadErrorMessage: errMsg } : prev
+        );
+      }
+      showNotice('error', errMsg);
     } finally {
-      setUploadingAssetKind(null);
+      delete uploadControllersRef.current[kind];
     }
   };
 
-  const handleSaveProduct = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleCancelUpload = (kind: AssetUploadKind) => {
+    const ctrl = uploadControllersRef.current[kind];
+    if (ctrl) {
+      ctrl.abort();
+    }
+  };
+
+  const handleClearUploadedAsset = (kind: AssetUploadKind) => {
     if (!editingProduct) return;
+    if (kind === 'cover') {
+      setEditingProduct({ ...editingProduct, thumbnailUrl: '' });
+    } else if (kind === 'preview') {
+      setEditingProduct({ ...editingProduct, previewFileUrl: '', previewFileName: '' });
+    } else {
+      setEditingProduct({
+        ...editingProduct,
+        digitalFileId: '',
+        digitalFileName: '',
+        digitalFileSizeBytes: undefined,
+        digitalFileSha256: undefined,
+        uploadStatus: 'none',
+        uploadErrorMessage: undefined,
+      });
+    }
+    setUploadStates((prev) => ({ ...prev, [kind]: { status: 'idle', progress: 0 } }));
+  };
+
+  const saveProductWithStatus = async (overrideStatus?: ProductStatus) => {
+    if (!editingProduct) return;
+    const targetStatus = overrideStatus || deriveProductStatus(editingProduct);
+    const statusFlags = applyProductStatusFlags(targetStatus);
+    const sell = Math.max(0, Number(editingProduct.sellingPrice) || 0);
+    const orig = originalPriceOptionalBlank
+      ? sell
+      : Math.max(0, Number(editingProduct.originalPrice) || sell);
+
     const finalId =
       editingProduct.id.trim() ||
       editingProduct.name
@@ -400,29 +587,49 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
     const candidate: PaidProduct = {
       ...editingProduct,
       id: finalId,
-      discountPercentage: computeDiscountPercentage(
-        editingProduct.originalPrice,
-        editingProduct.sellingPrice
-      ),
-      discountAmount: Math.max(0, editingProduct.originalPrice - editingProduct.sellingPrice),
+      status: statusFlags.status,
+      isActive: statusFlags.isActive,
+      isVisible: statusFlags.isVisible,
+      version: (editingProduct.version || '1.0').trim(),
+      originalPrice: orig,
+      sellingPrice: sell,
+      discountPercentage: computeDiscountPercentage(orig, sell),
+      discountAmount: Math.max(0, orig - sell),
     };
 
-    const validationErr = validateProductDraft(candidate);
-    if (validationErr) {
-      showNotice('error', validationErr);
+    const errors = validateProductDraftFields(candidate);
+    setProductFieldErrors(errors);
+    const firstErr = Object.values(errors).find(Boolean);
+    if (firstErr) {
+      showNotice('error', firstErr);
       return;
     }
 
     setBusyId(candidate.id);
     try {
       await dataService.savePaidProduct(candidate);
-      showNotice('success', `Saved "${candidate.name}" (${formatCurrency(candidate.sellingPrice, candidate.currency)}).`);
+      const label =
+        targetStatus === 'draft'
+          ? 'Saved draft'
+          : targetStatus === 'published'
+          ? 'Published'
+          : 'Saved unpublished';
+      showNotice(
+        'success',
+        `${label} "${candidate.name}" (${formatCurrency(candidate.sellingPrice, candidate.currency)}).`
+      );
       setEditingProduct(null);
+      setProductFieldErrors({});
     } catch (err: any) {
       showNotice('error', err?.message || 'Failed to save paid product.');
     } finally {
       setBusyId(null);
     }
+  };
+
+  const handleSaveProduct = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await saveProductWithStatus();
   };
 
   const handleQuickAdjustPrice = async (prod: PaidProduct, delta: number) => {
@@ -466,11 +673,35 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
     }
   };
 
+  const handleSetProductStatus = async (prod: PaidProduct, nextStatus: ProductStatus) => {
+    const statusFlags = applyProductStatusFlags(nextStatus);
+    const nextCandidate: PaidProduct = {
+      ...prod,
+      ...statusFlags,
+    };
+    const errors = validateProductDraftFields(nextCandidate);
+    const firstErr = Object.values(errors).find(Boolean);
+    if (firstErr) {
+      showNotice('error', firstErr);
+      return;
+    }
+    setBusyId(prod.id);
+    try {
+      await dataService.savePaidProduct(nextCandidate);
+      showNotice(
+        'success',
+        `"${prod.name}" status changed to ${nextStatus.toUpperCase()}.`
+      );
+    } catch (err: any) {
+      showNotice('error', err?.message || 'Could not update product status.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const handleToggleProductField = async (
     prod: PaidProduct,
     field:
-      | 'isActive'
-      | 'isVisible'
       | 'isFeatured'
       | 'isBestSeller'
       | 'isNewArrival'
@@ -484,7 +715,7 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
         [field]: !prod[field],
       });
     } catch (err: any) {
-      showNotice('error', err?.message || 'Could not update product status.');
+      showNotice('error', err?.message || 'Could not update product flag.');
     } finally {
       setBusyId(null);
     }
@@ -1037,8 +1268,43 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                 </div>
               </div>
 
+              {/* Storage Infrastructure Status Banner */}
+              {storageStatus && (
+                <div
+                  className={`rounded-xl border p-3.5 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
+                    storageStatus.configured && storageStatus.persistent
+                      ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
+                      : 'bg-amber-50 border-amber-300 text-amber-900'
+                  }`}
+                >
+                  <div className="flex items-start gap-2.5">
+                    <HardDrive className="w-4 h-4 shrink-0 mt-0.5" />
+                    <div>
+                      <p className="font-bold">File Storage: {storageStatus.summary}</p>
+                      {storageStatus.warning ? (
+                        <p className="text-[11px] mt-0.5">{storageStatus.warning}</p>
+                      ) : (
+                        <p className="text-[11px] opacity-85 mt-0.5">
+                          Max sizes: {formatFileSizeBytes(STORE_ASSET_LIMITS_BYTES.cover)} cover ·{' '}
+                          {formatFileSizeBytes(STORE_ASSET_LIMITS_BYTES.preview)} preview ·{' '}
+                          {formatFileSizeBytes(STORE_ASSET_LIMITS_BYTES.deliverable)} product file. Post-upload verification enabled.
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => dataService.getStoreStorageStatus().then(setStorageStatus).catch(() => {})}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/80 border border-current/20 text-[11px] font-semibold cursor-pointer self-start"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    Recheck
+                  </button>
+                </div>
+              )}
+
               <div className="flex flex-wrap items-center justify-between gap-2.5">
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
                   {(
                     [
                       ['all', 'All Products'],
@@ -1059,6 +1325,28 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                       {label}
                     </button>
                   ))}
+                  <span className="text-slate-300 mx-1">|</span>
+                  {(
+                    [
+                      ['all', 'All Statuses'],
+                      ['published', 'Published'],
+                      ['draft', 'Drafts'],
+                      ['unpublished', 'Unpublished'],
+                    ] as const
+                  ).map(([stKey, label]) => (
+                    <button
+                      key={stKey}
+                      type="button"
+                      onClick={() => setProductStatusFilter(stKey)}
+                      className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold cursor-pointer ${
+                        productStatusFilter === stKey
+                          ? 'bg-[#0A66C2] text-white'
+                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2.5 flex-1 justify-end">
@@ -1068,7 +1356,7 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                       type="text"
                       value={productSearch}
                       onChange={(e) => setProductSearch(e.target.value)}
-                      placeholder="Search products by name, ID, or category..."
+                      placeholder="Search by title, ID, category, or file..."
                       className="w-full pl-9 pr-3 py-2 rounded-lg border border-[#E0DFDC] text-xs focus:outline-none focus:border-[#0A66C2]"
                     />
                   </div>
@@ -1097,6 +1385,23 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                     const liveAvailable = isProductAvailableForPurchase(prod);
                     const isBusy = busyId === prod.id;
                     const inStore = isStoreProduct(prod);
+                    const statusVal = deriveProductStatus(prod);
+                    const soldCount = purchaseCountByProductId.get(prod.id) || 0;
+                    const uploadBadge = prod.digitalFileId
+                      ? prod.uploadStatus === 'failed'
+                        ? { text: 'File Verification Failed', cls: 'bg-red-50 text-red-700' }
+                        : {
+                            text: `File Ready: ${prod.digitalFileName || 'Verified'}${
+                              prod.digitalFileSizeBytes
+                                ? ` (${formatFileSizeBytes(prod.digitalFileSizeBytes)})`
+                                : ''
+                            }`,
+                            cls: 'bg-emerald-50 text-emerald-700',
+                          }
+                      : inStore
+                      ? { text: 'No File Attached (Draft Only)', cls: 'bg-amber-50 text-amber-800' }
+                      : null;
+
                     return (
                       <div
                         key={prod.id}
@@ -1123,6 +1428,17 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                                 <h3 className="text-sm font-bold text-[#191919]">{prod.name}</h3>
                                 <span
                                   className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded ${
+                                    statusVal === 'published'
+                                      ? 'bg-emerald-100 text-[#057642]'
+                                      : statusVal === 'draft'
+                                      ? 'bg-amber-100 text-amber-800'
+                                      : 'bg-slate-200 text-slate-700'
+                                  }`}
+                                >
+                                  {statusVal}
+                                </span>
+                                <span
+                                  className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded ${
                                     inStore
                                       ? 'bg-sky-50 text-[#0A66C2] border border-sky-200'
                                       : 'bg-slate-100 text-slate-700'
@@ -1133,26 +1449,35 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                                 <span className="text-[11px] font-semibold text-[#0A66C2]">
                                   {prod.category}
                                 </span>
+                                {prod.version && (
+                                  <span className="text-[10px] font-mono font-semibold text-slate-600 bg-slate-100 px-1.5 py-0.5 rounded">
+                                    v{prod.version}
+                                  </span>
+                                )}
                                 {prod.badgeLabel && (
                                   <span className="text-[11px] font-semibold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded">
                                     {prod.badgeLabel}
                                   </span>
                                 )}
-                                {prod.digitalFileName && (
-                                  <span className="text-[10px] font-semibold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded">
-                                    File: {prod.digitalFileName}
+                                {uploadBadge && (
+                                  <span className={`text-[10px] font-semibold px-2 py-0.5 rounded ${uploadBadge.cls}`}>
+                                    {uploadBadge.text}
                                   </span>
                                 )}
                               </div>
                               <p className="text-xs text-[#666666] mt-0.5">{prod.description}</p>
                               <div className="flex flex-wrap items-center gap-3 mt-1.5 text-[11px] text-[#666666]">
                                 <span>ID: <code className="font-mono">{prod.id}</code></span>
+                                <span className="font-semibold text-[#191919] tabular-nums">
+                                  Purchases: {soldCount}
+                                </span>
                                 <span>Access: {prod.accessDuration}</span>
-                                <span>{prod.features?.length || 0} included items</span>
-                                {prod.offerExpiryDate && (
-                                  <span>
-                                    Window: {prod.offerStartDate || 'Now'} to {prod.offerExpiryDate}
-                                  </span>
+                                <span>{prod.features?.length || 0} benefits</span>
+                                {prod.createdAt && (
+                                  <span>Created: {new Date(prod.createdAt).toLocaleDateString()}</span>
+                                )}
+                                {prod.updatedAt && (
+                                  <span>Updated: {new Date(prod.updatedAt).toLocaleDateString()}</span>
                                 )}
                               </div>
                             </div>
@@ -1213,35 +1538,37 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                         {/* Status Toggles & Action Row */}
                         <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs">
                           <div className="flex flex-wrap items-center gap-2">
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => handleToggleProductField(prod, 'isActive')}
-                              className={`px-2.5 py-1 rounded-md font-semibold cursor-pointer ${
-                                prod.isActive
-                                  ? 'bg-emerald-50 text-[#057642]'
-                                  : 'bg-slate-100 text-slate-600'
-                              }`}
-                            >
-                              {prod.isActive ? 'Active' : 'Inactive'}
-                            </button>
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => handleToggleProductField(prod, 'isVisible')}
-                              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md font-semibold cursor-pointer ${
-                                prod.isVisible
-                                  ? 'bg-blue-50 text-[#0A66C2]'
-                                  : 'bg-slate-100 text-slate-600'
-                              }`}
-                            >
-                              {prod.isVisible ? (
+                            {statusVal !== 'published' ? (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => handleSetProductStatus(prod, 'published')}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md font-semibold bg-[#057642] hover:bg-emerald-800 text-white cursor-pointer"
+                              >
                                 <Eye className="w-3.5 h-3.5" />
-                              ) : (
+                                Publish
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => handleSetProductStatus(prod, 'unpublished')}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md font-semibold bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 cursor-pointer"
+                              >
                                 <EyeOff className="w-3.5 h-3.5" />
-                              )}
-                              {prod.isVisible ? 'Visible' : 'Hidden'}
-                            </button>
+                                Unpublish
+                              </button>
+                            )}
+                            {statusVal !== 'draft' && (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => handleSetProductStatus(prod, 'draft')}
+                                className="px-2.5 py-1 rounded-md font-semibold bg-slate-100 hover:bg-slate-200 text-slate-700 cursor-pointer"
+                              >
+                                Move to Draft
+                              </button>
+                            )}
                             <button
                               type="button"
                               disabled={isBusy}
@@ -1278,19 +1605,7 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                             >
                               New Arrival
                             </button>
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => handleToggleProductField(prod, 'isRecommended')}
-                              className={`px-2.5 py-1 rounded-md font-semibold cursor-pointer ${
-                                prod.isRecommended
-                                  ? 'bg-emerald-50 text-[#057642]'
-                                  : 'bg-slate-50 text-slate-500 border border-[#E0DFDC]'
-                              }`}
-                            >
-                              Recommended
-                            </button>
-                            {!liveAvailable && prod.isActive && prod.isVisible && (
+                            {!liveAvailable && statusVal === 'published' && (
                               <span className="text-[11px] font-semibold text-amber-700">
                                 Offer window outside current date
                               </span>
@@ -1298,6 +1613,14 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                           </div>
 
                           <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setPreviewProduct(prod)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[#E0DFDC] font-semibold text-[#0A66C2] hover:bg-[#EEF3F8] cursor-pointer"
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                              Preview
+                            </button>
                             <button
                               type="button"
                               disabled={idx === 0 || isBusy}
@@ -1322,7 +1645,7 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                               className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[#E0DFDC] font-semibold text-[#191919] hover:bg-slate-50 cursor-pointer"
                             >
                               <Pencil className="w-3.5 h-3.5" />
-                              Edit
+                              Edit / Replace File
                             </button>
                             <button
                               type="button"
@@ -1773,10 +2096,18 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                   type="text"
                   required
                   value={editingProduct.name}
-                  onChange={(e) => setEditingProduct({ ...editingProduct, name: e.target.value })}
+                  onChange={(e) => {
+                    setEditingProduct({ ...editingProduct, name: e.target.value });
+                    setProductFieldErrors((prev) => ({ ...prev, name: undefined }));
+                  }}
                   placeholder="e.g., System Design Interview Mastery Playbook"
-                  className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC]"
+                  className={`w-full px-3 py-2 rounded-lg border ${
+                    productFieldErrors.name ? 'border-red-500 bg-red-50/40' : 'border-[#E0DFDC]'
+                  }`}
                 />
+                {productFieldErrors.name && (
+                  <p className="text-[11px] font-semibold text-red-600 mt-1">{productFieldErrors.name}</p>
+                )}
               </div>
               <div className="sm:col-span-2">
                 <label className="block font-semibold text-[#191919] mb-1">Subtitle (Shown on Store & PDP)</label>
@@ -1794,11 +2125,17 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                   type="text"
                   required
                   value={editingProduct.description}
-                  onChange={(e) =>
-                    setEditingProduct({ ...editingProduct, description: e.target.value })
-                  }
-                  className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC]"
+                  onChange={(e) => {
+                    setEditingProduct({ ...editingProduct, description: e.target.value });
+                    setProductFieldErrors((prev) => ({ ...prev, description: undefined }));
+                  }}
+                  className={`w-full px-3 py-2 rounded-lg border ${
+                    productFieldErrors.description ? 'border-red-500 bg-red-50/40' : 'border-[#E0DFDC]'
+                  }`}
                 />
+                {productFieldErrors.description && (
+                  <p className="text-[11px] font-semibold text-red-600 mt-1">{productFieldErrors.description}</p>
+                )}
               </div>
               <div className="sm:col-span-2">
                 <label className="block font-semibold text-[#191919] mb-1">Full Description & Overview</label>
@@ -1810,6 +2147,41 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                   }
                   className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC]"
                 />
+              </div>
+              <div>
+                <label className="block font-semibold text-[#191919] mb-1">Product Status</label>
+                <select
+                  value={deriveProductStatus(editingProduct)}
+                  onChange={(e) => {
+                    const nextStatus = e.target.value as ProductStatus;
+                    const flags = applyProductStatusFlags(nextStatus);
+                    setEditingProduct({ ...editingProduct, ...flags });
+                    setProductFieldErrors((prev) => ({ ...prev, digitalFileId: undefined }));
+                  }}
+                  className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC] bg-white font-semibold"
+                >
+                  <option value="draft">Draft (Hidden, incomplete uploads allowed)</option>
+                  <option value="published">Published (Live for students — verified file required)</option>
+                  <option value="unpublished">Unpublished (Hidden from catalog, buyers keep access)</option>
+                </select>
+              </div>
+              <div>
+                <label className="block font-semibold text-[#191919] mb-1">Product Version</label>
+                <input
+                  type="text"
+                  value={editingProduct.version || '1.0'}
+                  onChange={(e) => {
+                    setEditingProduct({ ...editingProduct, version: e.target.value });
+                    setProductFieldErrors((prev) => ({ ...prev, version: undefined }));
+                  }}
+                  placeholder="1.0"
+                  className={`w-full px-3 py-2 rounded-lg border font-mono ${
+                    productFieldErrors.version ? 'border-red-500 bg-red-50/40' : 'border-[#E0DFDC]'
+                  }`}
+                />
+                {productFieldErrors.version && (
+                  <p className="text-[11px] font-semibold text-red-600 mt-1">{productFieldErrors.version}</p>
+                )}
               </div>
               <div>
                 <label className="block font-semibold text-[#191919] mb-1">Format Label</label>
@@ -1855,14 +2227,25 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
               </div>
             </div>
 
-            {/* Store Media & Protected Digital File Uploads (Server-side without Firebase Storage) */}
-            <div className="rounded-xl border border-[#E0DFDC] bg-slate-50/70 p-4 space-y-3 text-xs">
-              <p className="font-bold text-[#191919]">
-                Cover Art, Preview Sample & Protected Digital Deliverable
-              </p>
+            {/* Store Media & Protected Digital File Uploads (XHR Progress + Verification) */}
+            <div className="rounded-xl border border-[#E0DFDC] bg-slate-50/70 p-4 space-y-3.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="font-bold text-[#191919]">
+                  Cover Art, Preview Sample & Protected Digital Deliverable
+                </p>
+                {editingProduct.storageProvider && (
+                  <span className="text-[11px] font-mono text-slate-600">
+                    Storage: {editingProduct.storageProvider}
+                  </span>
+                )}
+              </div>
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="space-y-1.5">
-                  <label className="block font-semibold text-[#191919]">Cover Image URL or Upload</label>
+                {/* COVER UPLOAD */}
+                <div className="space-y-1.5 rounded-lg border border-slate-200 bg-white p-3">
+                  <label className="block font-semibold text-[#191919]">
+                    Thumbnail / Cover Image (PNG/JPG/WEBP, max {formatFileSizeBytes(STORE_ASSET_LIMITS_BYTES.cover)})
+                  </label>
                   <input
                     type="text"
                     value={editingProduct.thumbnailUrl || ''}
@@ -1870,60 +2253,218 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                       setEditingProduct({ ...editingProduct, thumbnailUrl: e.target.value })
                     }
                     placeholder="/api/store/assets/public/... or https://..."
-                    className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC] bg-white"
+                    className="w-full px-3 py-1.5 rounded-lg border border-[#E0DFDC] bg-white"
                   />
-                  <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#E0DFDC] bg-white hover:bg-slate-50 font-semibold cursor-pointer">
-                    <Upload className="w-3.5 h-3.5 text-[#0A66C2]" />
-                    <span>{uploadingAssetKind === 'cover' ? 'Uploading...' : 'Upload Cover Image'}</span>
-                    <input
-                      type="file"
-                      accept="image/png,image/jpeg,image/webp"
-                      className="hidden"
-                      onChange={(e) => handleUploadStoreAsset(e.target.files?.[0], 'cover')}
-                    />
-                  </label>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#E0DFDC] bg-slate-50 hover:bg-slate-100 font-semibold ${
+                        uploadStates.cover.status === 'uploading' ? 'opacity-50 pointer-events-none' : 'cursor-pointer'
+                      }`}
+                    >
+                      <Upload className="w-3.5 h-3.5 text-[#0A66C2]" />
+                      <span>
+                        {uploadStates.cover.status === 'uploading'
+                          ? `Uploading ${uploadStates.cover.progress}%...`
+                          : editingProduct.thumbnailUrl
+                          ? 'Replace Cover'
+                          : 'Upload Cover Image'}
+                      </span>
+                      <input
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp"
+                        className="hidden"
+                        disabled={uploadStates.cover.status === 'uploading'}
+                        onChange={(e) => {
+                          handleUploadStoreAsset(e.target.files?.[0], 'cover');
+                          e.currentTarget.value = '';
+                        }}
+                      />
+                    </label>
+                    {uploadStates.cover.status === 'uploading' && (
+                      <button
+                        type="button"
+                        onClick={() => handleCancelUpload('cover')}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-red-200 text-red-700 font-semibold cursor-pointer"
+                      >
+                        <X className="w-3 h-3" />
+                        Cancel
+                      </button>
+                    )}
+                    {editingProduct.thumbnailUrl && uploadStates.cover.status !== 'uploading' && (
+                      <button
+                        type="button"
+                        onClick={() => handleClearUploadedAsset('cover')}
+                        className="text-[11px] font-semibold text-red-600 hover:underline cursor-pointer"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                  {uploadStates.cover.status === 'uploading' && (
+                    <div className="w-full h-1.5 rounded-full bg-slate-200 overflow-hidden">
+                      <div
+                        className="h-full bg-[#0A66C2] transition-all duration-150"
+                        style={{ width: `${uploadStates.cover.progress}%` }}
+                      />
+                    </div>
+                  )}
+                  {uploadStates.cover.status === 'failed' && uploadStates.cover.error && (
+                    <div className="p-2 rounded bg-red-50 border border-red-200 text-[11px] text-red-700 flex items-center justify-between gap-2">
+                      <span>{uploadStates.cover.error}</span>
+                      {uploadStates.cover.lastFile && (
+                        <button
+                          type="button"
+                          onClick={() => handleUploadStoreAsset(uploadStates.cover.lastFile, 'cover')}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-red-600 text-white font-semibold shrink-0 cursor-pointer"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          Retry
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
 
-                <div className="space-y-1.5">
+                {/* PROTECTED DELIVERABLE UPLOAD */}
+                <div
+                  className={`space-y-1.5 rounded-lg border p-3 bg-white ${
+                    productFieldErrors.digitalFileId || uploadStates.deliverable.status === 'failed'
+                      ? 'border-red-400'
+                      : 'border-slate-200'
+                  }`}
+                >
                   <label className="block font-semibold text-[#191919]">
-                    Protected Digital Deliverable (Authenticated Download Only)
+                    Product Deliverable File * (Authenticated Download Only, max{' '}
+                    {formatFileSizeBytes(STORE_ASSET_LIMITS_BYTES.deliverable)})
                   </label>
-                  <div className="px-3 py-2 rounded-lg border border-[#E0DFDC] bg-white text-[11px] text-slate-600 truncate">
-                    {editingProduct.digitalFileName
-                      ? `Attached: ${editingProduct.digitalFileName}`
-                      : 'No deliverable attached yet (clean HTML edition generated automatically if omitted)'}
-                  </div>
-                  <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-semibold cursor-pointer">
-                    <Upload className="w-3.5 h-3.5" />
-                    <span>
-                      {uploadingAssetKind === 'deliverable'
-                        ? 'Uploading Private File...'
-                        : 'Upload Protected PDF / ZIP / EPUB'}
+                  <div className="px-3 py-1.5 rounded-lg border border-[#E0DFDC] bg-slate-50 text-[11px] text-slate-700 flex items-center justify-between gap-2">
+                    <span className="truncate font-medium">
+                      {editingProduct.digitalFileName
+                        ? `${editingProduct.digitalFileName} (${formatFileSizeBytes(editingProduct.digitalFileSizeBytes)})`
+                        : 'No deliverable uploaded yet'}
                     </span>
-                    <input
-                      type="file"
-                      accept=".pdf,.zip,.epub,.docx,.md,.txt"
-                      className="hidden"
-                      onChange={(e) => handleUploadStoreAsset(e.target.files?.[0], 'deliverable')}
-                    />
-                  </label>
+                    {editingProduct.digitalFileId && editingProduct.uploadStatus === 'ready' && (
+                      <span className="text-[10px] font-bold uppercase text-emerald-700 shrink-0">
+                        Verified
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-semibold ${
+                        uploadStates.deliverable.status === 'uploading'
+                          ? 'opacity-50 pointer-events-none'
+                          : 'cursor-pointer'
+                      }`}
+                    >
+                      <Upload className="w-3.5 h-3.5" />
+                      <span>
+                        {uploadStates.deliverable.status === 'uploading'
+                          ? `Uploading ${uploadStates.deliverable.progress}%...`
+                          : editingProduct.digitalFileId
+                          ? 'Replace Product File'
+                          : 'Upload PDF / EPUB / ZIP / Notes'}
+                      </span>
+                      <input
+                        type="file"
+                        accept=".pdf,.zip,.epub,.docx,.pptx,.xlsx,.csv,.md,.txt,.png,.jpg,.jpeg,.webp"
+                        className="hidden"
+                        disabled={uploadStates.deliverable.status === 'uploading'}
+                        onChange={(e) => {
+                          handleUploadStoreAsset(e.target.files?.[0], 'deliverable');
+                          e.currentTarget.value = '';
+                        }}
+                      />
+                    </label>
+                    {uploadStates.deliverable.status === 'uploading' && (
+                      <button
+                        type="button"
+                        onClick={() => handleCancelUpload('deliverable')}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-red-200 text-red-700 font-semibold cursor-pointer"
+                      >
+                        <X className="w-3 h-3" />
+                        Cancel
+                      </button>
+                    )}
+                    {editingProduct.digitalFileId && uploadStates.deliverable.status !== 'uploading' && (
+                      <button
+                        type="button"
+                        onClick={() => handleClearUploadedAsset('deliverable')}
+                        className="text-[11px] font-semibold text-red-600 hover:underline cursor-pointer"
+                      >
+                        Remove File
+                      </button>
+                    )}
+                  </div>
+
+                  {uploadStates.deliverable.status === 'uploading' && (
+                    <div className="space-y-1">
+                      <div className="w-full h-2 rounded-full bg-slate-200 overflow-hidden">
+                        <div
+                          className="h-full bg-emerald-600 transition-all duration-150"
+                          style={{ width: `${uploadStates.deliverable.progress}%` }}
+                        />
+                      </div>
+                      <p className="text-[10px] text-slate-600 tabular-nums">
+                        {uploadStates.deliverable.progress >= 95
+                          ? 'Verifying uploaded file integrity on storage server...'
+                          : `Uploading encrypted asset (${uploadStates.deliverable.progress}%)`}
+                      </p>
+                    </div>
+                  )}
+
+                  {(uploadStates.deliverable.error || productFieldErrors.digitalFileId) && (
+                    <div className="p-2 rounded bg-red-50 border border-red-200 text-[11px] text-red-700 flex items-center justify-between gap-2">
+                      <span>{uploadStates.deliverable.error || productFieldErrors.digitalFileId}</span>
+                      {uploadStates.deliverable.lastFile && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleUploadStoreAsset(uploadStates.deliverable.lastFile, 'deliverable')
+                          }
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-red-600 text-white font-semibold shrink-0 cursor-pointer"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          Retry
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                <div className="space-y-1.5">
-                  <label className="block font-semibold text-[#191919]">Free Preview Sample File (Optional)</label>
-                  <div className="flex items-center gap-2">
-                    <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#E0DFDC] bg-white hover:bg-slate-50 font-semibold cursor-pointer">
+                {/* PREVIEW FILE UPLOAD */}
+                <div className="space-y-1.5 rounded-lg border border-slate-200 bg-white p-3">
+                  <label className="block font-semibold text-[#191919]">
+                    Free Preview File (Optional, max {formatFileSizeBytes(STORE_ASSET_LIMITS_BYTES.preview)})
+                  </label>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#E0DFDC] bg-slate-50 hover:bg-slate-100 font-semibold ${
+                        uploadStates.preview.status === 'uploading'
+                          ? 'opacity-50 pointer-events-none'
+                          : 'cursor-pointer'
+                      }`}
+                    >
                       <FileText className="w-3.5 h-3.5 text-indigo-600" />
                       <span>
-                        {uploadingAssetKind === 'preview' ? 'Uploading...' : 'Upload Sample File'}
+                        {uploadStates.preview.status === 'uploading'
+                          ? `Uploading ${uploadStates.preview.progress}%...`
+                          : editingProduct.previewFileName
+                          ? 'Replace Sample'
+                          : 'Upload Sample File'}
                       </span>
                       <input
                         type="file"
                         accept=".pdf,.txt,.md,image/png,image/jpeg,image/webp"
                         className="hidden"
-                        onChange={(e) => handleUploadStoreAsset(e.target.files?.[0], 'preview')}
+                        disabled={uploadStates.preview.status === 'uploading'}
+                        onChange={(e) => {
+                          handleUploadStoreAsset(e.target.files?.[0], 'preview');
+                          e.currentTarget.value = '';
+                        }}
                       />
                     </label>
                     {editingProduct.previewFileName && (
@@ -1931,14 +2472,35 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                         {editingProduct.previewFileName}
                       </span>
                     )}
+                    {editingProduct.previewFileUrl && (
+                      <button
+                        type="button"
+                        onClick={() => handleClearUploadedAsset('preview')}
+                        className="text-[11px] font-semibold text-red-600 hover:underline cursor-pointer"
+                      >
+                        Remove
+                      </button>
+                    )}
                   </div>
+                  {uploadStates.preview.status === 'uploading' && (
+                    <div className="w-full h-1.5 rounded-full bg-slate-200 overflow-hidden">
+                      <div
+                        className="h-full bg-indigo-600 transition-all duration-150"
+                        style={{ width: `${uploadStates.preview.progress}%` }}
+                      />
+                    </div>
+                  )}
+                  {uploadStates.preview.status === 'failed' && uploadStates.preview.error && (
+                    <p className="text-[11px] text-red-600 font-semibold">{uploadStates.preview.error}</p>
+                  )}
                 </div>
+
                 <div>
                   <label className="block font-semibold text-[#191919] mb-1">
                     Sample Excerpt Text (Shown in Preview Modal)
                   </label>
                   <textarea
-                    rows={2}
+                    rows={3}
                     value={editingProduct.previewSampleText || ''}
                     onChange={(e) =>
                       setEditingProduct({ ...editingProduct, previewSampleText: e.target.value })
@@ -1950,100 +2512,130 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
               </div>
             </div>
 
-            {/* Dynamic Pricing Block */}
-            <div className="rounded-xl border border-[#E0DFDC] bg-slate-50/70 p-4 grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
-              <div>
-                <label className="block font-semibold text-[#191919] mb-1">Currency</label>
-                <select
-                  value={editingProduct.currency}
-                  onChange={(e) => setEditingProduct({ ...editingProduct, currency: e.target.value })}
-                  className="w-full px-2.5 py-2 rounded-lg border border-[#E0DFDC] bg-white"
-                >
-                  <option value="INR">INR (₹)</option>
-                  <option value="USD">USD ($)</option>
-                </select>
+            {/* Dynamic Pricing Block (Optional Original Price) */}
+            <div className="rounded-xl border border-[#E0DFDC] bg-slate-50/70 p-4 space-y-2 text-xs">
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+                <div>
+                  <label className="block font-semibold text-[#191919] mb-1">Currency</label>
+                  <select
+                    value={editingProduct.currency}
+                    onChange={(e) => setEditingProduct({ ...editingProduct, currency: e.target.value })}
+                    className="w-full px-2.5 py-2 rounded-lg border border-[#E0DFDC] bg-white"
+                  >
+                    <option value="INR">INR (₹)</option>
+                    <option value="USD">USD ($)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-semibold text-[#191919] mb-1">
+                    Original Price <span className="text-slate-400 font-normal">(Optional)</span>
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    step="0.01"
+                    placeholder={String(editingProduct.sellingPrice)}
+                    value={originalPriceOptionalBlank ? '' : editingProduct.originalPrice}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      if (raw.trim() === '') {
+                        setOriginalPriceOptionalBlank(true);
+                        const sell = editingProduct.sellingPrice;
+                        setFixedDiscountInput(0);
+                        setEditingProduct({
+                          ...editingProduct,
+                          originalPrice: sell,
+                          discountPercentage: 0,
+                        });
+                        return;
+                      }
+                      setOriginalPriceOptionalBlank(false);
+                      const orig = Math.max(0, Number(raw) || 0);
+                      const sell = Math.min(orig, editingProduct.sellingPrice);
+                      setFixedDiscountInput(Math.max(0, orig - sell));
+                      setEditingProduct({
+                        ...editingProduct,
+                        originalPrice: orig,
+                        sellingPrice: sell,
+                        discountPercentage: computeDiscountPercentage(orig, sell),
+                      });
+                      setProductFieldErrors((prev) => ({ ...prev, originalPrice: undefined, sellingPrice: undefined }));
+                    }}
+                    className="w-full px-2.5 py-2 rounded-lg border border-[#E0DFDC] bg-white tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-[#191919] mb-1">Selling Price *</label>
+                  <input
+                    type="number"
+                    min={0}
+                    step="0.01"
+                    required
+                    value={editingProduct.sellingPrice}
+                    onChange={(e) => {
+                      const sell = Math.max(0, Number(e.target.value) || 0);
+                      const nextOrig = originalPriceOptionalBlank
+                        ? sell
+                        : Math.max(sell, editingProduct.originalPrice);
+                      setFixedDiscountInput(Math.max(0, nextOrig - sell));
+                      setEditingProduct({
+                        ...editingProduct,
+                        originalPrice: nextOrig,
+                        sellingPrice: sell,
+                        discountPercentage: computeDiscountPercentage(nextOrig, sell),
+                      });
+                      setProductFieldErrors((prev) => ({ ...prev, sellingPrice: undefined }));
+                    }}
+                    className={`w-full px-2.5 py-2 rounded-lg border bg-white tabular-nums ${
+                      productFieldErrors.sellingPrice ? 'border-red-500' : 'border-[#E0DFDC]'
+                    }`}
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-[#191919] mb-1">Discount %</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    value={editingProduct.discountPercentage}
+                    onChange={(e) => {
+                      const pct = Math.min(100, Math.max(0, Number(e.target.value) || 0));
+                      const sell = computeSellingPriceFromPercent(editingProduct.originalPrice, pct);
+                      setFixedDiscountInput(Math.max(0, editingProduct.originalPrice - sell));
+                      setEditingProduct({
+                        ...editingProduct,
+                        discountPercentage: pct,
+                        sellingPrice: sell,
+                      });
+                    }}
+                    className="w-full px-2.5 py-2 rounded-lg border border-[#E0DFDC] bg-white tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-[#191919] mb-1">Fixed Off</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={fixedDiscountInput}
+                    onChange={(e) => {
+                      const fixed = Math.max(0, Number(e.target.value) || 0);
+                      setFixedDiscountInput(fixed);
+                      const sell = computeSellingPriceFromFixedDiscount(editingProduct.originalPrice, fixed);
+                      setEditingProduct({
+                        ...editingProduct,
+                        sellingPrice: sell,
+                        discountPercentage: computeDiscountPercentage(editingProduct.originalPrice, sell),
+                      });
+                    }}
+                    className="w-full px-2.5 py-2 rounded-lg border border-[#E0DFDC] bg-white tabular-nums"
+                  />
+                </div>
               </div>
-              <div>
-                <label className="block font-semibold text-[#191919] mb-1">Original Price</label>
-                <input
-                  type="number"
-                  min={0}
-                  step="0.01"
-                  required
-                  value={editingProduct.originalPrice}
-                  onChange={(e) => {
-                    const orig = Math.max(0, Number(e.target.value) || 0);
-                    const sell = Math.min(orig, editingProduct.sellingPrice);
-                    setFixedDiscountInput(Math.max(0, orig - sell));
-                    setEditingProduct({
-                      ...editingProduct,
-                      originalPrice: orig,
-                      sellingPrice: sell,
-                      discountPercentage: computeDiscountPercentage(orig, sell),
-                    });
-                  }}
-                  className="w-full px-2.5 py-2 rounded-lg border border-[#E0DFDC] bg-white tabular-nums"
-                />
-              </div>
-              <div>
-                <label className="block font-semibold text-[#191919] mb-1">Selling Price</label>
-                <input
-                  type="number"
-                  min={0}
-                  step="0.01"
-                  required
-                  value={editingProduct.sellingPrice}
-                  onChange={(e) => {
-                    const sell = Math.max(0, Number(e.target.value) || 0);
-                    setFixedDiscountInput(Math.max(0, editingProduct.originalPrice - sell));
-                    setEditingProduct({
-                      ...editingProduct,
-                      sellingPrice: sell,
-                      discountPercentage: computeDiscountPercentage(editingProduct.originalPrice, sell),
-                    });
-                  }}
-                  className="w-full px-2.5 py-2 rounded-lg border border-[#E0DFDC] bg-white tabular-nums"
-                />
-              </div>
-              <div>
-                <label className="block font-semibold text-[#191919] mb-1">Discount %</label>
-                <input
-                  type="number"
-                  min={0}
-                  max={100}
-                  value={editingProduct.discountPercentage}
-                  onChange={(e) => {
-                    const pct = Math.min(100, Math.max(0, Number(e.target.value) || 0));
-                    const sell = computeSellingPriceFromPercent(editingProduct.originalPrice, pct);
-                    setFixedDiscountInput(Math.max(0, editingProduct.originalPrice - sell));
-                    setEditingProduct({
-                      ...editingProduct,
-                      discountPercentage: pct,
-                      sellingPrice: sell,
-                    });
-                  }}
-                  className="w-full px-2.5 py-2 rounded-lg border border-[#E0DFDC] bg-white tabular-nums"
-                />
-              </div>
-              <div>
-                <label className="block font-semibold text-[#191919] mb-1">Fixed Off</label>
-                <input
-                  type="number"
-                  min={0}
-                  value={fixedDiscountInput}
-                  onChange={(e) => {
-                    const fixed = Math.max(0, Number(e.target.value) || 0);
-                    setFixedDiscountInput(fixed);
-                    const sell = computeSellingPriceFromFixedDiscount(editingProduct.originalPrice, fixed);
-                    setEditingProduct({
-                      ...editingProduct,
-                      sellingPrice: sell,
-                      discountPercentage: computeDiscountPercentage(editingProduct.originalPrice, sell),
-                    });
-                  }}
-                  className="w-full px-2.5 py-2 rounded-lg border border-[#E0DFDC] bg-white tabular-nums"
-                />
-              </div>
+              {(productFieldErrors.originalPrice || productFieldErrors.sellingPrice) && (
+                <p className="text-[11px] font-semibold text-red-600">
+                  {productFieldErrors.originalPrice || productFieldErrors.sellingPrice}
+                </p>
+              )}
             </div>
 
             {/* Offer Dates, Order & Badges */}
@@ -2098,12 +2690,13 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                 />
               </div>
             </div>
+            {productFieldErrors.offerDates && (
+              <p className="text-[11px] font-semibold text-red-600">{productFieldErrors.offerDates}</p>
+            )}
 
             <div className="flex flex-wrap gap-4 text-xs">
               {(
                 [
-                  ['isActive', 'Active'],
-                  ['isVisible', 'Visible to Students'],
                   ['isFeatured', 'Featured'],
                   ['isBestSeller', 'Best Seller'],
                   ['isNewArrival', 'New Arrival'],
@@ -2400,21 +2993,51 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
               </div>
             </div>
 
-            <div className="flex justify-end gap-2 pt-3 border-t border-[#E0DFDC]">
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-[#E0DFDC]">
               <button
                 type="button"
-                onClick={() => setEditingProduct(null)}
-                className="px-4 py-2 rounded-lg border border-[#E0DFDC] text-xs font-semibold cursor-pointer"
+                onClick={() => setPreviewProduct(editingProduct)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#0A66C2] text-[#0A66C2] hover:bg-[#EEF3F8] text-xs font-semibold cursor-pointer"
               >
-                Cancel
+                <Eye className="w-3.5 h-3.5" />
+                Preview Before Publishing
               </button>
-              <button
-                type="submit"
-                disabled={busyId !== null}
-                className="px-5 py-2 rounded-lg bg-[#0A66C2] hover:bg-[#004182] text-white text-xs font-semibold cursor-pointer"
-              >
-                {busyId ? 'Saving...' : 'Save Product'}
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    abortActiveUploads();
+                    setEditingProduct(null);
+                  }}
+                  className="px-4 py-2 rounded-lg border border-[#E0DFDC] text-xs font-semibold cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={busyId !== null}
+                  onClick={() => saveProductWithStatus('draft')}
+                  className="px-4 py-2 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-900 text-xs font-semibold cursor-pointer"
+                >
+                  Save as Draft
+                </button>
+                <button
+                  type="submit"
+                  disabled={
+                    busyId !== null ||
+                    Object.values(uploadStates).some((u) => u.status === 'uploading')
+                  }
+                  className="px-5 py-2 rounded-lg bg-[#0A66C2] hover:bg-[#004182] disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+                >
+                  {busyId
+                    ? 'Saving...'
+                    : deriveProductStatus(editingProduct) === 'published'
+                    ? 'Save & Publish'
+                    : deriveProductStatus(editingProduct) === 'draft'
+                    ? 'Save Draft'
+                    : 'Save Unpublished'}
+                </button>
+              </div>
             </div>
           </form>
         </div>
@@ -2869,6 +3492,125 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
               >
                 Confirm Remove
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: ADMIN PRE-PUBLISH PRODUCT PREVIEW */}
+      {previewProduct && (
+        <div className="fixed inset-0 z-[60] bg-black/60 flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl border border-[#E0DFDC] max-w-3xl w-full max-h-[90vh] overflow-y-auto p-6 space-y-5 text-xs">
+            <div className="flex items-center justify-between border-b border-[#E0DFDC] pb-3">
+              <div>
+                <p className="text-[11px] font-bold uppercase tracking-wider text-[#0A66C2]">
+                  Storefront & Product Details Preview
+                </p>
+                <h3 className="text-base font-bold text-[#191919] mt-0.5">
+                  {previewProduct.name || 'Untitled Digital Product'}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPreviewProduct(null)}
+                className="px-3 py-1.5 rounded-lg border border-[#E0DFDC] font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                Close Preview
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-12 gap-5 items-start">
+              <div className="md:col-span-5 space-y-3">
+                <p className="text-[11px] font-bold uppercase text-slate-500">Store Card Appearance</p>
+                <div className="rounded-2xl border border-[#E0DFDC] overflow-hidden bg-white shadow-sm">
+                  <StoreProductCover
+                    product={previewProduct}
+                    size="md"
+                    className="!rounded-none !border-0"
+                  />
+                  <div className="p-4 space-y-2">
+                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className="font-bold text-[#0A66C2]">{previewProduct.category}</span>
+                      {previewProduct.version && (
+                        <span className="font-mono text-slate-500">v{previewProduct.version}</span>
+                      )}
+                    </div>
+                    <h4 className="text-sm font-bold text-[#191919]">
+                      {previewProduct.name || 'Untitled Digital Product'}
+                    </h4>
+                    <p className="text-slate-600 line-clamp-2">
+                      {previewProduct.description || 'Short description will appear here.'}
+                    </p>
+                    <div className="flex items-baseline gap-2 pt-1">
+                      {previewProduct.originalPrice > previewProduct.sellingPrice && (
+                        <span className="text-xs text-slate-400 line-through tabular-nums">
+                          {formatCurrency(previewProduct.originalPrice, previewProduct.currency)}
+                        </span>
+                      )}
+                      <span className="text-lg font-extrabold text-[#191919] tabular-nums">
+                        {formatCurrency(previewProduct.sellingPrice, previewProduct.currency)}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div className="md:col-span-7 space-y-4">
+                <p className="text-[11px] font-bold uppercase text-slate-500">Product Details View</p>
+                {previewProduct.subtitle && (
+                  <p className="text-sm font-semibold text-slate-700">{previewProduct.subtitle}</p>
+                )}
+                <p className="text-slate-700 whitespace-pre-line">
+                  {previewProduct.fullDetails || previewProduct.description || 'No overview entered yet.'}
+                </p>
+
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-1.5">
+                  <p className="font-bold text-[#191919]">Deliverable Verification Status</p>
+                  {previewProduct.digitalFileId ? (
+                    <p className="text-emerald-700 font-semibold">
+                      Attached & verified: {previewProduct.digitalFileName} (
+                      {formatFileSizeBytes(previewProduct.digitalFileSizeBytes)})
+                    </p>
+                  ) : (
+                    <p className="text-amber-700 font-semibold">
+                      No downloadable digital file attached yet (save as draft until uploaded).
+                    </p>
+                  )}
+                  {previewProduct.previewFileUrl && (
+                    <p className="text-indigo-700">
+                      Preview Sample File:{' '}
+                      <a
+                        href={previewProduct.previewFileUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="underline font-semibold"
+                      >
+                        {previewProduct.previewFileName || 'Open Preview'}
+                      </a>
+                    </p>
+                  )}
+                </div>
+
+                {(previewProduct.features || []).length > 0 && (
+                  <div>
+                    <p className="font-bold text-[#191919] mb-1.5">Highlights & Key Benefits</p>
+                    <ul className="space-y-1 text-slate-700 list-disc pl-5">
+                      {previewProduct.features.map((item, idx) => (
+                        <li key={idx}>{item}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {previewProduct.previewSampleText && (
+                  <div className="rounded-xl border border-[#E0DFDC] bg-slate-50 p-3">
+                    <p className="font-bold text-[#191919] mb-1">Free Sample Excerpt</p>
+                    <p className="whitespace-pre-wrap text-slate-700">
+                      {previewProduct.previewSampleText}
+                    </p>
+                  </div>
+                )}
+              </div>
             </div>
           </div>
         </div>

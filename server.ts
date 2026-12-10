@@ -20,11 +20,20 @@ import {
   StoreAssetKind,
   StoreAssetMeta,
   canUserAccessPurchaseDeliverable,
+  collectAssetIdsFromProduct,
+  isAssetReferencedByPurchases,
   isValidAssetId,
-  resolveContainedAssetPath,
   sanitizeUploadFileName,
+  validateBinaryAssetPayload,
+  validateStoreAssetMetadata,
   validateStoreAssetUpload,
 } from './src/utils/storeAssetSecurity.ts';
+import {
+  StoreStorageAdapter,
+  buildStoreObjectKey,
+  resolveStorageStatus,
+} from './src/utils/storageProvider.ts';
+import { STORE_ASSET_LIMITS_BYTES } from './src/utils/storeUploadValidation.ts';
 import type {
   DocumentTemplate,
   DocumentTemplateType,
@@ -533,7 +542,12 @@ interface ServerPaidProduct {
   fullDetails: string;
   category: string;
   catalogScope?: 'career_kit' | 'store';
-  productType?: 'ebook' | 'guide' | 'prep_kit' | 'bundle' | 'template' | 'course_material';
+  productType?: 'ebook' | 'pdf' | 'notes' | 'template' | 'guide' | 'prep_kit' | 'bundle' | 'course_material' | 'other';
+  status?: 'draft' | 'published' | 'unpublished';
+  version?: string;
+  uploadStatus?: 'none' | 'uploading' | 'ready' | 'failed';
+  storageProvider?: string;
+  digitalFileSha256?: string;
   thumbnailUrl?: string;
   originalPrice: number;
   sellingPrice: number;
@@ -701,6 +715,48 @@ for (const dirPath of [STORE_ASSETS_PUBLIC_DIR, STORE_ASSETS_PRIVATE_DIR]) {
 const storeAssetsStore: Map<string, StoreAssetMeta> = new Map(
   Object.entries(loadJsonFile<Record<string, StoreAssetMeta>>('store_assets_meta.json', {}))
 );
+const publicStorageAdapter = new StoreStorageAdapter(STORE_ASSETS_PUBLIC_DIR);
+const privateStorageAdapter = new StoreStorageAdapter(STORE_ASSETS_PRIVATE_DIR);
+const pendingUploadSessions = new Map<string, StoreAssetMeta>();
+
+function getStorageAdapterForKind(kind: StoreAssetKind): StoreStorageAdapter {
+  return kind === 'deliverable' ? privateStorageAdapter : publicStorageAdapter;
+}
+
+async function cleanupObsoleteAssetIfUnreferenced(
+  assetId: string,
+  excludingProductId?: string
+): Promise<{ deleted: boolean; reason?: string }> {
+  if (!isValidAssetId(assetId)) {
+    return { deleted: false, reason: 'invalid_id' };
+  }
+  const meta = storeAssetsStore.get(assetId);
+  if (!meta) {
+    return { deleted: false, reason: 'not_found' };
+  }
+  const allPurchases = Array.from(purchasesStore.values());
+  if (isAssetReferencedByPurchases(assetId, allPurchases)) {
+    return { deleted: false, reason: 'referenced_by_purchase' };
+  }
+  const referencedElsewhere = Array.from(paidProductsStore.values()).some((prod) => {
+    if (prod.isDeleted) return false;
+    if (excludingProductId && prod.id === excludingProductId) return false;
+    return collectAssetIdsFromProduct(prod).includes(assetId);
+  });
+  if (referencedElsewhere) {
+    return { deleted: false, reason: 'referenced_by_product' };
+  }
+
+  const adapter = getStorageAdapterForKind(meta.kind);
+  await adapter.deleteObject({
+    provider: meta.storageProvider,
+    storageKey: meta.storageKey,
+    storedFileName: meta.storedFileName,
+  });
+  storeAssetsStore.delete(assetId);
+  saveJsonFile('store_assets_meta.json', Object.fromEntries(storeAssetsStore));
+  return { deleted: true };
+}
 
 const productReviewsStore: Map<string, ServerProductReview> = new Map(
   Object.entries(loadJsonFile<Record<string, ServerProductReview>>('product_reviews.json', {}))
@@ -4639,8 +4695,13 @@ app.post('/api/paid-products', async (req, res) => {
     if (!data?.id || !data?.name || !data?.category) {
       return res.status(400).json({ error: 'Product id, name, and category are required.' });
     }
-    const orig = Number(data.originalPrice);
     const sell = Number(data.sellingPrice);
+    const hasOriginalPrice =
+      data.originalPrice !== undefined &&
+      data.originalPrice !== null &&
+      String(data.originalPrice).trim() !== '';
+    const orig = hasOriginalPrice ? Number(data.originalPrice) : sell;
+
     if (!Number.isFinite(orig) || orig < 0 || !Number.isFinite(sell) || sell < 0 || sell > orig) {
       return res.status(400).json({ error: 'Invalid pricing: prices must be non-negative and sellingPrice <= originalPrice.' });
     }
@@ -4666,7 +4727,53 @@ app.post('/api/paid-products', async (req, res) => {
         ? data.catalogScope
         : existing?.catalogScope;
 
+    const resolvedStatus: 'draft' | 'published' | 'unpublished' =
+      data.status === 'draft' || data.status === 'published' || data.status === 'unpublished'
+        ? data.status
+        : data.isActive !== false && data.isVisible !== false
+        ? 'published'
+        : data.isActive !== false
+        ? 'unpublished'
+        : 'draft';
+
+    const syncedIsActive = resolvedStatus !== 'draft';
+    const syncedIsVisible = resolvedStatus === 'published';
+
+    const requestedFileId =
+      data.digitalFileId === ''
+        ? undefined
+        : data.digitalFileId && isValidAssetId(String(data.digitalFileId))
+        ? String(data.digitalFileId)
+        : existing?.digitalFileId;
+
+    const fileMeta = requestedFileId ? storeAssetsStore.get(requestedFileId) : undefined;
+
+    // Publish gating: block publishing VirIntern Store products unless deliverable exists and is verified accessible
+    if (resolvedStatus === 'published' && catalogScope === 'store') {
+      if (data.uploadStatus === 'failed' || data.uploadStatus === 'uploading') {
+        return res.status(400).json({
+          error: 'Cannot publish while digital file upload is incomplete or failed. Re-upload and verify first.',
+        });
+      }
+      if (!requestedFileId || !fileMeta || fileMeta.kind !== 'deliverable') {
+        return res.status(400).json({
+          error: 'Cannot publish Store product without an uploaded & verified digital deliverable file.',
+        });
+      }
+      const head = await privateStorageAdapter.headObject({
+        provider: fileMeta.storageProvider,
+        storageKey: fileMeta.storageKey || buildStoreObjectKey('deliverable', fileMeta.storedFileName),
+        storedFileName: fileMeta.storedFileName,
+      });
+      if (!head.exists || head.sizeBytes <= 0) {
+        return res.status(400).json({
+          error: 'Attached product deliverable could not be verified in storage. Please re-upload the file before publishing.',
+        });
+      }
+    }
+
     const reviewStats = getReviewSummaryForProduct(String(data.id).trim());
+    const versionStr = String(data.version || existing?.version || '1.0').trim().slice(0, 24);
 
     const product: ServerPaidProduct = {
       id: String(data.id).trim(),
@@ -4677,7 +4784,18 @@ app.post('/api/paid-products', async (req, res) => {
       category: String(data.category).trim(),
       catalogScope,
       productType: data.productType || existing?.productType,
-      thumbnailUrl: data.thumbnailUrl ? String(data.thumbnailUrl).trim() : '',
+      status: resolvedStatus,
+      version: versionStr,
+      uploadStatus: requestedFileId
+        ? fileMeta?.verified !== false
+          ? 'ready'
+          : 'failed'
+        : data.uploadStatus === 'failed'
+        ? 'failed'
+        : 'none',
+      storageProvider: fileMeta?.storageProvider || data.storageProvider || existing?.storageProvider,
+      digitalFileSha256: fileMeta?.sha256 || data.digitalFileSha256 || existing?.digitalFileSha256,
+      thumbnailUrl: data.thumbnailUrl !== undefined ? String(data.thumbnailUrl || '').trim() : existing?.thumbnailUrl || '',
       originalPrice: roundMoneyServer(orig),
       sellingPrice: roundMoneyServer(sell),
       discountPercentage,
@@ -4688,21 +4806,34 @@ app.post('/api/paid-products', async (req, res) => {
       whoShouldBuy: cleanStringList(data.whoShouldBuy, 20),
       faq: cleanFaq,
       previewSampleText: data.previewSampleText ? String(data.previewSampleText).trim().slice(0, 10000) : undefined,
-      previewFileUrl: data.previewFileUrl ? String(data.previewFileUrl).trim().slice(0, 2048) : undefined,
-      previewFileName: data.previewFileName ? sanitizeUploadFileName(String(data.previewFileName)) : undefined,
-      digitalFileId: data.digitalFileId && isValidAssetId(String(data.digitalFileId)) ? String(data.digitalFileId) : existing?.digitalFileId,
-      digitalFileName: data.digitalFileName ? sanitizeUploadFileName(String(data.digitalFileName)) : existing?.digitalFileName,
-      digitalFileSizeBytes: Number.isFinite(Number(data.digitalFileSizeBytes))
-        ? Math.max(0, Number(data.digitalFileSizeBytes))
-        : existing?.digitalFileSizeBytes,
+      previewFileUrl: data.previewFileUrl !== undefined ? String(data.previewFileUrl || '').trim().slice(0, 2048) : existing?.previewFileUrl,
+      previewFileName:
+        data.previewFileName !== undefined
+          ? data.previewFileName
+            ? sanitizeUploadFileName(String(data.previewFileName))
+            : undefined
+          : existing?.previewFileName,
+      digitalFileId: requestedFileId,
+      digitalFileName:
+        requestedFileId
+          ? data.digitalFileName
+            ? sanitizeUploadFileName(String(data.digitalFileName))
+            : fileMeta?.originalFileName || existing?.digitalFileName
+          : undefined,
+      digitalFileSizeBytes:
+        requestedFileId
+          ? Number.isFinite(Number(data.digitalFileSizeBytes))
+            ? Math.max(0, Number(data.digitalFileSizeBytes))
+            : fileMeta?.sizeBytes || existing?.digitalFileSizeBytes
+          : undefined,
       digitalFormat: data.digitalFormat ? String(data.digitalFormat).trim().slice(0, 80) : existing?.digitalFormat,
       pageCount: Number.isFinite(Number(data.pageCount)) ? Math.max(0, Math.round(Number(data.pageCount))) : existing?.pageCount,
       ratingAverage: reviewStats.ratingAverage,
       reviewCount: reviewStats.reviewCount,
       accessDuration: String(data.accessDuration || 'Lifetime').trim(),
       currency: String(data.currency || 'INR').toUpperCase().trim(),
-      isActive: data.isActive !== false,
-      isVisible: data.isVisible !== false,
+      isActive: syncedIsActive,
+      isVisible: syncedIsVisible,
       isFeatured: Boolean(data.isFeatured),
       isBestSeller: Boolean(data.isBestSeller),
       isNewArrival: Boolean(data.isNewArrival),
@@ -4717,15 +4848,28 @@ app.post('/api/paid-products', async (req, res) => {
       createdAt: existing?.createdAt || data.createdAt || now,
       updatedAt: now,
     };
+
     paidProductsStore.set(product.id, product);
     saveJsonFile('paid_products.json', Object.fromEntries(paidProductsStore));
+
+    // Safe cleanup of replaced assets that are no longer referenced by any product or student purchase
+    if (existing) {
+      const oldAssetIds = collectAssetIdsFromProduct(existing);
+      const newAssetIds = new Set(collectAssetIdsFromProduct(product));
+      for (const oldId of oldAssetIds) {
+        if (!newAssetIds.has(oldId)) {
+          await cleanupObsoleteAssetIfUnreferenced(oldId, product.id);
+        }
+      }
+    }
+
     auditLogsStore.unshift({
       id: `audit_${Date.now()}`,
       adminId: authUser.uid,
       action: existing ? 'UPDATE_PAID_PRODUCT' : 'CREATE_PAID_PRODUCT',
       targetType: 'PRICING' as any,
       targetId: product.id,
-      reason: `${product.name} (${product.currency} ${product.sellingPrice}/${product.originalPrice})`,
+      reason: `${product.name} [${product.status}] (${product.currency} ${product.sellingPrice}/${product.originalPrice})`,
       timestamp: now,
     });
     saveJsonFile('audit_logs.json', auditLogsStore.slice(0, 500));
@@ -4747,11 +4891,19 @@ app.delete('/api/paid-products/:id', async (req, res) => {
     if (!existing) return res.status(404).json({ error: 'Product not found' });
     const now = new Date().toISOString();
     existing.isDeleted = true;
+    existing.status = 'unpublished';
     existing.isActive = false;
     existing.isVisible = false;
     existing.updatedAt = now;
     paidProductsStore.set(id, existing);
     saveJsonFile('paid_products.json', Object.fromEntries(paidProductsStore));
+
+    // Safely clean up unpurchased assets; purchased deliverables are automatically skipped
+    const assetIds = collectAssetIdsFromProduct(existing);
+    for (const assetId of assetIds) {
+      await cleanupObsoleteAssetIfUnreferenced(assetId, id);
+    }
+
     auditLogsStore.unshift({
       id: `audit_${Date.now()}`,
       adminId: authUser.uid,
@@ -4769,7 +4921,262 @@ app.delete('/api/paid-products/:id', async (req, res) => {
   }
 });
 
-// Store Asset Upload (Admin-only, no Firebase Storage dependency)
+// Storage provider health & configuration status (admin-only, never reveals secrets)
+app.get('/api/admin/store/storage-status', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
+      return res.status(403).json({ error: 'Authorized administrator access required.' });
+    }
+    return res.json({ success: true, status: resolveStorageStatus() });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// Phase 1: Initialize upload (returns direct signed PUT target for Supabase or binary proxy URL)
+app.post('/api/admin/store/upload-init', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
+      return res.status(403).json({ error: 'Authorized administrator access required.' });
+    }
+    const { kind, fileName, mimeType, sizeBytes, productId } = req.body || {};
+    const validated = validateStoreAssetMetadata({ kind, fileName, mimeType, sizeBytes });
+    if (validated.ok === false) {
+      return res.status(400).json({ error: validated.error });
+    }
+
+    const storageStatus = resolveStorageStatus();
+    if (!storageStatus.configured && storageStatus.isServerless) {
+      return res.status(503).json({
+        error:
+          storageStatus.warning ||
+          'Supabase Storage (SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, SUPABASE_STORAGE_BUCKET=VirIntern) is required in serverless mode.',
+        storageStatus,
+      });
+    }
+
+    const prefix = validated.kind === 'cover' ? 'cov' : validated.kind === 'preview' ? 'prv' : 'dlv';
+    const assetId = `${prefix}_${Date.now()}_${crypto.randomBytes(5).toString('hex')}`;
+    const ext = path.extname(validated.fileName) || '';
+    const storedFileName = `${assetId}${ext}`;
+    const adapter = getStorageAdapterForKind(validated.kind);
+    const target = await adapter.createDirectUploadTarget({
+      assetId,
+      kind: validated.kind,
+      storedFileName,
+      mimeType: validated.mimeType,
+    });
+
+    const pendingMeta: StoreAssetMeta = {
+      assetId,
+      kind: validated.kind,
+      originalFileName: validated.fileName,
+      storedFileName,
+      mimeType: validated.mimeType,
+      sizeBytes: Number(sizeBytes) || 0,
+      storageProvider: target.provider,
+      storageKey: target.storageKey,
+      verified: false,
+      uploadedByUid: authUser.uid,
+      productId: productId ? String(productId).trim().slice(0, 128) : undefined,
+      createdAt: new Date().toISOString(),
+    };
+    pendingUploadSessions.set(assetId, pendingMeta);
+
+    return res.json({
+      success: true,
+      assetId,
+      target,
+      maxBytes: STORE_ASSET_LIMITS_BYTES[validated.kind],
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message || 'Failed to initialize asset upload.' });
+  }
+});
+
+// Phase 2A: Raw binary upload stream (zero base64 overhead, XHR progress friendly)
+app.post(
+  '/api/admin/store/upload-binary',
+  express.raw({ type: '*/*', limit: '26mb' }),
+  async (req, res) => {
+    try {
+      const authUser = await verifyFirebaseAuthRequest(req);
+      if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
+        return res.status(403).json({ error: 'Authorized administrator access required.' });
+      }
+      const assetId = String(req.query.assetId || '').trim();
+      if (!isValidAssetId(assetId)) {
+        return res.status(400).json({ error: 'Invalid upload assetId.' });
+      }
+      const pending = pendingUploadSessions.get(assetId);
+      if (!pending || pending.uploadedByUid !== authUser.uid) {
+        return res.status(404).json({ error: 'Upload session expired or not found. Please retry upload.' });
+      }
+      const buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || '');
+      const validated = validateBinaryAssetPayload({
+        kind: pending.kind,
+        fileName: pending.originalFileName,
+        mimeType: pending.mimeType,
+        buffer,
+      });
+      if (validated.ok === false) {
+        pendingUploadSessions.delete(assetId);
+        return res.status(400).json({ error: validated.error });
+      }
+
+      const adapter = getStorageAdapterForKind(validated.kind);
+      const stored = await adapter.putObject({
+        kind: validated.kind,
+        storedFileName: pending.storedFileName,
+        mimeType: validated.mimeType,
+        buffer: validated.buffer,
+        storageKey: pending.storageKey,
+      });
+
+      const head = await adapter.headObject({
+        provider: stored.provider,
+        storageKey: stored.storageKey,
+        storedFileName: pending.storedFileName,
+      });
+      if (!head.exists || head.sizeBytes <= 0) {
+        return res.status(502).json({
+          error: 'Upload completed but post-upload accessibility verification failed. Please retry.',
+        });
+      }
+
+      const verifiedMeta: StoreAssetMeta = {
+        ...pending,
+        sizeBytes: stored.sizeBytes,
+        sha256: stored.sha256,
+        storageProvider: stored.provider,
+        storageKey: stored.storageKey,
+        verified: true,
+        verifiedAt: new Date().toISOString(),
+      };
+      pendingUploadSessions.delete(assetId);
+      storeAssetsStore.set(assetId, verifiedMeta);
+      saveJsonFile('store_assets_meta.json', Object.fromEntries(storeAssetsStore));
+
+      return res.json({
+        success: true,
+        assetId,
+        kind: verifiedMeta.kind,
+        fileName: verifiedMeta.originalFileName,
+        mimeType: verifiedMeta.mimeType,
+        sizeBytes: verifiedMeta.sizeBytes,
+        sha256: verifiedMeta.sha256,
+        storageProvider: verifiedMeta.storageProvider,
+        verified: true,
+        publicUrl:
+          verifiedMeta.kind === 'deliverable'
+            ? null
+            : `/api/store/assets/public/${encodeURIComponent(assetId)}`,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err.message || 'Binary asset upload failed.' });
+    }
+  }
+);
+
+// Phase 2B: Verify direct external PUT upload (checks existence + byte size via provider HEAD)
+app.post('/api/admin/store/upload-verify', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
+      return res.status(403).json({ error: 'Authorized administrator access required.' });
+    }
+    const assetId = String(req.body?.assetId || '').trim();
+    if (!isValidAssetId(assetId)) {
+      return res.status(400).json({ error: 'Invalid assetId.' });
+    }
+    const existingVerified = storeAssetsStore.get(assetId);
+    const pending = pendingUploadSessions.get(assetId);
+    const meta = existingVerified || pending;
+    if (!meta) {
+      return res.status(404).json({ error: 'Uploaded asset session not found.' });
+    }
+    if (pending && pending.uploadedByUid !== authUser.uid) {
+      return res.status(403).json({ error: 'Cannot verify an upload session owned by another administrator.' });
+    }
+
+    const adapter = getStorageAdapterForKind(meta.kind);
+    const head = await adapter.headObject({
+      provider: meta.storageProvider,
+      storageKey: meta.storageKey || buildStoreObjectKey(meta.kind, meta.storedFileName),
+      storedFileName: meta.storedFileName,
+    });
+    if (!head.exists || head.sizeBytes <= 0) {
+      return res.status(400).json({
+        error: 'Uploaded file is missing or empty in storage. Upload verification failed.',
+      });
+    }
+    if (head.sizeBytes > STORE_ASSET_LIMITS_BYTES[meta.kind]) {
+      await adapter.deleteObject({
+        provider: meta.storageProvider,
+        storageKey: meta.storageKey,
+        storedFileName: meta.storedFileName,
+      });
+      pendingUploadSessions.delete(assetId);
+      return res.status(400).json({
+        error: 'Uploaded object exceeded allowed size limit and was rejected.',
+      });
+    }
+
+    const verifiedMeta: StoreAssetMeta = {
+      ...meta,
+      sizeBytes: head.sizeBytes,
+      verified: true,
+      verifiedAt: new Date().toISOString(),
+    };
+    pendingUploadSessions.delete(assetId);
+    storeAssetsStore.set(assetId, verifiedMeta);
+    saveJsonFile('store_assets_meta.json', Object.fromEntries(storeAssetsStore));
+
+    return res.json({
+      success: true,
+      assetId,
+      kind: verifiedMeta.kind,
+      fileName: verifiedMeta.originalFileName,
+      mimeType: verifiedMeta.mimeType,
+      sizeBytes: verifiedMeta.sizeBytes,
+      sha256: verifiedMeta.sha256,
+      storageProvider: verifiedMeta.storageProvider,
+      verified: true,
+      publicUrl:
+        verifiedMeta.kind === 'deliverable'
+          ? null
+          : `/api/store/assets/public/${encodeURIComponent(assetId)}`,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message || 'Upload verification failed.' });
+  }
+});
+
+// Delete orphaned asset cleanly (protects any asset referenced by a customer purchase)
+app.delete('/api/admin/store/assets/:assetId', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
+      return res.status(403).json({ error: 'Authorized administrator access required.' });
+    }
+    const assetId = String(req.params.assetId || '').trim();
+    if (!isValidAssetId(assetId)) {
+      return res.status(400).json({ error: 'Invalid assetId.' });
+    }
+    pendingUploadSessions.delete(assetId);
+    const result = await cleanupObsoleteAssetIfUnreferenced(
+      assetId,
+      req.query.productId ? String(req.query.productId) : undefined
+    );
+    return res.json({ success: true, ...result });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// Backward-compatible Base64 Store Asset Upload (routes through storage adapter + post-upload verify)
 app.post('/api/admin/store/upload-asset', async (req, res) => {
   try {
     const authUser = await verifyFirebaseAuthRequest(req);
@@ -4786,14 +5193,14 @@ app.post('/api/admin/store/upload-asset', async (req, res) => {
     const assetId = `${prefix}_${Date.now()}_${crypto.randomBytes(5).toString('hex')}`;
     const ext = path.extname(validated.fileName) || '';
     const storedFileName = `${assetId}${ext}`;
-    const targetDir =
-      validated.kind === 'deliverable' ? STORE_ASSETS_PRIVATE_DIR : STORE_ASSETS_PUBLIC_DIR;
-    const targetPath = resolveContainedAssetPath(targetDir, storedFileName);
-    if (!targetPath) {
-      return res.status(400).json({ error: 'Invalid file destination path.' });
-    }
 
-    fs.writeFileSync(targetPath, validated.buffer);
+    const adapter = getStorageAdapterForKind(validated.kind);
+    const stored = await adapter.putObject({
+      kind: validated.kind,
+      storedFileName,
+      mimeType: validated.mimeType,
+      buffer: validated.buffer,
+    });
 
     const meta: StoreAssetMeta = {
       assetId,
@@ -4801,7 +5208,12 @@ app.post('/api/admin/store/upload-asset', async (req, res) => {
       originalFileName: validated.fileName,
       storedFileName,
       mimeType: validated.mimeType,
-      sizeBytes: validated.buffer.length,
+      sizeBytes: stored.sizeBytes,
+      sha256: stored.sha256,
+      storageProvider: stored.provider,
+      storageKey: stored.storageKey,
+      verified: true,
+      verifiedAt: new Date().toISOString(),
       uploadedByUid: authUser.uid,
       productId: productId ? String(productId).trim().slice(0, 128) : undefined,
       createdAt: new Date().toISOString(),
@@ -4816,7 +5228,9 @@ app.post('/api/admin/store/upload-asset', async (req, res) => {
       fileName: meta.originalFileName,
       mimeType: meta.mimeType,
       sizeBytes: meta.sizeBytes,
-      // Only cover and preview assets get a public fetch URL; deliverables strictly require verified purchase
+      sha256: meta.sha256,
+      storageProvider: meta.storageProvider,
+      verified: true,
       publicUrl:
         meta.kind === 'deliverable'
           ? null
@@ -4828,7 +5242,7 @@ app.post('/api/admin/store/upload-asset', async (req, res) => {
 });
 
 // Public Asset Serving ONLY for covers & sample previews (NEVER private deliverables)
-app.get('/api/store/assets/public/:assetId', (req, res) => {
+app.get('/api/store/assets/public/:assetId', async (req, res) => {
   try {
     const assetId = String(req.params.assetId || '').trim();
     if (!isValidAssetId(assetId)) {
@@ -4838,12 +5252,16 @@ app.get('/api/store/assets/public/:assetId', (req, res) => {
     if (!meta || (meta.kind !== 'cover' && meta.kind !== 'preview')) {
       return res.status(404).json({ error: 'Public store asset not found.' });
     }
-    const filePath = resolveContainedAssetPath(STORE_ASSETS_PUBLIC_DIR, meta.storedFileName);
-    if (!filePath || !fs.existsSync(filePath)) {
-      return res.status(404).json({ error: 'Asset file missing on disk.' });
+    const retrieved = await publicStorageAdapter.getObjectBuffer({
+      provider: meta.storageProvider,
+      storageKey: meta.storageKey,
+      storedFileName: meta.storedFileName,
+    });
+    if (!retrieved || !retrieved.buffer.length) {
+      return res.status(404).json({ error: 'Asset file missing in storage.' });
     }
 
-    res.setHeader('Content-Type', meta.mimeType || 'application/octet-stream');
+    res.setHeader('Content-Type', meta.mimeType || retrieved.mimeType || 'application/octet-stream');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'public, max-age=3600');
     if (meta.kind === 'preview' && req.query.download === '1') {
@@ -4857,7 +5275,7 @@ app.get('/api/store/assets/public/:assetId', (req, res) => {
         `inline; filename="${sanitizeUploadFileName(meta.originalFileName)}"`
       );
     }
-    return fs.createReadStream(filePath).pipe(res);
+    return res.send(retrieved.buffer);
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
   }
@@ -4881,12 +5299,15 @@ app.get('/api/store/purchases/:purchaseId/access', async (req, res) => {
     const product = paidProductsStore.get(purchase.productId);
     const fileId = product?.digitalFileId || purchase.digitalFileIdSnapshot;
     const fileMeta = fileId && isValidAssetId(fileId) ? storeAssetsStore.get(fileId) : undefined;
-    const deliverableAvailable = Boolean(
-      fileMeta &&
-        fileMeta.kind === 'deliverable' &&
-        resolveContainedAssetPath(STORE_ASSETS_PRIVATE_DIR, fileMeta.storedFileName) &&
-        fs.existsSync(resolveContainedAssetPath(STORE_ASSETS_PRIVATE_DIR, fileMeta.storedFileName)!)
-    );
+    let deliverableAvailable = false;
+    if (fileMeta && fileMeta.kind === 'deliverable') {
+      const head = await privateStorageAdapter.headObject({
+        provider: fileMeta.storageProvider,
+        storageKey: fileMeta.storageKey || buildStoreObjectKey('deliverable', fileMeta.storedFileName),
+        storedFileName: fileMeta.storedFileName,
+      });
+      deliverableAvailable = head.exists && head.sizeBytes > 0;
+    }
 
     return res.json({
       success: true,
@@ -4921,6 +5342,59 @@ app.get('/api/store/purchases/:purchaseId/access', async (req, res) => {
   }
 });
 
+// Protected Short-Lived Signed Download URL (Requires verified Cashfree purchase or admin; never exposes permanent URLs)
+app.get('/api/store/purchases/:purchaseId/signed-url', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser) {
+      return res.status(401).json({ error: 'Sign in required to request a download link.' });
+    }
+    const purchaseId = String(req.params.purchaseId || '').trim();
+    const purchase = purchasesStore.get(purchaseId);
+    const isAdminCaller = isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified);
+    const check = canUserAccessPurchaseDeliverable(purchase, authUser.uid, isAdminCaller);
+    if (!check.allowed || !purchase) {
+      return res.status(purchase ? 403 : 404).json({ error: check.reason || 'Unauthorized download.' });
+    }
+
+    const product = paidProductsStore.get(purchase.productId);
+    const fileId = product?.digitalFileId || purchase.digitalFileIdSnapshot;
+    const fileMeta = fileId && isValidAssetId(fileId) ? storeAssetsStore.get(fileId) : undefined;
+    if (!fileMeta || fileMeta.kind !== 'deliverable') {
+      return res.status(404).json({ error: 'No uploaded binary deliverable attached to this purchase.' });
+    }
+
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+    const safeName = sanitizeUploadFileName(fileMeta.originalFileName);
+    const signed = await privateStorageAdapter.createSignedDownloadUrl({
+      provider: fileMeta.storageProvider,
+      storageKey: fileMeta.storageKey || buildStoreObjectKey('deliverable', fileMeta.storedFileName),
+      storedFileName: fileMeta.storedFileName,
+      expiresSeconds: 120,
+      downloadFileName: safeName,
+    });
+
+    if (signed) {
+      return res.json({
+        success: true,
+        signedUrl: signed.signedUrl,
+        expiresInSeconds: signed.expiresInSeconds,
+        fileName: safeName,
+      });
+    }
+
+    return res.json({
+      success: true,
+      signedUrl: `/api/store/purchases/${encodeURIComponent(purchaseId)}/download`,
+      expiresInSeconds: 120,
+      fileName: safeName,
+      requiresAuthHeader: true,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
 // Protected Digital File Download (Requires verified purchase or admin)
 app.get('/api/store/purchases/:purchaseId/download', async (req, res) => {
   try {
@@ -4944,13 +5418,18 @@ app.get('/api/store/purchases/:purchaseId/download', async (req, res) => {
     res.setHeader('Cache-Control', 'private, no-store, max-age=0');
 
     if (fileMeta && fileMeta.kind === 'deliverable') {
-      const filePath = resolveContainedAssetPath(STORE_ASSETS_PRIVATE_DIR, fileMeta.storedFileName);
-      if (filePath && fs.existsSync(filePath)) {
+      const retrieved = await privateStorageAdapter.getObjectBuffer({
+        provider: fileMeta.storageProvider,
+        storageKey: fileMeta.storageKey,
+        storedFileName: fileMeta.storedFileName,
+      });
+      if (retrieved && retrieved.buffer.length > 0) {
         const safeName = sanitizeUploadFileName(fileMeta.originalFileName);
         const mode = req.query.mode === 'inline' ? 'inline' : 'attachment';
-        res.setHeader('Content-Type', fileMeta.mimeType || 'application/octet-stream');
+        res.setHeader('Content-Type', fileMeta.mimeType || retrieved.mimeType || 'application/octet-stream');
+        res.setHeader('Content-Length', String(retrieved.buffer.length));
         res.setHeader('Content-Disposition', `${mode}; filename="${safeName}"`);
-        return fs.createReadStream(filePath).pipe(res);
+        return res.send(retrieved.buffer);
       }
     }
 

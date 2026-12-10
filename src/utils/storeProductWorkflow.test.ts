@@ -1,0 +1,481 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  applyProductStatusFlags,
+  deriveProductStatus,
+  validateProductDraftFields,
+} from './pricingUtils';
+import {
+  validateClientStoreFile,
+  STORE_ASSET_LIMITS_BYTES,
+} from './storeUploadValidation';
+import {
+  canUserAccessPurchaseDeliverable,
+  collectAssetIdsFromProduct,
+  isAssetReferencedByPurchases,
+  validateBinaryAssetPayload,
+} from './storeAssetSecurity';
+import {
+  StoreStorageAdapter,
+  buildSupabaseAuthHeaders,
+  getSupabaseConfig,
+  resolveStorageStatus,
+} from './storageProvider';
+import { determineCashfreeOrderOutcome } from './cashfreeUtils';
+import type { PaidProduct } from '../types';
+
+function makeStoreDraft(overrides: Partial<PaidProduct> = {}): Partial<PaidProduct> {
+  return {
+    id: 'sys-design-guide',
+    name: 'System Design Interview Guide',
+    category: 'Interview Preparation',
+    catalogScope: 'store',
+    productType: 'ebook',
+    description: 'Complete guide for backend system design interviews.',
+    sellingPrice: 299,
+    originalPrice: 299,
+    status: 'draft',
+    version: '1.0',
+    ...overrides,
+  };
+}
+
+describe('VirIntern Store Admin Workflow, Upload Reliability & Storage Layer', () => {
+  it('supports draft/unpublished/published lifecycle, optional originalPrice, and blocks publishing Store products without verified deliverable', () => {
+    // Draft allowed without file and with optional originalPrice omitted
+    const draftNoPriceOrFile = makeStoreDraft({
+      originalPrice: undefined,
+      status: 'draft',
+      digitalFileId: '',
+    });
+    const draftErrors = validateProductDraftFields(draftNoPriceOrFile);
+    assert.equal(Object.keys(draftErrors).length, 0);
+
+    // Publishing Store product WITHOUT digitalFileId is blocked with field error
+    const publishMissingFile = makeStoreDraft({
+      status: 'published',
+      digitalFileId: '',
+    });
+    const missingFileErrors = validateProductDraftFields(publishMissingFile);
+    assert.ok(missingFileErrors.digitalFileId);
+    assert.match(missingFileErrors.digitalFileId!, /verified downloadable digital file/i);
+
+    // Publishing Store product with failed upload is blocked
+    const publishFailedUpload = makeStoreDraft({
+      status: 'published',
+      digitalFileId: 'dlv_123',
+      uploadStatus: 'failed',
+    });
+    const failedErr = validateProductDraftFields(publishFailedUpload);
+    assert.match(failedErr.digitalFileId || '', /upload failed/i);
+
+    // Publishing succeeds once verified deliverable is attached
+    const publishReady = makeStoreDraft({
+      status: 'published',
+      digitalFileId: 'dlv_123456',
+      uploadStatus: 'ready',
+    });
+    assert.equal(Object.keys(validateProductDraftFields(publishReady)).length, 0);
+
+    // Flag synchronization
+    assert.deepEqual(applyProductStatusFlags('draft'), {
+      status: 'draft',
+      isActive: false,
+      isVisible: false,
+    });
+    assert.deepEqual(applyProductStatusFlags('unpublished'), {
+      status: 'unpublished',
+      isActive: true,
+      isVisible: false,
+    });
+    assert.deepEqual(applyProductStatusFlags('published'), {
+      status: 'published',
+      isActive: true,
+      isVisible: true,
+    });
+    assert.equal(deriveProductStatus({ isActive: false, isVisible: false }), 'draft');
+    assert.equal(deriveProductStatus({ isActive: true, isVisible: false }), 'unpublished');
+    assert.equal(deriveProductStatus({ isActive: true, isVisible: true }), 'published');
+  });
+
+  it('validates client and binary payloads and rejects spoofed PDFs, executables, XSS, and oversized files', () => {
+    // Valid PDF
+    const okClientPdf = validateClientStoreFile(
+      { name: 'handbook.pdf', size: 1024 * 500, type: 'application/pdf' },
+      'deliverable'
+    );
+    assert.equal(okClientPdf.ok, true);
+
+    // Blocked executable extension
+    const badExt = validateClientStoreFile(
+      { name: 'installer.exe', size: 2048, type: 'application/octet-stream' },
+      'deliverable'
+    );
+    assert.equal(badExt.ok, false);
+
+    // Blocked oversized cover
+    const hugeCover = validateClientStoreFile(
+      { name: 'cover.png', size: STORE_ASSET_LIMITS_BYTES.cover + 100, type: 'image/png' },
+      'cover'
+    );
+    assert.equal(hugeCover.ok, false);
+
+    // Spoofed PDF header rejected server-side
+    const spoofedPdf = validateBinaryAssetPayload({
+      kind: 'deliverable',
+      fileName: 'fake.pdf',
+      mimeType: 'application/pdf',
+      buffer: Buffer.from('MZ\x90\x00This is an EXE disguised as PDF'),
+    });
+    assert.equal(spoofedPdf.ok, false);
+
+    // Valid binary PDF accepted
+    const validBinaryPdf = validateBinaryAssetPayload({
+      kind: 'deliverable',
+      fileName: 'real.pdf',
+      mimeType: 'application/pdf',
+      buffer: Buffer.from('%PDF-1.7\n1 0 obj\n<<>>\nendobj\n'),
+    });
+    assert.equal(validBinaryPdf.ok, true);
+
+    // Script inside txt rejected
+    const htmlScript = validateBinaryAssetPayload({
+      kind: 'preview',
+      fileName: 'sample.txt',
+      mimeType: 'text/plain',
+      buffer: Buffer.from('<script>alert(1)</script>'),
+    });
+    assert.equal(htmlScript.ok, false);
+  });
+
+  it('resolves Supabase Storage exclusively for cloud storage, supports modern sb_secret_ headers, and detects missing credentials on serverless', () => {
+    const vercelUnconfigured = resolveStorageStatus({
+      VERCEL: '1',
+      STORE_STORAGE_PROVIDER: 'auto',
+    } as NodeJS.ProcessEnv);
+    assert.equal(vercelUnconfigured.configured, false);
+    assert.equal(vercelUnconfigured.persistent, false);
+    assert.match(vercelUnconfigured.warning || '', /Supabase Storage/i);
+    assert.ok(!JSON.stringify(vercelUnconfigured).includes('R2_'));
+
+    const supaStatusDefaultBucket = resolveStorageStatus({
+      VERCEL: '1',
+      STORE_STORAGE_PROVIDER: 'auto',
+      SUPABASE_URL: 'https://demo.supabase.co',
+      SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_demo_key_never_expose',
+    } as NodeJS.ProcessEnv);
+    assert.equal(supaStatusDefaultBucket.provider, 'supabase');
+    assert.equal(supaStatusDefaultBucket.configured, true);
+    assert.equal(supaStatusDefaultBucket.persistent, true);
+    assert.equal(supaStatusDefaultBucket.directUploadSupported, true);
+    assert.equal(supaStatusDefaultBucket.bucketName, 'VirIntern');
+    assert.ok(!JSON.stringify(supaStatusDefaultBucket).includes('sb_secret_demo_key_never_expose'));
+
+    const supaCfg = getSupabaseConfig({
+      SUPABASE_URL: 'https://demo.supabase.co/',
+      SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_demo_123',
+      SUPABASE_STORAGE_BUCKET: 'VirIntern',
+    } as NodeJS.ProcessEnv);
+    assert.equal(supaCfg.ready, true);
+    assert.equal(supaCfg.bucket, 'VirIntern');
+    assert.equal(supaCfg.url, 'https://demo.supabase.co');
+
+    // Modern sb_secret_ key uses apikey header only (never Authorization: Bearer)
+    const modernHeaders = buildSupabaseAuthHeaders('sb_secret_demo_123');
+    assert.equal(modernHeaders.apikey, 'sb_secret_demo_123');
+    assert.equal(modernHeaders.Authorization, undefined);
+
+    // Legacy JWT service_role key sends both apikey and Bearer
+    const legacyHeaders = buildSupabaseAuthHeaders('eyJhbGci.eyJyb2xlIjoi.sig');
+    assert.equal(legacyHeaders.apikey, 'eyJhbGci.eyJyb2xlIjoi.sig');
+    assert.equal(legacyHeaders.Authorization, 'Bearer eyJhbGci.eyJyb2xlIjoi.sig');
+  });
+
+  it('uploads, verifies via HEAD, creates short-lived signed download URLs, replaces, and deletes in Supabase VirIntern private bucket', async () => {
+    const objects = new Map<string, { body: Buffer; mimeType: string }>();
+    const receivedAuthHeaders: Array<{ path: string; apikey?: string; authorization?: string }> = [];
+
+    const server = http.createServer((req, res) => {
+      const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+      const pathname = reqUrl.pathname;
+      receivedAuthHeaders.push({
+        path: pathname,
+        apikey: typeof req.headers.apikey === 'string' ? req.headers.apikey : undefined,
+        authorization: typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined,
+      });
+
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(Buffer.from(c)));
+      req.on('end', () => {
+        const bodyBuf = Buffer.concat(chunks);
+
+        if (req.method === 'POST' && pathname.startsWith('/storage/v1/object/upload/sign/VirIntern/')) {
+          const key = decodeURIComponent(pathname.replace('/storage/v1/object/upload/sign/VirIntern/', ''));
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ url: `/object/upload/sign/VirIntern/${key}?token=upload_tok_123` }));
+          return;
+        }
+
+        if (req.method === 'POST' && pathname.startsWith('/storage/v1/object/sign/VirIntern/')) {
+          const key = decodeURIComponent(pathname.replace('/storage/v1/object/sign/VirIntern/', ''));
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ signedURL: `/object/sign/VirIntern/${key}?token=dl_tok_short_120s` }));
+          return;
+        }
+
+        if (req.method === 'POST' && pathname.startsWith('/storage/v1/object/VirIntern/')) {
+          const key = decodeURIComponent(pathname.replace('/storage/v1/object/VirIntern/', ''));
+          objects.set(key, {
+            body: bodyBuf,
+            mimeType: String(req.headers['content-type'] || 'application/octet-stream'),
+          });
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ Key: `VirIntern/${key}` }));
+          return;
+        }
+
+        if (req.method === 'GET' && pathname.startsWith('/storage/v1/object/info/authenticated/VirIntern/')) {
+          const key = decodeURIComponent(pathname.replace('/storage/v1/object/info/authenticated/VirIntern/', ''));
+          const found = objects.get(key);
+          if (!found) {
+            res.writeHead(404);
+            res.end();
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ size: found.body.length, metadata: { size: found.body.length, mimetype: found.mimeType } }));
+          return;
+        }
+
+        if (req.method === 'GET' && pathname.startsWith('/storage/v1/object/authenticated/VirIntern/')) {
+          const key = decodeURIComponent(pathname.replace('/storage/v1/object/authenticated/VirIntern/', ''));
+          const found = objects.get(key);
+          if (!found) {
+            res.writeHead(404);
+            res.end();
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': found.mimeType });
+          res.end(found.body);
+          return;
+        }
+
+        if (req.method === 'DELETE' && pathname.startsWith('/storage/v1/object/VirIntern/')) {
+          const key = decodeURIComponent(pathname.replace('/storage/v1/object/VirIntern/', ''));
+          objects.delete(key);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ message: 'deleted' }));
+          return;
+        }
+
+        res.writeHead(404);
+        res.end();
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.address();
+    const port = typeof address === 'object' && address ? address.port : 0;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'virintern-supa-test-'));
+
+    try {
+      const adapter = new StoreStorageAdapter(tmpDir, {
+        STORE_STORAGE_PROVIDER: 'supabase',
+        SUPABASE_URL: baseUrl,
+        SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_test_private_key',
+        SUPABASE_STORAGE_BUCKET: 'VirIntern',
+      } as NodeJS.ProcessEnv);
+
+      const directTarget = await adapter.createDirectUploadTarget({
+        assetId: 'dlv_supa_1',
+        kind: 'deliverable',
+        storedFileName: 'dlv_supa_1.pdf',
+        mimeType: 'application/pdf',
+      });
+      assert.equal(directTarget.provider, 'supabase');
+      assert.equal(directTarget.mode, 'direct_put');
+      assert.ok(directTarget.uploadUrl.startsWith(`${baseUrl}/storage/v1/object/upload/sign/VirIntern/`));
+      assert.ok(!directTarget.uploadUrl.includes('sb_secret_test_private_key'));
+
+      const pdfBytes = Buffer.from('%PDF-1.7\nVirIntern Supabase Ebook\n');
+      const stored = await adapter.putObject({
+        kind: 'deliverable',
+        storedFileName: 'dlv_supa_1.pdf',
+        mimeType: 'application/pdf',
+        buffer: pdfBytes,
+      });
+      assert.equal(stored.provider, 'supabase');
+      assert.equal(stored.storageKey, 'store/deliverable/dlv_supa_1.pdf');
+
+      const head = await adapter.headObject({
+        provider: 'supabase',
+        storageKey: stored.storageKey,
+        storedFileName: 'dlv_supa_1.pdf',
+      });
+      assert.equal(head.exists, true);
+      assert.equal(head.sizeBytes, pdfBytes.length);
+
+      const signed = await adapter.createSignedDownloadUrl({
+        provider: 'supabase',
+        storageKey: stored.storageKey,
+        storedFileName: 'dlv_supa_1.pdf',
+        expiresSeconds: 120,
+        downloadFileName: 'system-design-guide.pdf',
+      });
+      assert.ok(signed);
+      assert.equal(signed!.expiresInSeconds, 120);
+      assert.ok(signed!.signedUrl.includes('/object/sign/VirIntern/store/deliverable/dlv_supa_1.pdf'));
+      assert.ok(!signed!.signedUrl.includes('sb_secret_test_private_key'));
+
+      const downloaded = await adapter.getObjectBuffer({
+        provider: 'supabase',
+        storageKey: stored.storageKey,
+        storedFileName: 'dlv_supa_1.pdf',
+      });
+      assert.ok(downloaded);
+      assert.equal(downloaded!.buffer.toString('utf8'), pdfBytes.toString('utf8'));
+
+      const deleted = await adapter.deleteObject({
+        provider: 'supabase',
+        storageKey: stored.storageKey,
+        storedFileName: 'dlv_supa_1.pdf',
+      });
+      assert.equal(deleted, true);
+
+      const headAfterDelete = await adapter.headObject({
+        provider: 'supabase',
+        storageKey: stored.storageKey,
+        storedFileName: 'dlv_supa_1.pdf',
+      });
+      assert.equal(headAfterDelete.exists, false);
+
+      // Verify modern sb_secret_ key was sent solely via `apikey`, never `Authorization: Bearer`
+      assert.ok(receivedAuthHeaders.length >= 5);
+      for (const h of receivedAuthHeaders) {
+        assert.equal(h.apikey, 'sb_secret_test_private_key');
+        assert.equal(h.authorization, undefined);
+      }
+    } finally {
+      server.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('stores, verifies accessibility via HEAD, retrieves, and cleans up objects cleanly via local adapter', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'virintern-store-test-'));
+    try {
+      const adapter = new StoreStorageAdapter(tmpDir, {} as NodeJS.ProcessEnv);
+      const pdfBytes = Buffer.from('%PDF-1.5\nVerified Store Ebook Content\n');
+      const stored = await adapter.putObject({
+        kind: 'deliverable',
+        storedFileName: 'dlv_test_999.pdf',
+        mimeType: 'application/pdf',
+        buffer: pdfBytes,
+      });
+      assert.equal(stored.provider, 'local');
+      assert.equal(stored.sizeBytes, pdfBytes.length);
+
+      const head = await adapter.headObject({
+        provider: 'local',
+        storageKey: stored.storageKey,
+        storedFileName: 'dlv_test_999.pdf',
+      });
+      assert.equal(head.exists, true);
+      assert.equal(head.sizeBytes, pdfBytes.length);
+
+      const readBack = await adapter.getObjectBuffer({
+        provider: 'local',
+        storageKey: stored.storageKey,
+        storedFileName: 'dlv_test_999.pdf',
+      });
+      assert.ok(readBack);
+      assert.equal(readBack!.buffer.toString('utf8'), pdfBytes.toString('utf8'));
+
+      const deleted = await adapter.deleteObject({
+        provider: 'local',
+        storageKey: stored.storageKey,
+        storedFileName: 'dlv_test_999.pdf',
+      });
+      assert.equal(deleted, true);
+
+      const headAfter = await adapter.headObject({
+        provider: 'local',
+        storageKey: stored.storageKey,
+        storedFileName: 'dlv_test_999.pdf',
+      });
+      assert.equal(headAfter.exists, false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('protects assets referenced by customer purchases from obsolete asset cleanup & verifies Cashfree download access', () => {
+    const prodAssets = collectAssetIdsFromProduct({
+      thumbnailUrl: '/api/store/assets/public/cov_old_1',
+      previewFileUrl: '/api/store/assets/public/prv_old_2',
+      digitalFileId: 'dlv_purchased_1',
+    });
+    assert.deepEqual(prodAssets.sort(), ['cov_old_1', 'dlv_purchased_1', 'prv_old_2']);
+
+    const purchases = [{ digitalFileIdSnapshot: 'dlv_purchased_1' }];
+    assert.equal(isAssetReferencedByPurchases('dlv_purchased_1', purchases), true);
+    assert.equal(isAssetReferencedByPurchases('dlv_unused_99', purchases), false);
+
+    // Cashfree payment outcome mapping + protected download checks
+    const paidOutcome = determineCashfreeOrderOutcome(
+      { order_status: 'PAID', cf_order_id: 'cf_ord_100', order_amount: 299 },
+      [{ payment_status: 'SUCCESS', cf_payment_id: 'cf_pay_999' }],
+      299
+    );
+    assert.equal(paidOutcome.outcome, 'paid');
+    assert.equal(paidOutcome.cfPaymentId, 'cf_pay_999');
+
+    const failedOutcome = determineCashfreeOrderOutcome(
+      { order_status: 'TERMINATED', cf_order_id: 'cf_ord_101', order_amount: 299 },
+      [],
+      299
+    );
+    assert.equal(failedOutcome.outcome, 'failed');
+
+    const mapOutcomeToPurchaseState = (
+      outcome: 'paid' | 'failed' | 'pending'
+    ): { status: 'successful' | 'failed' | 'pending'; accessStatus: 'granted' | 'none' } => ({
+      status: outcome === 'paid' ? 'successful' : outcome,
+      accessStatus: outcome === 'paid' ? 'granted' : 'none',
+    });
+
+    const paidMapped = mapOutcomeToPurchaseState(paidOutcome.outcome);
+    const failedMapped = mapOutcomeToPurchaseState(failedOutcome.outcome);
+
+    // Authorized student allowed; unauthorized user & failed payment blocked
+    assert.equal(
+      canUserAccessPurchaseDeliverable(
+        { userId: 'student_a', status: paidMapped.status, accessStatus: paidMapped.accessStatus },
+        'student_a',
+        false
+      ).allowed,
+      true
+    );
+    assert.equal(
+      canUserAccessPurchaseDeliverable(
+        { userId: 'student_a', status: paidMapped.status, accessStatus: paidMapped.accessStatus },
+        'student_b',
+        false
+      ).allowed,
+      false
+    );
+    assert.equal(
+      canUserAccessPurchaseDeliverable(
+        { userId: 'student_a', status: failedMapped.status, accessStatus: failedMapped.accessStatus },
+        'student_a',
+        false
+      ).allowed,
+      false
+    );
+  });
+});
