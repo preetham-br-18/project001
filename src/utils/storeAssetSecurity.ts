@@ -1,14 +1,6 @@
 import path from 'path';
-import {
-  ALLOWED_EXTENSIONS_BY_KIND,
-  DISALLOWED_EXECUTABLE_EXTENSIONS,
-  STORE_ASSET_LIMITS_BYTES,
-  getLowerExtension,
-  inferMimeFromExtension,
-} from './storeUploadValidation';
 
 export type StoreAssetKind = 'cover' | 'preview' | 'deliverable';
-export type StoreStorageProviderId = 'supabase' | 'local';
 
 export interface StoreAssetMeta {
   assetId: string;
@@ -17,11 +9,6 @@ export interface StoreAssetMeta {
   storedFileName: string;
   mimeType: string;
   sizeBytes: number;
-  sha256?: string;
-  storageProvider?: StoreStorageProviderId;
-  storageKey?: string;
-  verified?: boolean;
-  verifiedAt?: string;
   uploadedByUid: string;
   productId?: string;
   createdAt: string;
@@ -52,17 +39,15 @@ const DELIVERABLE_MIME_TYPES = new Set([
   'application/octet-stream',
   'text/plain',
   'text/markdown',
-  'text/csv',
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   'image/png',
   'image/jpeg',
   'image/jpg',
   'image/webp',
 ]);
 
-export const MAX_STORE_ASSET_BYTES = STORE_ASSET_LIMITS_BYTES.deliverable; // 25 MB
+export const MAX_STORE_ASSET_BYTES = 15 * 1024 * 1024; // 15 MB
 
 export function sanitizeUploadFileName(rawName: string): string {
   const base = path.basename(String(rawName || 'file')).trim();
@@ -72,163 +57,6 @@ export function sanitizeUploadFileName(rawName: string): string {
 
 export function isValidAssetId(assetId: string): boolean {
   return typeof assetId === 'string' && /^[a-zA-Z0-9_-]{4,100}$/.test(assetId);
-}
-
-export function inspectBufferSecuritySignature(
-  buffer: Buffer,
-  mimeType: string,
-  ext: string
-): string | null {
-  if (!buffer || buffer.length === 0) {
-    return 'Uploaded file payload is empty.';
-  }
-
-  // Reject Windows PE / Linux ELF / native binaries regardless of extension
-  if (buffer.length >= 2 && buffer[0] === 0x4d && buffer[1] === 0x5a) {
-    return 'Executable files (MZ/EXE/DLL) are blocked for security.';
-  }
-  if (
-    buffer.length >= 4 &&
-    buffer[0] === 0x7f &&
-    buffer[1] === 0x45 &&
-    buffer[2] === 0x4c &&
-    buffer[3] === 0x46
-  ) {
-    return 'Executable ELF binaries are blocked for security.';
-  }
-
-  const headUtf8 = buffer.subarray(0, Math.min(512, buffer.length)).toString('utf8').trimStart().toLowerCase();
-  if (
-    headUtf8.startsWith('<svg') ||
-    headUtf8.startsWith('<!doctype html') ||
-    headUtf8.startsWith('<html') ||
-    headUtf8.includes('<script')
-  ) {
-    return 'Active HTML/SVG/Script payloads are blocked for security.';
-  }
-
-  if ((mimeType === 'application/pdf' || ext === '.pdf') && !headUtf8.startsWith('%pdf-')) {
-    return 'File does not contain a valid PDF header (%PDF-). Please upload a valid PDF document.';
-  }
-
-  return null;
-}
-
-export function validateStoreAssetMetadata(params: {
-  kind: unknown;
-  fileName: unknown;
-  mimeType: unknown;
-  sizeBytes?: unknown;
-}):
-  | {
-      ok: true;
-      kind: StoreAssetKind;
-      fileName: string;
-      mimeType: string;
-      ext: string;
-      maxBytes: number;
-    }
-  | { ok: false; error: string } {
-  const kind = String(params.kind || '').trim() as StoreAssetKind;
-  if (kind !== 'cover' && kind !== 'preview' && kind !== 'deliverable') {
-    return { ok: false, error: 'Asset kind must be cover, preview, or deliverable.' };
-  }
-
-  const fileName = sanitizeUploadFileName(String(params.fileName || ''));
-  const ext = getLowerExtension(fileName) || path.extname(fileName).toLowerCase();
-
-  if (DISALLOWED_EXECUTABLE_EXTENSIONS.has(ext)) {
-    return {
-      ok: false,
-      error: `Security policy rejects "${ext}" files for ${kind} uploads.`,
-    };
-  }
-
-  if (ext && !ALLOWED_EXTENSIONS_BY_KIND[kind].includes(ext)) {
-    return {
-      ok: false,
-      error: `Unsupported extension "${ext}" for ${kind}. Allowed: ${ALLOWED_EXTENSIONS_BY_KIND[kind].join(', ')}.`,
-    };
-  }
-
-  const mimeType = inferMimeFromExtension(ext, String(params.mimeType || ''));
-  const allowedSet =
-    kind === 'cover'
-      ? COVER_MIME_TYPES
-      : kind === 'preview'
-      ? PREVIEW_MIME_TYPES
-      : DELIVERABLE_MIME_TYPES;
-
-  if (!mimeType || !allowedSet.has(mimeType)) {
-    return {
-      ok: false,
-      error: `Unsupported file type (${mimeType || 'unknown'}) for ${kind} upload.`,
-    };
-  }
-
-  const maxBytes = STORE_ASSET_LIMITS_BYTES[kind];
-  if (params.sizeBytes !== undefined) {
-    const sizeNum = Number(params.sizeBytes);
-    if (!Number.isFinite(sizeNum) || sizeNum <= 0) {
-      return { ok: false, error: 'File payload is empty.' };
-    }
-    if (sizeNum > maxBytes) {
-      return {
-        ok: false,
-        error: `File exceeds maximum allowed size of ${Math.round(maxBytes / (1024 * 1024))} MB for ${kind}.`,
-      };
-    }
-  }
-
-  return { ok: true, kind, fileName, mimeType, ext, maxBytes };
-}
-
-export function validateBinaryAssetPayload(params: {
-  kind: unknown;
-  fileName: unknown;
-  mimeType: unknown;
-  buffer: Buffer;
-}):
-  | {
-      ok: true;
-      kind: StoreAssetKind;
-      fileName: string;
-      mimeType: string;
-      buffer: Buffer;
-    }
-  | { ok: false; error: string } {
-  const metaCheck = validateStoreAssetMetadata({
-    kind: params.kind,
-    fileName: params.fileName,
-    mimeType: params.mimeType,
-  });
-  if (metaCheck.ok === false) {
-    return { ok: false, error: metaCheck.error };
-  }
-
-  const buffer = params.buffer;
-  if (!buffer || buffer.length === 0) {
-    return { ok: false, error: 'Uploaded file payload is empty.' };
-  }
-  if (buffer.length > metaCheck.maxBytes) {
-    return {
-      ok: false,
-      error: `File exceeds maximum allowed size of ${Math.round(metaCheck.maxBytes / (1024 * 1024))} MB.`,
-    };
-  }
-
-  const sigError = inspectBufferSecuritySignature(buffer, metaCheck.mimeType, metaCheck.ext);
-  if (sigError) {
-    return { ok: false, error: sigError };
-  }
-
-  return {
-    ok: true,
-    kind: metaCheck.kind,
-    fileName: metaCheck.fileName,
-    mimeType: metaCheck.mimeType,
-    buffer,
-  };
 }
 
 export function validateStoreAssetUpload(params: {
@@ -245,6 +73,42 @@ export function validateStoreAssetUpload(params: {
       buffer: Buffer;
     }
   | { ok: false; error: string } {
+  const kind = String(params.kind || '').trim() as StoreAssetKind;
+  if (kind !== 'cover' && kind !== 'preview' && kind !== 'deliverable') {
+    return { ok: false, error: 'Asset kind must be cover, preview, or deliverable.' };
+  }
+
+  const fileName = sanitizeUploadFileName(String(params.fileName || ''));
+  const rawMime = String(params.mimeType || '').split(';')[0].trim().toLowerCase();
+
+  // Normalize common extension fallbacks when browser sends empty or generic mime for markdown/epub
+  const ext = path.extname(fileName).toLowerCase();
+  let mimeType = rawMime;
+  if (!mimeType || mimeType === 'application/octet-stream') {
+    if (ext === '.pdf') mimeType = 'application/pdf';
+    else if (ext === '.md') mimeType = 'text/markdown';
+    else if (ext === '.txt') mimeType = 'text/plain';
+    else if (ext === '.epub') mimeType = 'application/epub+zip';
+    else if (ext === '.zip') mimeType = 'application/zip';
+    else if (ext === '.png') mimeType = 'image/png';
+    else if (ext === '.jpg' || ext === '.jpeg') mimeType = 'image/jpeg';
+    else if (ext === '.webp') mimeType = 'image/webp';
+  }
+
+  const allowedSet =
+    kind === 'cover'
+      ? COVER_MIME_TYPES
+      : kind === 'preview'
+      ? PREVIEW_MIME_TYPES
+      : DELIVERABLE_MIME_TYPES;
+
+  if (!mimeType || !allowedSet.has(mimeType)) {
+    return {
+      ok: false,
+      error: `Unsupported file type (${mimeType || 'unknown'}) for ${kind} upload.`,
+    };
+  }
+
   const rawData = String(params.base64Data || '').trim();
   const strippedBase64 = rawData.includes(',')
     ? rawData.slice(rawData.indexOf(',') + 1)
@@ -255,12 +119,19 @@ export function validateStoreAssetUpload(params: {
   }
 
   const buffer = Buffer.from(strippedBase64, 'base64');
-  return validateBinaryAssetPayload({
-    kind: params.kind,
-    fileName: params.fileName,
-    mimeType: params.mimeType,
-    buffer,
-  });
+  if (!buffer || buffer.length === 0) {
+    return { ok: false, error: 'Decoded file payload is empty.' };
+  }
+  if (buffer.length > MAX_STORE_ASSET_BYTES) {
+    return {
+      ok: false,
+      error: `File exceeds maximum allowed size of ${Math.round(
+        MAX_STORE_ASSET_BYTES / (1024 * 1024)
+      )} MB.`,
+    };
+  }
+
+  return { ok: true, kind, fileName, mimeType, buffer };
 }
 
 export function resolveContainedAssetPath(baseDir: string, storedFileName: string): string | null {
@@ -272,33 +143,6 @@ export function resolveContainedAssetPath(baseDir: string, storedFileName: strin
     return null;
   }
   return resolvedTarget;
-}
-
-export function isAssetReferencedByPurchases(
-  assetId: string,
-  purchases: Array<{ digitalFileIdSnapshot?: string }>
-): boolean {
-  if (!assetId) return false;
-  return purchases.some((p) => p.digitalFileIdSnapshot === assetId);
-}
-
-export function collectAssetIdsFromProduct(product: {
-  thumbnailUrl?: string;
-  previewFileUrl?: string;
-  digitalFileId?: string;
-}): string[] {
-  const ids = new Set<string>();
-  if (product.digitalFileId && isValidAssetId(product.digitalFileId)) {
-    ids.add(product.digitalFileId);
-  }
-  const extractPublicAssetId = (url?: string) => {
-    if (!url) return;
-    const match = url.match(/\/api\/store\/assets\/public\/([a-zA-Z0-9_-]{4,100})(?:$|\?)/);
-    if (match?.[1]) ids.add(match[1]);
-  };
-  extractPublicAssetId(product.thumbnailUrl);
-  extractPublicAssetId(product.previewFileUrl);
-  return Array.from(ids);
 }
 
 export function canUserAccessPurchaseDeliverable(

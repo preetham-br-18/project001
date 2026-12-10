@@ -742,17 +742,11 @@ export interface AdminUserRecord {
 export type ProductCatalogScope = 'career_kit' | 'store';
 export type DigitalProductFormat =
   | 'ebook'
-  | 'pdf'
-  | 'notes'
-  | 'template'
   | 'guide'
   | 'prep_kit'
   | 'bundle'
-  | 'course_material'
-  | 'other';
-
-export type ProductStatus = 'draft' | 'published' | 'unpublished';
-export type ProductUploadStatus = 'none' | 'uploading' | 'ready' | 'failed';
+  | 'template'
+  | 'course_material';
 
 export type StoreCategory =
   | 'Interview Preparation'
@@ -787,12 +781,6 @@ export interface PaidProduct {
   category: string;
   catalogScope?: ProductCatalogScope;
   productType?: DigitalProductFormat;
-  status?: ProductStatus;
-  version?: string;
-  uploadStatus?: ProductUploadStatus;
-  uploadErrorMessage?: string;
-  storageProvider?: string;
-  digitalFileSha256?: string;
   thumbnailUrl?: string;
   originalPrice: number;
   sellingPrice: number;

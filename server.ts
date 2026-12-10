@@ -1,4 +1,5 @@
 import express from 'express';
+import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import { GoogleGenAI, Type } from '@google/genai';
 import dotenv from 'dotenv';
@@ -19,21 +20,11 @@ import {
   StoreAssetKind,
   StoreAssetMeta,
   canUserAccessPurchaseDeliverable,
-  collectAssetIdsFromProduct,
-  isAssetReferencedByPurchases,
   isValidAssetId,
+  resolveContainedAssetPath,
   sanitizeUploadFileName,
-  validateBinaryAssetPayload,
-  validateStoreAssetMetadata,
   validateStoreAssetUpload,
 } from './src/utils/storeAssetSecurity.ts';
-import {
-  StoreStorageAdapter,
-  buildStoreMetaObjectKey,
-  buildStoreObjectKey,
-  resolveStorageStatus,
-} from './src/utils/storageProvider.ts';
-import { STORE_ASSET_LIMITS_BYTES } from './src/utils/storeUploadValidation.ts';
 import type {
   DocumentTemplate,
   DocumentTemplateType,
@@ -53,17 +44,11 @@ import {
   validateDocumentTemplateInput,
 } from './src/utils/documentSecurity.ts';
 
-if (fs.existsSync(path.resolve(process.cwd(), '.env.local'))) {
-  dotenv.config({ path: path.resolve(process.cwd(), '.env.local') });
-}
 dotenv.config();
 
 const app = express();
 const port = parseInt(process.env.PORT || '3000', 10);
 const isProduction = process.env.NODE_ENV === 'production';
-const isServerlessRuntime = Boolean(
-  process.env.VERCEL || process.env.VERCEL_ENV || process.env.AWS_LAMBDA_FUNCTION_NAME
-);
 
 app.use(
   express.json({
@@ -93,11 +78,8 @@ function getGeminiClient(): GoogleGenAI | null {
   return aiClient;
 }
 
-// Data persistence directory for trusted backend state (/tmp on serverless since /var/task is read-only)
-const SEED_DATA_DIR = path.resolve(process.cwd(), '.data');
-const DATA_DIR = isServerlessRuntime
-  ? path.resolve('/tmp', 'virintern-data')
-  : SEED_DATA_DIR;
+// Data persistence directory for trusted backend state
+const DATA_DIR = path.resolve(process.cwd(), '.data');
 if (!fs.existsSync(DATA_DIR)) {
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -112,13 +94,6 @@ function loadJsonFile<T>(filename: string, fallback: T): T {
     if (fs.existsSync(filePath)) {
       const data = fs.readFileSync(filePath, 'utf-8');
       return JSON.parse(data);
-    }
-    if (isServerlessRuntime) {
-      const seedPath = path.join(SEED_DATA_DIR, filename);
-      if (fs.existsSync(seedPath)) {
-        const data = fs.readFileSync(seedPath, 'utf-8');
-        return JSON.parse(data);
-      }
     }
   } catch (err) {
     console.warn(`Could not read ${filename}:`, err);
@@ -558,12 +533,7 @@ interface ServerPaidProduct {
   fullDetails: string;
   category: string;
   catalogScope?: 'career_kit' | 'store';
-  productType?: 'ebook' | 'pdf' | 'notes' | 'template' | 'guide' | 'prep_kit' | 'bundle' | 'course_material' | 'other';
-  status?: 'draft' | 'published' | 'unpublished';
-  version?: string;
-  uploadStatus?: 'none' | 'uploading' | 'ready' | 'failed';
-  storageProvider?: string;
-  digitalFileSha256?: string;
+  productType?: 'ebook' | 'guide' | 'prep_kit' | 'bundle' | 'template' | 'course_material';
   thumbnailUrl?: string;
   originalPrice: number;
   sellingPrice: number;
@@ -728,204 +698,9 @@ for (const dirPath of [STORE_ASSETS_PUBLIC_DIR, STORE_ASSETS_PRIVATE_DIR]) {
   }
 }
 
-// Server-side Supabase Storage configuration read strictly from process.env (never exposed to browser)
-function getServerStorageEnv(): NodeJS.ProcessEnv {
-  const storeStorageProvider = (process.env.STORE_STORAGE_PROVIDER || 'supabase').trim() || 'supabase';
-  const supabaseUrl = (process.env.SUPABASE_URL || '').trim();
-  const supabaseServiceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
-  const supabaseStorageBucket = (process.env.SUPABASE_STORAGE_BUCKET || 'VirIntern').trim() || 'VirIntern';
-
-  return {
-    ...process.env,
-    STORE_STORAGE_PROVIDER: storeStorageProvider,
-    SUPABASE_URL: supabaseUrl,
-    SUPABASE_SERVICE_ROLE_KEY: supabaseServiceRoleKey,
-    SUPABASE_STORAGE_BUCKET: supabaseStorageBucket,
-  };
-}
-
 const storeAssetsStore: Map<string, StoreAssetMeta> = new Map(
   Object.entries(loadJsonFile<Record<string, StoreAssetMeta>>('store_assets_meta.json', {}))
 );
-const publicStorageAdapter = new StoreStorageAdapter(STORE_ASSETS_PUBLIC_DIR, getServerStorageEnv);
-const privateStorageAdapter = new StoreStorageAdapter(STORE_ASSETS_PRIVATE_DIR, getServerStorageEnv);
-const pendingUploadSessions = new Map<string, StoreAssetMeta>();
-const EPHEMERAL_UPLOAD_SESSION_KEY = crypto.randomBytes(32).toString('hex');
-
-function getUploadSessionSigningSecret(): string {
-  return (
-    process.env.UPLOAD_SESSION_SECRET ||
-    process.env.SUPABASE_SERVICE_ROLE_KEY ||
-    process.env.CASHFREE_SECRET_KEY ||
-    process.env.GEMINI_API_KEY ||
-    EPHEMERAL_UPLOAD_SESSION_KEY
-  ).trim();
-}
-
-function signUploadSessionToken(meta: StoreAssetMeta): string {
-  const payload = Buffer.from(
-    JSON.stringify({
-      meta,
-      exp: Date.now() + 15 * 60 * 1000,
-    }),
-    'utf8'
-  ).toString('base64url');
-  const sig = crypto
-    .createHmac('sha256', getUploadSessionSigningSecret())
-    .update(payload)
-    .digest('base64url');
-  return `${payload}.${sig}`;
-}
-
-function verifyUploadSessionToken(
-  token: string,
-  expectedAssetId: string,
-  expectedUid: string
-): StoreAssetMeta | null {
-  try {
-    const raw = String(token || '').trim();
-    const parts = raw.split('.');
-    if (parts.length !== 2) return null;
-    const [payloadB64, sigB64] = parts;
-    const expectedSig = crypto
-      .createHmac('sha256', getUploadSessionSigningSecret())
-      .update(payloadB64)
-      .digest('base64url');
-    const a = Buffer.from(sigB64, 'utf8');
-    const b = Buffer.from(expectedSig, 'utf8');
-    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-      return null;
-    }
-    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
-      meta?: StoreAssetMeta;
-      exp?: number;
-    };
-    if (!parsed?.exp || Date.now() > parsed.exp || !parsed.meta) {
-      return null;
-    }
-    if (
-      !isValidAssetId(parsed.meta.assetId) ||
-      parsed.meta.assetId !== expectedAssetId ||
-      parsed.meta.uploadedByUid !== expectedUid
-    ) {
-      return null;
-    }
-    return parsed.meta;
-  } catch {
-    return null;
-  }
-}
-
-async function saveStoreAssetMeta(meta: StoreAssetMeta): Promise<void> {
-  storeAssetsStore.set(meta.assetId, meta);
-  saveJsonFile('store_assets_meta.json', Object.fromEntries(storeAssetsStore));
-  await privateStorageAdapter.putJsonObject(buildStoreMetaObjectKey(meta.assetId), meta);
-}
-
-async function resolveStoreAssetMeta(assetId: string): Promise<StoreAssetMeta | undefined> {
-  if (!isValidAssetId(assetId)) return undefined;
-  const cached = storeAssetsStore.get(assetId);
-  if (cached) return cached;
-  const remote = await privateStorageAdapter.getJsonObject<StoreAssetMeta>(
-    buildStoreMetaObjectKey(assetId)
-  );
-  if (remote && isValidAssetId(remote.assetId)) {
-    storeAssetsStore.set(remote.assetId, remote);
-    return remote;
-  }
-  return undefined;
-}
-
-async function deleteStoreAssetMeta(assetId: string): Promise<void> {
-  storeAssetsStore.delete(assetId);
-  saveJsonFile('store_assets_meta.json', Object.fromEntries(storeAssetsStore));
-  await privateStorageAdapter.deleteJsonObject(buildStoreMetaObjectKey(assetId));
-}
-
-function sanitizeEntityStorageKey(prefix: string, id: string): string {
-  const safe = String(id || '').replace(/[^a-zA-Z0-9._-]/g, '_');
-  return `store/${prefix}/${safe}.json`;
-}
-
-async function savePaidProductSnapshot(product: ServerPaidProduct): Promise<void> {
-  paidProductsStore.set(product.id, product);
-  saveJsonFile('paid_products.json', Object.fromEntries(paidProductsStore));
-  await privateStorageAdapter.putJsonObject(sanitizeEntityStorageKey('_products', product.id), product);
-}
-
-async function resolvePaidProduct(productId: string): Promise<ServerPaidProduct | undefined> {
-  const cleanId = String(productId || '').trim();
-  if (!cleanId) return undefined;
-  const cached = paidProductsStore.get(cleanId);
-  if (cached) return cached;
-  const remote = await privateStorageAdapter.getJsonObject<ServerPaidProduct>(
-    sanitizeEntityStorageKey('_products', cleanId)
-  );
-  if (remote && remote.id) {
-    paidProductsStore.set(remote.id, remote);
-    return remote;
-  }
-  return undefined;
-}
-
-async function savePurchaseSnapshot(purchase: ServerPurchaseRecord): Promise<void> {
-  purchasesStore.set(purchase.id, purchase);
-  saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
-  await privateStorageAdapter.putJsonObject(sanitizeEntityStorageKey('_purchases', purchase.id), purchase);
-}
-
-async function resolvePurchaseRecord(purchaseId: string): Promise<ServerPurchaseRecord | undefined> {
-  const cleanId = String(purchaseId || '').trim();
-  if (!cleanId) return undefined;
-  const cached = purchasesStore.get(cleanId);
-  if (cached) return cached;
-  const remote = await privateStorageAdapter.getJsonObject<ServerPurchaseRecord>(
-    sanitizeEntityStorageKey('_purchases', cleanId)
-  );
-  if (remote && remote.id) {
-    purchasesStore.set(remote.id, remote);
-    return remote;
-  }
-  return undefined;
-}
-
-function getStorageAdapterForKind(kind: StoreAssetKind): StoreStorageAdapter {
-  return kind === 'deliverable' ? privateStorageAdapter : publicStorageAdapter;
-}
-
-async function cleanupObsoleteAssetIfUnreferenced(
-  assetId: string,
-  excludingProductId?: string
-): Promise<{ deleted: boolean; reason?: string }> {
-  if (!isValidAssetId(assetId)) {
-    return { deleted: false, reason: 'invalid_id' };
-  }
-  const meta = await resolveStoreAssetMeta(assetId);
-  if (!meta) {
-    return { deleted: false, reason: 'not_found' };
-  }
-  const allPurchases = Array.from(purchasesStore.values());
-  if (isAssetReferencedByPurchases(assetId, allPurchases)) {
-    return { deleted: false, reason: 'referenced_by_purchase' };
-  }
-  const referencedElsewhere = Array.from(paidProductsStore.values()).some((prod) => {
-    if (prod.isDeleted) return false;
-    if (excludingProductId && prod.id === excludingProductId) return false;
-    return collectAssetIdsFromProduct(prod).includes(assetId);
-  });
-  if (referencedElsewhere) {
-    return { deleted: false, reason: 'referenced_by_product' };
-  }
-
-  const adapter = getStorageAdapterForKind(meta.kind);
-  await adapter.deleteObject({
-    provider: meta.storageProvider,
-    storageKey: meta.storageKey,
-    storedFileName: meta.storedFileName,
-  });
-  await deleteStoreAssetMeta(assetId);
-  return { deleted: true };
-}
 
 const productReviewsStore: Map<string, ServerProductReview> = new Map(
   Object.entries(loadJsonFile<Record<string, ServerProductReview>>('product_reviews.json', {}))
@@ -4797,7 +4572,6 @@ function finalizeVerifiedCashfreePurchase(
 
   purchasesStore.set(purchase.id, purchase);
   saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
-  void savePurchaseSnapshot(purchase);
 
   if (purchase.offerId) {
     const offer = offersStore.get(purchase.offerId);
@@ -4865,13 +4639,8 @@ app.post('/api/paid-products', async (req, res) => {
     if (!data?.id || !data?.name || !data?.category) {
       return res.status(400).json({ error: 'Product id, name, and category are required.' });
     }
+    const orig = Number(data.originalPrice);
     const sell = Number(data.sellingPrice);
-    const hasOriginalPrice =
-      data.originalPrice !== undefined &&
-      data.originalPrice !== null &&
-      String(data.originalPrice).trim() !== '';
-    const orig = hasOriginalPrice ? Number(data.originalPrice) : sell;
-
     if (!Number.isFinite(orig) || orig < 0 || !Number.isFinite(sell) || sell < 0 || sell > orig) {
       return res.status(400).json({ error: 'Invalid pricing: prices must be non-negative and sellingPrice <= originalPrice.' });
     }
@@ -4897,53 +4666,7 @@ app.post('/api/paid-products', async (req, res) => {
         ? data.catalogScope
         : existing?.catalogScope;
 
-    const resolvedStatus: 'draft' | 'published' | 'unpublished' =
-      data.status === 'draft' || data.status === 'published' || data.status === 'unpublished'
-        ? data.status
-        : data.isActive !== false && data.isVisible !== false
-        ? 'published'
-        : data.isActive !== false
-        ? 'unpublished'
-        : 'draft';
-
-    const syncedIsActive = resolvedStatus !== 'draft';
-    const syncedIsVisible = resolvedStatus === 'published';
-
-    const requestedFileId =
-      data.digitalFileId === ''
-        ? undefined
-        : data.digitalFileId && isValidAssetId(String(data.digitalFileId))
-        ? String(data.digitalFileId)
-        : existing?.digitalFileId;
-
-    const fileMeta = requestedFileId ? await resolveStoreAssetMeta(requestedFileId) : undefined;
-
-    // Publish gating: block publishing VirIntern Store products unless deliverable exists and is verified accessible
-    if (resolvedStatus === 'published' && catalogScope === 'store') {
-      if (data.uploadStatus === 'failed' || data.uploadStatus === 'uploading') {
-        return res.status(400).json({
-          error: 'Cannot publish while digital file upload is incomplete or failed. Re-upload and verify first.',
-        });
-      }
-      if (!requestedFileId || !fileMeta || fileMeta.kind !== 'deliverable') {
-        return res.status(400).json({
-          error: 'Cannot publish Store product without an uploaded & verified digital deliverable file.',
-        });
-      }
-      const head = await privateStorageAdapter.headObject({
-        provider: fileMeta.storageProvider,
-        storageKey: fileMeta.storageKey || buildStoreObjectKey('deliverable', fileMeta.storedFileName),
-        storedFileName: fileMeta.storedFileName,
-      });
-      if (!head.exists || head.sizeBytes <= 0) {
-        return res.status(400).json({
-          error: 'Attached product deliverable could not be verified in storage. Please re-upload the file before publishing.',
-        });
-      }
-    }
-
     const reviewStats = getReviewSummaryForProduct(String(data.id).trim());
-    const versionStr = String(data.version || existing?.version || '1.0').trim().slice(0, 24);
 
     const product: ServerPaidProduct = {
       id: String(data.id).trim(),
@@ -4954,18 +4677,7 @@ app.post('/api/paid-products', async (req, res) => {
       category: String(data.category).trim(),
       catalogScope,
       productType: data.productType || existing?.productType,
-      status: resolvedStatus,
-      version: versionStr,
-      uploadStatus: requestedFileId
-        ? fileMeta?.verified !== false
-          ? 'ready'
-          : 'failed'
-        : data.uploadStatus === 'failed'
-        ? 'failed'
-        : 'none',
-      storageProvider: fileMeta?.storageProvider || data.storageProvider || existing?.storageProvider,
-      digitalFileSha256: fileMeta?.sha256 || data.digitalFileSha256 || existing?.digitalFileSha256,
-      thumbnailUrl: data.thumbnailUrl !== undefined ? String(data.thumbnailUrl || '').trim() : existing?.thumbnailUrl || '',
+      thumbnailUrl: data.thumbnailUrl ? String(data.thumbnailUrl).trim() : '',
       originalPrice: roundMoneyServer(orig),
       sellingPrice: roundMoneyServer(sell),
       discountPercentage,
@@ -4976,34 +4688,21 @@ app.post('/api/paid-products', async (req, res) => {
       whoShouldBuy: cleanStringList(data.whoShouldBuy, 20),
       faq: cleanFaq,
       previewSampleText: data.previewSampleText ? String(data.previewSampleText).trim().slice(0, 10000) : undefined,
-      previewFileUrl: data.previewFileUrl !== undefined ? String(data.previewFileUrl || '').trim().slice(0, 2048) : existing?.previewFileUrl,
-      previewFileName:
-        data.previewFileName !== undefined
-          ? data.previewFileName
-            ? sanitizeUploadFileName(String(data.previewFileName))
-            : undefined
-          : existing?.previewFileName,
-      digitalFileId: requestedFileId,
-      digitalFileName:
-        requestedFileId
-          ? data.digitalFileName
-            ? sanitizeUploadFileName(String(data.digitalFileName))
-            : fileMeta?.originalFileName || existing?.digitalFileName
-          : undefined,
-      digitalFileSizeBytes:
-        requestedFileId
-          ? Number.isFinite(Number(data.digitalFileSizeBytes))
-            ? Math.max(0, Number(data.digitalFileSizeBytes))
-            : fileMeta?.sizeBytes || existing?.digitalFileSizeBytes
-          : undefined,
+      previewFileUrl: data.previewFileUrl ? String(data.previewFileUrl).trim().slice(0, 2048) : undefined,
+      previewFileName: data.previewFileName ? sanitizeUploadFileName(String(data.previewFileName)) : undefined,
+      digitalFileId: data.digitalFileId && isValidAssetId(String(data.digitalFileId)) ? String(data.digitalFileId) : existing?.digitalFileId,
+      digitalFileName: data.digitalFileName ? sanitizeUploadFileName(String(data.digitalFileName)) : existing?.digitalFileName,
+      digitalFileSizeBytes: Number.isFinite(Number(data.digitalFileSizeBytes))
+        ? Math.max(0, Number(data.digitalFileSizeBytes))
+        : existing?.digitalFileSizeBytes,
       digitalFormat: data.digitalFormat ? String(data.digitalFormat).trim().slice(0, 80) : existing?.digitalFormat,
       pageCount: Number.isFinite(Number(data.pageCount)) ? Math.max(0, Math.round(Number(data.pageCount))) : existing?.pageCount,
       ratingAverage: reviewStats.ratingAverage,
       reviewCount: reviewStats.reviewCount,
       accessDuration: String(data.accessDuration || 'Lifetime').trim(),
       currency: String(data.currency || 'INR').toUpperCase().trim(),
-      isActive: syncedIsActive,
-      isVisible: syncedIsVisible,
+      isActive: data.isActive !== false,
+      isVisible: data.isVisible !== false,
       isFeatured: Boolean(data.isFeatured),
       isBestSeller: Boolean(data.isBestSeller),
       isNewArrival: Boolean(data.isNewArrival),
@@ -5018,27 +4717,15 @@ app.post('/api/paid-products', async (req, res) => {
       createdAt: existing?.createdAt || data.createdAt || now,
       updatedAt: now,
     };
-
-    await savePaidProductSnapshot(product);
-
-    // Safe cleanup of replaced assets that are no longer referenced by any product or student purchase
-    if (existing) {
-      const oldAssetIds = collectAssetIdsFromProduct(existing);
-      const newAssetIds = new Set(collectAssetIdsFromProduct(product));
-      for (const oldId of oldAssetIds) {
-        if (!newAssetIds.has(oldId)) {
-          await cleanupObsoleteAssetIfUnreferenced(oldId, product.id);
-        }
-      }
-    }
-
+    paidProductsStore.set(product.id, product);
+    saveJsonFile('paid_products.json', Object.fromEntries(paidProductsStore));
     auditLogsStore.unshift({
       id: `audit_${Date.now()}`,
       adminId: authUser.uid,
       action: existing ? 'UPDATE_PAID_PRODUCT' : 'CREATE_PAID_PRODUCT',
       targetType: 'PRICING' as any,
       targetId: product.id,
-      reason: `${product.name} [${product.status}] (${product.currency} ${product.sellingPrice}/${product.originalPrice})`,
+      reason: `${product.name} (${product.currency} ${product.sellingPrice}/${product.originalPrice})`,
       timestamp: now,
     });
     saveJsonFile('audit_logs.json', auditLogsStore.slice(0, 500));
@@ -5060,18 +4747,11 @@ app.delete('/api/paid-products/:id', async (req, res) => {
     if (!existing) return res.status(404).json({ error: 'Product not found' });
     const now = new Date().toISOString();
     existing.isDeleted = true;
-    existing.status = 'unpublished';
     existing.isActive = false;
     existing.isVisible = false;
     existing.updatedAt = now;
-    await savePaidProductSnapshot(existing);
-
-    // Safely clean up unpurchased assets; purchased deliverables are automatically skipped
-    const assetIds = collectAssetIdsFromProduct(existing);
-    for (const assetId of assetIds) {
-      await cleanupObsoleteAssetIfUnreferenced(assetId, id);
-    }
-
+    paidProductsStore.set(id, existing);
+    saveJsonFile('paid_products.json', Object.fromEntries(paidProductsStore));
     auditLogsStore.unshift({
       id: `audit_${Date.now()}`,
       adminId: authUser.uid,
@@ -5089,315 +4769,7 @@ app.delete('/api/paid-products/:id', async (req, res) => {
   }
 });
 
-// Storage provider health & configuration status (admin-only, never reveals secrets)
-app.get('/api/admin/store/storage-status', async (req, res) => {
-  try {
-    const authUser = await verifyFirebaseAuthRequest(req);
-    if (!authUser) {
-      return res.status(401).json({ error: 'Administrator sign-in token missing or expired.' });
-    }
-    if (!isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
-      return res.status(403).json({ error: 'Permission denied: authorized administrator access required.' });
-    }
-    const status = resolveStorageStatus(getServerStorageEnv());
-    if (status.provider === 'supabase' && status.configured) {
-      const conn = await privateStorageAdapter.verifySupabaseConnection();
-      if (!conn.ok) {
-        return res.json({
-          success: true,
-          status: {
-            ...status,
-            configured: false,
-            persistent: false,
-            directUploadSupported: false,
-            summary: 'Supabase Storage Connection Issue',
-            warning: conn.error || 'Could not verify Supabase Storage bucket access.',
-          },
-        });
-      }
-    }
-    return res.json({ success: true, status });
-  } catch (err: any) {
-    return res.status(500).json({ error: err.message });
-  }
-});
-
-// Phase 1: Initialize upload (verifies admin auth, metadata, Supabase bucket access, and returns upload target)
-app.post('/api/admin/store/upload-init', async (req, res) => {
-  try {
-    const authUser = await verifyFirebaseAuthRequest(req);
-    if (!authUser) {
-      return res.status(401).json({
-        error: 'Administrator sign-in token missing or expired. Refresh the page or sign in again.',
-        code: 'AUTH_REQUIRED',
-      });
-    }
-    if (!isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
-      return res.status(403).json({
-        error: 'Permission denied: authorized administrator access is required to upload Store files.',
-        code: 'PERMISSION_DENIED',
-      });
-    }
-    const { kind, fileName, mimeType, sizeBytes, productId } = req.body || {};
-    const validated = validateStoreAssetMetadata({ kind, fileName, mimeType, sizeBytes });
-    if (validated.ok === false) {
-      return res.status(400).json({ error: validated.error, code: 'VALIDATION_FAILED' });
-    }
-
-    const storageStatus = resolveStorageStatus(getServerStorageEnv());
-    if (!storageStatus.configured && (storageStatus.isServerless || storageStatus.provider === 'supabase')) {
-      return res.status(503).json({
-        error:
-          storageStatus.warning ||
-          'Missing Supabase Storage configuration (SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, SUPABASE_STORAGE_BUCKET=VirIntern).',
-        code: 'MISSING_STORAGE_CONFIG',
-        storageStatus,
-      });
-    }
-
-    const adapter = getStorageAdapterForKind(validated.kind);
-    if (storageStatus.provider === 'supabase') {
-      const conn = await adapter.verifySupabaseConnection();
-      if (!conn.ok) {
-        return res.status(conn.statusCode || 502).json({
-          error: conn.error || 'Failed to access Supabase Storage bucket.',
-          code: conn.code || 'SUPABASE_ERROR',
-          storageStatus,
-        });
-      }
-    }
-
-    const prefix = validated.kind === 'cover' ? 'cov' : validated.kind === 'preview' ? 'prv' : 'dlv';
-    const assetId = `${prefix}_${Date.now()}_${crypto.randomBytes(8).toString('hex')}`;
-    const ext = path.extname(validated.fileName) || '';
-    const storedFileName = `${assetId}${ext}`;
-    const target = await adapter.createDirectUploadTarget({
-      assetId,
-      kind: validated.kind,
-      storedFileName,
-      mimeType: validated.mimeType,
-    });
-
-    const pendingMeta: StoreAssetMeta = {
-      assetId,
-      kind: validated.kind,
-      originalFileName: validated.fileName,
-      storedFileName,
-      mimeType: validated.mimeType,
-      sizeBytes: Number(sizeBytes) || 0,
-      storageProvider: target.provider,
-      storageKey: target.storageKey,
-      verified: false,
-      uploadedByUid: authUser.uid,
-      productId: productId ? String(productId).trim().slice(0, 128) : undefined,
-      createdAt: new Date().toISOString(),
-    };
-    pendingUploadSessions.set(assetId, pendingMeta);
-    const uploadToken = signUploadSessionToken(pendingMeta);
-
-    return res.json({
-      success: true,
-      assetId,
-      uploadToken,
-      target,
-      maxBytes: STORE_ASSET_LIMITS_BYTES[validated.kind],
-    });
-  } catch (err: any) {
-    return res.status(500).json({
-      error: err?.message || 'Unexpected server error while initializing file upload session.',
-      code: 'UPLOAD_INIT_FAILED',
-    });
-  }
-});
-
-// Phase 2A: Raw binary upload stream (zero base64 overhead, XHR progress friendly)
-app.post(
-  '/api/admin/store/upload-binary',
-  express.raw({ type: '*/*', limit: '26mb' }),
-  async (req, res) => {
-    try {
-      const authUser = await verifyFirebaseAuthRequest(req);
-      if (!authUser) {
-        return res.status(401).json({ error: 'Administrator sign-in token missing or expired.' });
-      }
-      if (!isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
-        return res.status(403).json({ error: 'Permission denied: authorized administrator access required.' });
-      }
-      const assetId = String(req.query.assetId || '').trim();
-      if (!isValidAssetId(assetId)) {
-        return res.status(400).json({ error: 'Invalid upload assetId.' });
-      }
-      const tokenHeader = String(req.headers['x-upload-token'] || req.query.uploadToken || '').trim();
-      const pending =
-        pendingUploadSessions.get(assetId) ||
-        (tokenHeader ? verifyUploadSessionToken(tokenHeader, assetId, authUser.uid) : null);
-      if (!pending || pending.uploadedByUid !== authUser.uid) {
-        return res.status(404).json({ error: 'Upload session expired or not found. Please retry upload.' });
-      }
-      const buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || '');
-      const validated = validateBinaryAssetPayload({
-        kind: pending.kind,
-        fileName: pending.originalFileName,
-        mimeType: pending.mimeType,
-        buffer,
-      });
-      if (validated.ok === false) {
-        pendingUploadSessions.delete(assetId);
-        return res.status(400).json({ error: validated.error });
-      }
-
-      const adapter = getStorageAdapterForKind(validated.kind);
-      const stored = await adapter.putObject({
-        kind: validated.kind,
-        storedFileName: pending.storedFileName,
-        mimeType: validated.mimeType,
-        buffer: validated.buffer,
-        storageKey: pending.storageKey,
-      });
-
-      const head = await adapter.headObject({
-        provider: stored.provider,
-        storageKey: stored.storageKey,
-        storedFileName: pending.storedFileName,
-      });
-      if (!head.exists || head.sizeBytes <= 0) {
-        return res.status(502).json({
-          error: 'Upload completed but post-upload accessibility verification failed. Please retry.',
-        });
-      }
-
-      const verifiedMeta: StoreAssetMeta = {
-        ...pending,
-        sizeBytes: stored.sizeBytes,
-        sha256: stored.sha256,
-        storageProvider: stored.provider,
-        storageKey: stored.storageKey,
-        verified: true,
-        verifiedAt: new Date().toISOString(),
-      };
-      pendingUploadSessions.delete(assetId);
-      await saveStoreAssetMeta(verifiedMeta);
-
-      return res.json({
-        success: true,
-        assetId,
-        kind: verifiedMeta.kind,
-        fileName: verifiedMeta.originalFileName,
-        mimeType: verifiedMeta.mimeType,
-        sizeBytes: verifiedMeta.sizeBytes,
-        sha256: verifiedMeta.sha256,
-        storageProvider: verifiedMeta.storageProvider,
-        verified: true,
-        publicUrl:
-          verifiedMeta.kind === 'deliverable'
-            ? null
-            : `/api/store/assets/public/${encodeURIComponent(assetId)}`,
-      });
-    } catch (err: any) {
-      return res.status(500).json({ error: err.message || 'Binary asset upload failed.' });
-    }
-  }
-);
-
-// Phase 2B: Verify direct external PUT upload (checks existence + byte size via provider HEAD)
-app.post('/api/admin/store/upload-verify', async (req, res) => {
-  try {
-    const authUser = await verifyFirebaseAuthRequest(req);
-    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
-      return res.status(403).json({ error: 'Authorized administrator access required.' });
-    }
-    const assetId = String(req.body?.assetId || '').trim();
-    if (!isValidAssetId(assetId)) {
-      return res.status(400).json({ error: 'Invalid assetId.' });
-    }
-    const rawUploadToken = String(req.body?.uploadToken || req.headers['x-upload-token'] || '').trim();
-    const existingVerified = await resolveStoreAssetMeta(assetId);
-    const pending =
-      pendingUploadSessions.get(assetId) ||
-      (rawUploadToken ? verifyUploadSessionToken(rawUploadToken, assetId, authUser.uid) : null);
-    const meta = existingVerified || pending;
-    if (!meta) {
-      return res.status(404).json({ error: 'Uploaded asset session not found.' });
-    }
-    if (pending && pending.uploadedByUid !== authUser.uid) {
-      return res.status(403).json({ error: 'Cannot verify an upload session owned by another administrator.' });
-    }
-
-    const adapter = getStorageAdapterForKind(meta.kind);
-    const head = await adapter.headObject({
-      provider: meta.storageProvider,
-      storageKey: meta.storageKey || buildStoreObjectKey(meta.kind, meta.storedFileName),
-      storedFileName: meta.storedFileName,
-    });
-    if (!head.exists || head.sizeBytes <= 0) {
-      return res.status(400).json({
-        error: 'Uploaded file is missing or empty in storage. Upload verification failed.',
-      });
-    }
-    if (head.sizeBytes > STORE_ASSET_LIMITS_BYTES[meta.kind]) {
-      await adapter.deleteObject({
-        provider: meta.storageProvider,
-        storageKey: meta.storageKey,
-        storedFileName: meta.storedFileName,
-      });
-      pendingUploadSessions.delete(assetId);
-      return res.status(400).json({
-        error: 'Uploaded object exceeded allowed size limit and was rejected.',
-      });
-    }
-
-    const verifiedMeta: StoreAssetMeta = {
-      ...meta,
-      sizeBytes: head.sizeBytes,
-      verified: true,
-      verifiedAt: new Date().toISOString(),
-    };
-    pendingUploadSessions.delete(assetId);
-    await saveStoreAssetMeta(verifiedMeta);
-
-    return res.json({
-      success: true,
-      assetId,
-      kind: verifiedMeta.kind,
-      fileName: verifiedMeta.originalFileName,
-      mimeType: verifiedMeta.mimeType,
-      sizeBytes: verifiedMeta.sizeBytes,
-      sha256: verifiedMeta.sha256,
-      storageProvider: verifiedMeta.storageProvider,
-      verified: true,
-      publicUrl:
-        verifiedMeta.kind === 'deliverable'
-          ? null
-          : `/api/store/assets/public/${encodeURIComponent(assetId)}`,
-    });
-  } catch (err: any) {
-    return res.status(500).json({ error: err.message || 'Upload verification failed.' });
-  }
-});
-
-// Delete orphaned asset cleanly (protects any asset referenced by a customer purchase)
-app.delete('/api/admin/store/assets/:assetId', async (req, res) => {
-  try {
-    const authUser = await verifyFirebaseAuthRequest(req);
-    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
-      return res.status(403).json({ error: 'Authorized administrator access required.' });
-    }
-    const assetId = String(req.params.assetId || '').trim();
-    if (!isValidAssetId(assetId)) {
-      return res.status(400).json({ error: 'Invalid assetId.' });
-    }
-    pendingUploadSessions.delete(assetId);
-    const result = await cleanupObsoleteAssetIfUnreferenced(
-      assetId,
-      req.query.productId ? String(req.query.productId) : undefined
-    );
-    return res.json({ success: true, ...result });
-  } catch (err: any) {
-    return res.status(500).json({ error: err.message });
-  }
-});
-
-// Backward-compatible Base64 Store Asset Upload (routes through storage adapter + post-upload verify)
+// Store Asset Upload (Admin-only, no Firebase Storage dependency)
 app.post('/api/admin/store/upload-asset', async (req, res) => {
   try {
     const authUser = await verifyFirebaseAuthRequest(req);
@@ -5414,14 +4786,14 @@ app.post('/api/admin/store/upload-asset', async (req, res) => {
     const assetId = `${prefix}_${Date.now()}_${crypto.randomBytes(5).toString('hex')}`;
     const ext = path.extname(validated.fileName) || '';
     const storedFileName = `${assetId}${ext}`;
+    const targetDir =
+      validated.kind === 'deliverable' ? STORE_ASSETS_PRIVATE_DIR : STORE_ASSETS_PUBLIC_DIR;
+    const targetPath = resolveContainedAssetPath(targetDir, storedFileName);
+    if (!targetPath) {
+      return res.status(400).json({ error: 'Invalid file destination path.' });
+    }
 
-    const adapter = getStorageAdapterForKind(validated.kind);
-    const stored = await adapter.putObject({
-      kind: validated.kind,
-      storedFileName,
-      mimeType: validated.mimeType,
-      buffer: validated.buffer,
-    });
+    fs.writeFileSync(targetPath, validated.buffer);
 
     const meta: StoreAssetMeta = {
       assetId,
@@ -5429,17 +4801,13 @@ app.post('/api/admin/store/upload-asset', async (req, res) => {
       originalFileName: validated.fileName,
       storedFileName,
       mimeType: validated.mimeType,
-      sizeBytes: stored.sizeBytes,
-      sha256: stored.sha256,
-      storageProvider: stored.provider,
-      storageKey: stored.storageKey,
-      verified: true,
-      verifiedAt: new Date().toISOString(),
+      sizeBytes: validated.buffer.length,
       uploadedByUid: authUser.uid,
       productId: productId ? String(productId).trim().slice(0, 128) : undefined,
       createdAt: new Date().toISOString(),
     };
-    await saveStoreAssetMeta(meta);
+    storeAssetsStore.set(assetId, meta);
+    saveJsonFile('store_assets_meta.json', Object.fromEntries(storeAssetsStore));
 
     return res.json({
       success: true,
@@ -5448,9 +4816,7 @@ app.post('/api/admin/store/upload-asset', async (req, res) => {
       fileName: meta.originalFileName,
       mimeType: meta.mimeType,
       sizeBytes: meta.sizeBytes,
-      sha256: meta.sha256,
-      storageProvider: meta.storageProvider,
-      verified: true,
+      // Only cover and preview assets get a public fetch URL; deliverables strictly require verified purchase
       publicUrl:
         meta.kind === 'deliverable'
           ? null
@@ -5462,26 +4828,22 @@ app.post('/api/admin/store/upload-asset', async (req, res) => {
 });
 
 // Public Asset Serving ONLY for covers & sample previews (NEVER private deliverables)
-app.get('/api/store/assets/public/:assetId', async (req, res) => {
+app.get('/api/store/assets/public/:assetId', (req, res) => {
   try {
     const assetId = String(req.params.assetId || '').trim();
     if (!isValidAssetId(assetId)) {
       return res.status(400).json({ error: 'Invalid asset ID.' });
     }
-    const meta = await resolveStoreAssetMeta(assetId);
+    const meta = storeAssetsStore.get(assetId);
     if (!meta || (meta.kind !== 'cover' && meta.kind !== 'preview')) {
       return res.status(404).json({ error: 'Public store asset not found.' });
     }
-    const retrieved = await publicStorageAdapter.getObjectBuffer({
-      provider: meta.storageProvider,
-      storageKey: meta.storageKey,
-      storedFileName: meta.storedFileName,
-    });
-    if (!retrieved || !retrieved.buffer.length) {
-      return res.status(404).json({ error: 'Asset file missing in storage.' });
+    const filePath = resolveContainedAssetPath(STORE_ASSETS_PUBLIC_DIR, meta.storedFileName);
+    if (!filePath || !fs.existsSync(filePath)) {
+      return res.status(404).json({ error: 'Asset file missing on disk.' });
     }
 
-    res.setHeader('Content-Type', meta.mimeType || retrieved.mimeType || 'application/octet-stream');
+    res.setHeader('Content-Type', meta.mimeType || 'application/octet-stream');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'public, max-age=3600');
     if (meta.kind === 'preview' && req.query.download === '1') {
@@ -5495,7 +4857,7 @@ app.get('/api/store/assets/public/:assetId', async (req, res) => {
         `inline; filename="${sanitizeUploadFileName(meta.originalFileName)}"`
       );
     }
-    return res.send(retrieved.buffer);
+    return fs.createReadStream(filePath).pipe(res);
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
   }
@@ -5509,25 +4871,22 @@ app.get('/api/store/purchases/:purchaseId/access', async (req, res) => {
       return res.status(401).json({ error: 'Authentication required to access purchased digital content.' });
     }
     const purchaseId = String(req.params.purchaseId || '').trim();
-    const purchase = await resolvePurchaseRecord(purchaseId);
+    const purchase = purchasesStore.get(purchaseId);
     const isAdminCaller = isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified);
     const check = canUserAccessPurchaseDeliverable(purchase, authUser.uid, isAdminCaller);
     if (!check.allowed || !purchase) {
       return res.status(purchase ? 403 : 404).json({ error: check.reason || 'Access denied.' });
     }
 
-    const product = await resolvePaidProduct(purchase.productId);
+    const product = paidProductsStore.get(purchase.productId);
     const fileId = product?.digitalFileId || purchase.digitalFileIdSnapshot;
-    const fileMeta = fileId && isValidAssetId(fileId) ? await resolveStoreAssetMeta(fileId) : undefined;
-    let deliverableAvailable = false;
-    if (fileMeta && fileMeta.kind === 'deliverable') {
-      const head = await privateStorageAdapter.headObject({
-        provider: fileMeta.storageProvider,
-        storageKey: fileMeta.storageKey || buildStoreObjectKey('deliverable', fileMeta.storedFileName),
-        storedFileName: fileMeta.storedFileName,
-      });
-      deliverableAvailable = head.exists && head.sizeBytes > 0;
-    }
+    const fileMeta = fileId && isValidAssetId(fileId) ? storeAssetsStore.get(fileId) : undefined;
+    const deliverableAvailable = Boolean(
+      fileMeta &&
+        fileMeta.kind === 'deliverable' &&
+        resolveContainedAssetPath(STORE_ASSETS_PRIVATE_DIR, fileMeta.storedFileName) &&
+        fs.existsSync(resolveContainedAssetPath(STORE_ASSETS_PRIVATE_DIR, fileMeta.storedFileName)!)
+    );
 
     return res.json({
       success: true,
@@ -5562,59 +4921,6 @@ app.get('/api/store/purchases/:purchaseId/access', async (req, res) => {
   }
 });
 
-// Protected Short-Lived Signed Download URL (Requires verified Cashfree purchase or admin; never exposes permanent URLs)
-app.get('/api/store/purchases/:purchaseId/signed-url', async (req, res) => {
-  try {
-    const authUser = await verifyFirebaseAuthRequest(req);
-    if (!authUser) {
-      return res.status(401).json({ error: 'Sign in required to request a download link.' });
-    }
-    const purchaseId = String(req.params.purchaseId || '').trim();
-    const purchase = await resolvePurchaseRecord(purchaseId);
-    const isAdminCaller = isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified);
-    const check = canUserAccessPurchaseDeliverable(purchase, authUser.uid, isAdminCaller);
-    if (!check.allowed || !purchase) {
-      return res.status(purchase ? 403 : 404).json({ error: check.reason || 'Unauthorized download.' });
-    }
-
-    const product = await resolvePaidProduct(purchase.productId);
-    const fileId = product?.digitalFileId || purchase.digitalFileIdSnapshot;
-    const fileMeta = fileId && isValidAssetId(fileId) ? await resolveStoreAssetMeta(fileId) : undefined;
-    if (!fileMeta || fileMeta.kind !== 'deliverable') {
-      return res.status(404).json({ error: 'No uploaded binary deliverable attached to this purchase.' });
-    }
-
-    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
-    const safeName = sanitizeUploadFileName(fileMeta.originalFileName);
-    const signed = await privateStorageAdapter.createSignedDownloadUrl({
-      provider: fileMeta.storageProvider,
-      storageKey: fileMeta.storageKey || buildStoreObjectKey('deliverable', fileMeta.storedFileName),
-      storedFileName: fileMeta.storedFileName,
-      expiresSeconds: 120,
-      downloadFileName: safeName,
-    });
-
-    if (signed) {
-      return res.json({
-        success: true,
-        signedUrl: signed.signedUrl,
-        expiresInSeconds: signed.expiresInSeconds,
-        fileName: safeName,
-      });
-    }
-
-    return res.json({
-      success: true,
-      signedUrl: `/api/store/purchases/${encodeURIComponent(purchaseId)}/download`,
-      expiresInSeconds: 120,
-      fileName: safeName,
-      requiresAuthHeader: true,
-    });
-  } catch (err: any) {
-    return res.status(500).json({ error: err.message });
-  }
-});
-
 // Protected Digital File Download (Requires verified purchase or admin)
 app.get('/api/store/purchases/:purchaseId/download', async (req, res) => {
   try {
@@ -5623,33 +4929,28 @@ app.get('/api/store/purchases/:purchaseId/download', async (req, res) => {
       return res.status(401).json({ error: 'Sign in required to download purchased digital files.' });
     }
     const purchaseId = String(req.params.purchaseId || '').trim();
-    const purchase = await resolvePurchaseRecord(purchaseId);
+    const purchase = purchasesStore.get(purchaseId);
     const isAdminCaller = isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified);
     const check = canUserAccessPurchaseDeliverable(purchase, authUser.uid, isAdminCaller);
     if (!check.allowed || !purchase) {
       return res.status(purchase ? 403 : 404).json({ error: check.reason || 'Unauthorized download.' });
     }
 
-    const product = await resolvePaidProduct(purchase.productId);
+    const product = paidProductsStore.get(purchase.productId);
     const fileId = product?.digitalFileId || purchase.digitalFileIdSnapshot;
-    const fileMeta = fileId && isValidAssetId(fileId) ? await resolveStoreAssetMeta(fileId) : undefined;
+    const fileMeta = fileId && isValidAssetId(fileId) ? storeAssetsStore.get(fileId) : undefined;
 
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'private, no-store, max-age=0');
 
     if (fileMeta && fileMeta.kind === 'deliverable') {
-      const retrieved = await privateStorageAdapter.getObjectBuffer({
-        provider: fileMeta.storageProvider,
-        storageKey: fileMeta.storageKey,
-        storedFileName: fileMeta.storedFileName,
-      });
-      if (retrieved && retrieved.buffer.length > 0) {
+      const filePath = resolveContainedAssetPath(STORE_ASSETS_PRIVATE_DIR, fileMeta.storedFileName);
+      if (filePath && fs.existsSync(filePath)) {
         const safeName = sanitizeUploadFileName(fileMeta.originalFileName);
         const mode = req.query.mode === 'inline' ? 'inline' : 'attachment';
-        res.setHeader('Content-Type', fileMeta.mimeType || retrieved.mimeType || 'application/octet-stream');
-        res.setHeader('Content-Length', String(retrieved.buffer.length));
+        res.setHeader('Content-Type', fileMeta.mimeType || 'application/octet-stream');
         res.setHeader('Content-Disposition', `${mode}; filename="${safeName}"`);
-        return res.send(retrieved.buffer);
+        return fs.createReadStream(filePath).pipe(res);
       }
     }
 
@@ -5924,7 +5225,7 @@ app.post('/api/payments/cashfree/create-order', async (req, res) => {
       return res.status(401).json({ error: 'Sign in with your verified account to start checkout.' });
     }
     const { productId, couponCode, userName, customerPhone, returnTab } = req.body || {};
-    const product = await resolvePaidProduct(String(productId || ''));
+    const product = paidProductsStore.get(String(productId || ''));
     if (!product) {
       return res.status(404).json({ error: 'Selected paid product was not found.' });
     }
@@ -6081,7 +5382,8 @@ app.post('/api/payments/cashfree/create-order', async (req, res) => {
       createdAt: now,
       updatedAt: now,
     };
-    await savePurchaseSnapshot(pendingPurchase);
+    purchasesStore.set(purchaseId, pendingPurchase);
+    saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
     broadcastEvent('purchases_updated', { purchase: pendingPurchase });
 
     return res.json({
@@ -6109,7 +5411,7 @@ app.post('/api/payments/cashfree/verify', async (req, res) => {
       return res.status(401).json({ error: 'Authentication required for payment verification.' });
     }
     const { purchaseId, orderId } = req.body || {};
-    let purchase = purchaseId ? await resolvePurchaseRecord(String(purchaseId)) : undefined;
+    let purchase = purchaseId ? purchasesStore.get(String(purchaseId)) : undefined;
     if (!purchase && orderId) {
       purchase = Array.from(purchasesStore.values()).find(
         (p) => p.orderId === String(orderId) && p.userId === authUser.uid
@@ -6458,7 +5760,8 @@ app.post('/api/admin/purchases/grant-direct', async (req, res) => {
       updatedAt: now,
       verifiedAt: now,
     };
-    await savePurchaseSnapshot(purchase);
+    purchasesStore.set(id, purchase);
+    saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
     const targetUser = usersStore.get(String(userId));
     if (targetUser) {
       targetUser.hasPaidPackage = true;
@@ -6490,31 +5793,12 @@ app.get('/api/health', (_req, res) => {
   return res.json({ status: 'ok', port, timestamp: new Date().toISOString() });
 });
 
-// Ensure unmatched /api/* routes and /api middleware errors always return JSON (never SPA HTML)
-app.use('/api', (req, res) => {
-  return res.status(404).json({
-    error: `Upload/API endpoint not found: ${req.method} ${req.originalUrl}`,
-    code: 'API_ROUTE_NOT_FOUND',
-  });
-});
-
-app.use('/api', (err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
-  const statusCode =
-    err?.statusCode || err?.status || (err?.type === 'entity.too.large' ? 413 : 500);
-  const message =
-    err?.type === 'entity.too.large'
-      ? 'Uploaded file exceeds the maximum allowed payload size (25 MB).'
-      : err?.message || 'Unexpected backend API error.';
-  return res.status(statusCode).json({ error: message, code: 'API_ERROR' });
-});
-
 // Recalculate leaderboard cleanly on startup from verified real evaluations
 recalculateLeaderboard();
 
-// Mount Vite or serve static assets in non-serverless environments
-async function startServer() {
-  if (!isProduction && !isServerlessRuntime) {
-    const { createServer: createViteServer } = await import('vite');
+// Mount Vite or serve static assets in production
+function startServer() {
+  if (!isProduction) {
     const vitePromise = createViteServer({
       server: {
         middlewareMode: true,
@@ -6532,7 +5816,7 @@ async function startServer() {
         next(err);
       }
     });
-  } else if (!isServerlessRuntime) {
+  } else {
     const distPath = path.resolve(process.cwd(), 'dist');
     if (fs.existsSync(distPath)) {
       app.use(express.static(distPath));
@@ -6552,9 +5836,4 @@ async function startServer() {
   });
 }
 
-if (!isServerlessRuntime) {
-  void startServer();
-}
-
-export { app };
-export default app;
+startServer();

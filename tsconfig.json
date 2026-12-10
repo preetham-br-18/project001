@@ -19,6 +19,6 @@
       "@/*": ["./*"]
     }
   },
-  "include": ["src", "api", "server.ts"],
+  "include": ["src", "server.ts"],
   "exclude": ["node_modules", "dist", "firestore.rules.test.ts"]
 }

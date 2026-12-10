@@ -55,18 +55,13 @@ import {
 } from '../utils/documentSecurity';
 import {
   applyOfferToProduct,
-  applyProductStatusFlags,
   computeDiscountPercentage,
   computeMonetizationAnalytics,
-  deriveProductStatus,
   isProductAvailableForPurchase,
   roundMoney,
   validateOfferDraft,
   validateProductDraft
 } from '../utils/pricingUtils';
-import {
-  validateClientStoreFile,
-} from '../utils/storeUploadValidation';
 import {
   buildDeterministicApplicationId,
   normalizeAndValidateExternalUrl,
@@ -8171,17 +8166,11 @@ class DataService {
     if (errMsg) throw new Error(errMsg);
 
     const now = new Date().toISOString();
+    const orig = roundMoney(Number(product.originalPrice));
     const sell = roundMoney(Number(product.sellingPrice));
-    const hasOriginal =
-      product.originalPrice !== undefined &&
-      product.originalPrice !== null &&
-      String(product.originalPrice).trim() !== '';
-    const orig = roundMoney(hasOriginal ? Number(product.originalPrice) : sell);
-    const statusFlags = applyProductStatusFlags(deriveProductStatus(product));
     const cleanList = (arr?: string[]) =>
       Array.isArray(arr) ? arr.map((item) => item.trim()).filter(Boolean) : undefined;
 
-    const cleanFileId = product.digitalFileId?.trim() || undefined;
     const normalized: PaidProduct = {
       ...product,
       id: product.id.trim().replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase(),
@@ -8190,20 +8179,6 @@ class DataService {
       description: product.description.trim(),
       fullDetails: (product.fullDetails || product.description).trim(),
       category: product.category.trim(),
-      status: statusFlags.status,
-      isActive: statusFlags.isActive,
-      isVisible: statusFlags.isVisible,
-      version: (product.version || '1.0').trim(),
-      uploadStatus: cleanFileId
-        ? product.uploadStatus === 'failed'
-          ? 'failed'
-          : 'ready'
-        : product.uploadStatus === 'failed'
-        ? 'failed'
-        : 'none',
-      uploadErrorMessage: undefined,
-      storageProvider: product.storageProvider?.trim() || undefined,
-      digitalFileSha256: product.digitalFileSha256?.trim() || undefined,
       originalPrice: orig,
       sellingPrice: sell,
       discountPercentage: computeDiscountPercentage(orig, sell),
@@ -8223,12 +8198,8 @@ class DataService {
       previewSampleText: product.previewSampleText?.trim() || undefined,
       previewFileUrl: product.previewFileUrl?.trim() || undefined,
       previewFileName: product.previewFileName?.trim() || undefined,
-      digitalFileId: cleanFileId,
-      digitalFileName: cleanFileId ? product.digitalFileName?.trim() || undefined : undefined,
-      digitalFileSizeBytes:
-        cleanFileId && Number.isFinite(Number(product.digitalFileSizeBytes))
-          ? Math.max(0, Number(product.digitalFileSizeBytes))
-          : undefined,
+      digitalFileId: product.digitalFileId?.trim() || undefined,
+      digitalFileName: product.digitalFileName?.trim() || undefined,
       digitalFormat: product.digitalFormat?.trim() || undefined,
       accessDuration: (product.accessDuration || 'Lifetime').trim(),
       currency: (product.currency || 'INR').toUpperCase().trim(),
@@ -8237,55 +8208,48 @@ class DataService {
       updatedAt: now,
     };
 
-    const headers = await this.getAuthHeaders();
-    let serverSaved: PaidProduct | null = null;
-    try {
-      const res = await fetch('/api/paid-products', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(normalized),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data?.error || `Failed to save product (HTTP ${res.status}).`);
-      }
-      if (data?.product) {
-        serverSaved = data.product as PaidProduct;
-      }
-    } catch (e: any) {
-      throw new Error(
-        e?.message && !String(e.message).includes('Failed to fetch')
-          ? e.message
-          : 'Could not reach VirIntern server to save and verify this product. Check your connection and try again.'
-      );
-    }
-
-    const finalProduct = serverSaved || normalized;
     const all = this.getLocal<PaidProduct[]>('paid_products', [this.getDefaultSeedProduct()]);
-    const idx = all.findIndex((p) => p.id === finalProduct.id);
-    if (idx >= 0) all[idx] = finalProduct;
-    else all.push(finalProduct);
+    const idx = all.findIndex((p) => p.id === normalized.id);
+    if (idx >= 0) all[idx] = normalized;
+    else all.push(normalized);
     this.setLocal('paid_products', all);
     this.emit('paid_products', all);
 
     // Keep legacy DEFAULT_PACKAGE synced if editing completion package
-    if (finalProduct.id === DEFAULT_PACKAGE.id) {
+    if (normalized.id === DEFAULT_PACKAGE.id) {
       await this.updatePackageConfig({
-        id: finalProduct.id,
-        title: finalProduct.name,
-        price: finalProduct.sellingPrice,
-        originalPrice: finalProduct.originalPrice,
-        currency: finalProduct.currency,
-        description: finalProduct.description,
-        features: finalProduct.features,
-        isActive: finalProduct.isActive && finalProduct.isVisible,
+        id: normalized.id,
+        title: normalized.name,
+        price: normalized.sellingPrice,
+        originalPrice: normalized.originalPrice,
+        currency: normalized.currency,
+        description: normalized.description,
+        features: normalized.features,
+        isActive: normalized.isActive && normalized.isVisible,
         updatedAt: now,
       });
     }
 
     try {
+      const headers = await this.getAuthHeaders();
+      const res = await fetch('/api/paid-products', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(normalized),
+      });
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({}));
+        if (d?.error) throw new Error(d.error);
+      }
+    } catch (e: any) {
+      if (e?.message && !String(e.message).includes('Failed to fetch')) {
+        throw e;
+      }
+    }
+
+    try {
       if (await canQueryFirestoreWithAuth()) {
-        await withTimeout(setDoc(doc(db, 'paidProducts', finalProduct.id), cleanFirestoreData(finalProduct)), 6000);
+        await withTimeout(setDoc(doc(db, 'paidProducts', normalized.id), cleanFirestoreData(normalized)), 6000);
         const actorUid = auth.currentUser?.uid;
         if (actorUid) {
           const logId = `audit_prod_${Date.now()}`;
@@ -8298,8 +8262,8 @@ class DataService {
                 adminEmail: auth.currentUser?.email || '',
                 action: idx >= 0 ? 'UPDATE_PAID_PRODUCT' : 'CREATE_PAID_PRODUCT',
                 targetType: 'PRICING',
-                targetId: finalProduct.id,
-                reason: `${finalProduct.name} [${finalProduct.status || 'published'}] (${finalProduct.currency} ${finalProduct.sellingPrice}/${finalProduct.originalPrice})`,
+                targetId: normalized.id,
+                reason: `${normalized.name} (${normalized.currency} ${normalized.sellingPrice}/${normalized.originalPrice})`,
                 timestamp: now,
               })
             ),
@@ -8314,29 +8278,26 @@ class DataService {
       }
     }
 
-    return finalProduct;
+    return normalized;
   }
 
   public async deletePaidProduct(id: string): Promise<void> {
-    const headers = await this.getAuthHeaders();
-    const res = await fetch(`/api/paid-products/${encodeURIComponent(id)}`, { method: 'DELETE', headers });
-    if (!res.ok) {
-      const d = await res.json().catch(() => ({}));
-      throw new Error(d?.error || 'Could not delete product.');
-    }
-
     const all = this.getLocal<PaidProduct[]>('paid_products', []);
     const target = all.find((p) => p.id === id);
     const now = new Date().toISOString();
     if (target) {
       target.isDeleted = true;
-      target.status = 'unpublished';
       target.isActive = false;
       target.isVisible = false;
       target.updatedAt = now;
       this.setLocal('paid_products', all);
       this.emit('paid_products', all);
     }
+
+    try {
+      const headers = await this.getAuthHeaders();
+      await fetch(`/api/paid-products/${encodeURIComponent(id)}`, { method: 'DELETE', headers });
+    } catch {}
 
     try {
       if ((await canQueryFirestoreWithAuth()) && target) {
@@ -8933,345 +8894,31 @@ class DataService {
     return computeMonetizationAnalytics(products, offers, purchases);
   }
 
-  public async getStoreStorageStatus(): Promise<{
-    provider: string;
-    configured: boolean;
-    persistent: boolean;
-    directUploadSupported: boolean;
-    isServerless: boolean;
-    maxUploadBytes: number;
-    bucketName?: string;
-    summary: string;
-    warning?: string;
-    missingVars: string[];
-  } | null> {
-    try {
-      const headers = await this.getAuthHeaders();
-      const res = await fetch('/api/admin/store/storage-status', { headers });
-      const rawText = await res.text();
-      const trimmed = rawText.trimStart();
-      if (trimmed.startsWith('<')) {
-        return {
-          provider: 'supabase',
-          configured: false,
-          persistent: false,
-          directUploadSupported: false,
-          isServerless: false,
-          maxUploadBytes: 25 * 1024 * 1024,
-          summary: 'Storage API Route Unavailable',
-          warning: `The backend API route /api/admin/store/storage-status returned HTML (HTTP ${res.status}). Ensure the Express server is running.`,
-          missingVars: [],
-        };
-      }
-      const data = JSON.parse(rawText || '{}');
-      if (!res.ok) {
-        return {
-          provider: 'supabase',
-          configured: false,
-          persistent: false,
-          directUploadSupported: false,
-          isServerless: false,
-          maxUploadBytes: 25 * 1024 * 1024,
-          summary: `Storage Check Error (HTTP ${res.status})`,
-          warning: data?.error || `Storage check failed with HTTP ${res.status}.`,
-          missingVars: [],
-        };
-      }
-      return data?.status || null;
-    } catch {
-      return null;
-    }
-  }
-
-  public async deleteStoreAsset(assetId: string, productId?: string): Promise<boolean> {
-    try {
-      const headers = await this.getAuthHeaders();
-      const qs = productId ? `?productId=${encodeURIComponent(productId)}` : '';
-      const res = await fetch(`/api/admin/store/assets/${encodeURIComponent(assetId)}${qs}`, {
-        method: 'DELETE',
-        headers,
-      });
-      const data = await res.json().catch(() => ({}));
-      return Boolean(res.ok && data?.deleted);
-    } catch {
-      return false;
-    }
-  }
-
   public async uploadStoreAsset(params: {
     kind: 'cover' | 'preview' | 'deliverable';
-    file?: File;
-    fileName?: string;
-    mimeType?: string;
-    base64Data?: string;
+    fileName: string;
+    mimeType: string;
+    base64Data: string;
     productId?: string;
-    onProgress?: (percent: number) => void;
-    signal?: AbortSignal;
-    timeoutMs?: number;
   }): Promise<{
     assetId: string;
     kind: 'cover' | 'preview' | 'deliverable';
     fileName: string;
     mimeType: string;
     sizeBytes: number;
-    sha256?: string;
-    storageProvider?: string;
-    verified?: boolean;
     publicUrl: string | null;
   }> {
     const headers = await this.getAuthHeaders();
-    if (!headers.Authorization) {
-      throw new Error(
-        'Administrator authentication token is missing or expired. Please sign out and sign back in as an admin.'
-      );
+    const res = await fetch('/api/admin/store/upload-asset', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(params),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.assetId) {
+      throw new Error(data?.error || 'Asset upload failed.');
     }
-
-    // Legacy base64 path support
-    if (!params.file) {
-      const res = await fetch('/api/admin/store/upload-asset', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          kind: params.kind,
-          fileName: params.fileName,
-          mimeType: params.mimeType,
-          base64Data: params.base64Data,
-          productId: params.productId,
-        }),
-        signal: params.signal,
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data?.assetId) {
-        throw new Error(data?.error || `Asset upload failed (HTTP ${res.status}).`);
-      }
-      params.onProgress?.(100);
-      return data;
-    }
-
-    const file = params.file;
-    const precheck = validateClientStoreFile(file, params.kind);
-    if (precheck.ok === false) {
-      throw new Error(precheck.error);
-    }
-
-    if (params.signal?.aborted) {
-      throw new DOMException('Upload cancelled.', 'AbortError');
-    }
-
-    params.onProgress?.(4);
-
-    // Step 1: Initialize upload session on server
-    let initRes: Response;
-    try {
-      initRes = await fetch('/api/admin/store/upload-init', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          kind: params.kind,
-          fileName: precheck.fileName,
-          mimeType: precheck.mimeType,
-          sizeBytes: precheck.sizeBytes,
-          productId: params.productId,
-        }),
-        signal: params.signal,
-      });
-    } catch (networkErr: any) {
-      if (networkErr?.name === 'AbortError') throw networkErr;
-      throw new Error(
-        `Upload API route unreachable (/api/admin/store/upload-init): ${networkErr?.message || 'network failure'}.`
-      );
-    }
-
-    const rawInitText = await initRes.text();
-    const trimmedInit = rawInitText.trimStart();
-    if (trimmedInit.startsWith('<')) {
-      throw new Error(
-        `Upload API route unavailable (/api/admin/store/upload-init returned HTML HTTP ${initRes.status}). Verify Vercel /api routing and server deployment.`
-      );
-    }
-
-    let initData: any = {};
-    try {
-      initData = rawInitText ? JSON.parse(rawInitText) : {};
-    } catch {
-      throw new Error(
-        `Upload API returned invalid JSON (/api/admin/store/upload-init HTTP ${initRes.status}): ${trimmedInit.slice(0, 120) || 'empty response'}.`
-      );
-    }
-
-    if (!initRes.ok) {
-      throw new Error(
-        initData?.error ||
-          initData?.message ||
-          `Upload initialization failed (/api/admin/store/upload-init HTTP ${initRes.status}).`
-      );
-    }
-    if (!initData?.assetId || !initData?.target?.uploadUrl) {
-      throw new Error(
-        initData?.error ||
-          'Upload initialization succeeded without a storage target URL. Verify Supabase Storage configuration on the server.'
-      );
-    }
-
-    const assetId = String(initData.assetId);
-    const uploadToken = typeof initData.uploadToken === 'string' ? initData.uploadToken : undefined;
-    const target = initData.target as {
-      mode: 'direct_put' | 'server_binary';
-      provider: string;
-      uploadUrl: string;
-      method: 'PUT' | 'POST';
-      headers: Record<string, string>;
-    };
-
-    const runXhrUpload = (url: string, method: 'PUT' | 'POST', reqHeaders: Record<string, string>) =>
-      new Promise<{ status: number; responseText: string }>((resolve, reject) => {
-        const xhr = new XMLHttpRequest();
-        const timeoutMs = params.timeoutMs ?? 120_000;
-        xhr.open(method, url, true);
-        xhr.timeout = timeoutMs;
-        Object.entries(reqHeaders).forEach(([k, v]) => {
-          xhr.setRequestHeader(k, v);
-        });
-
-        const onAbort = () => {
-          xhr.abort();
-        };
-        if (params.signal) {
-          params.signal.addEventListener('abort', onAbort, { once: true });
-        }
-
-        xhr.upload.onprogress = (ev) => {
-          if (ev.lengthComputable && ev.total > 0) {
-            const pct = Math.min(94, Math.max(6, Math.round((ev.loaded / ev.total) * 90) + 5));
-            params.onProgress?.(pct);
-          }
-        };
-
-        xhr.onload = () => {
-          params.signal?.removeEventListener('abort', onAbort);
-          resolve({ status: xhr.status, responseText: xhr.responseText || '' });
-        };
-
-        xhr.onerror = () => {
-          params.signal?.removeEventListener('abort', onAbort);
-          reject(
-            new Error(
-              target.mode === 'direct_put'
-                ? 'Network or storage CORS error while uploading file. Verify your bucket CORS settings allow PUT from this origin, then retry.'
-                : 'Network error while uploading file. Check your connection and retry.'
-            )
-          );
-        };
-
-        xhr.ontimeout = () => {
-          params.signal?.removeEventListener('abort', onAbort);
-          reject(new Error('Upload timed out due to a slow or interrupted network connection. Please retry.'));
-        };
-
-        xhr.onabort = () => {
-          params.signal?.removeEventListener('abort', onAbort);
-          reject(new DOMException('Upload cancelled by administrator.', 'AbortError'));
-        };
-
-        xhr.send(file);
-      });
-
-    try {
-      if (target.mode === 'direct_put') {
-        let shouldFallbackToServerProxy = false;
-        try {
-          const putResult = await runXhrUpload(target.uploadUrl, 'PUT', target.headers);
-          if (putResult.status >= 200 && putResult.status < 300) {
-            params.onProgress?.(96);
-
-            // Step 3: Verify existence and non-zero byte size in Supabase Storage before marking ready
-            const verifyHeaders: Record<string, string> = { ...headers };
-            if (uploadToken) {
-              verifyHeaders['x-upload-token'] = uploadToken;
-            }
-            const verifyRes = await fetch('/api/admin/store/upload-verify', {
-              method: 'POST',
-              headers: verifyHeaders,
-              body: JSON.stringify({ assetId, uploadToken }),
-              signal: params.signal,
-            });
-            const rawVerifyText = await verifyRes.text();
-            let verifyData: any = {};
-            try {
-              verifyData = rawVerifyText ? JSON.parse(rawVerifyText) : {};
-            } catch {
-              throw new Error(
-                `Upload verification API returned invalid JSON (/api/admin/store/upload-verify HTTP ${verifyRes.status}): ${rawVerifyText.trimStart().slice(0, 120) || 'empty response'}.`
-              );
-            }
-            if (!verifyRes.ok || !verifyData?.verified) {
-              throw new Error(
-                verifyData?.error ||
-                  `Post-upload verification failed (/api/admin/store/upload-verify HTTP ${verifyRes.status}). Please retry upload.`
-              );
-            }
-            params.onProgress?.(100);
-            return verifyData;
-          }
-          if (file.size <= 24 * 1024 * 1024) {
-            shouldFallbackToServerProxy = true;
-          } else {
-            throw new Error(
-              `Supabase Storage rejected upload (HTTP ${putResult.status}). Please verify storage credentials or retry.`
-            );
-          }
-        } catch (directErr: any) {
-          if (directErr?.name === 'AbortError' || params.signal?.aborted) {
-            throw directErr;
-          }
-          if (file.size <= 24 * 1024 * 1024) {
-            shouldFallbackToServerProxy = true;
-          } else {
-            throw directErr;
-          }
-        }
-
-        if (!shouldFallbackToServerProxy) {
-          throw new Error('Direct storage upload could not complete.');
-        }
-      }
-
-      // Server binary streaming proxy into Supabase Storage (raw bytes, zero base64 inflation)
-      const binaryUploadUrl = `/api/admin/store/upload-binary?assetId=${encodeURIComponent(assetId)}`;
-      const binaryHeaders: Record<string, string> = {
-        'Content-Type': 'application/octet-stream',
-      };
-      if (headers.Authorization) {
-        binaryHeaders.Authorization = headers.Authorization;
-      }
-      if (uploadToken) {
-        binaryHeaders['x-upload-token'] = uploadToken;
-      }
-      const binResult = await runXhrUpload(binaryUploadUrl, 'POST', binaryHeaders);
-      const parsed = (() => {
-        try {
-          return JSON.parse(binResult.responseText || '{}');
-        } catch {
-          return null;
-        }
-      })();
-      if (parsed === null) {
-        throw new Error(
-          `Binary upload API returned invalid JSON (/api/admin/store/upload-binary HTTP ${binResult.status}): ${binResult.responseText.trimStart().slice(0, 120) || 'empty response'}.`
-        );
-      }
-      if (binResult.status < 200 || binResult.status >= 300 || !parsed?.assetId) {
-        throw new Error(
-          parsed?.error || `Binary upload failed (/api/admin/store/upload-binary HTTP ${binResult.status}).`
-        );
-      }
-      params.onProgress?.(100);
-      return parsed;
-    } catch (err: any) {
-      // Clean up unfinished upload session
-      await this.deleteStoreAsset(assetId, params.productId).catch(() => {});
-      throw err;
-    }
+    return data;
   }
 
   public async getProtectedPurchaseAccess(
