@@ -9086,7 +9086,7 @@ class DataService {
     const trimmedInit = rawInitText.trimStart();
     if (trimmedInit.startsWith('<')) {
       throw new Error(
-        `Upload API route unavailable (/api/admin/store/upload-init returned HTML HTTP ${initRes.status}). Make sure the Express backend server is running and serving /api routes.`
+        `Upload API route unavailable (/api/admin/store/upload-init returned HTML HTTP ${initRes.status}). Verify Vercel /api routing and server deployment.`
       );
     }
 
@@ -9095,7 +9095,7 @@ class DataService {
       initData = rawInitText ? JSON.parse(rawInitText) : {};
     } catch {
       throw new Error(
-        `Upload API returned invalid JSON (HTTP ${initRes.status}): ${trimmedInit.slice(0, 120) || 'empty response'}.`
+        `Upload API returned invalid JSON (/api/admin/store/upload-init HTTP ${initRes.status}): ${trimmedInit.slice(0, 120) || 'empty response'}.`
       );
     }
 
@@ -9103,7 +9103,7 @@ class DataService {
       throw new Error(
         initData?.error ||
           initData?.message ||
-          `Upload initialization failed (HTTP ${initRes.status}).`
+          `Upload initialization failed (/api/admin/store/upload-init HTTP ${initRes.status}).`
       );
     }
     if (!initData?.assetId || !initData?.target?.uploadUrl) {
@@ -9114,6 +9114,7 @@ class DataService {
     }
 
     const assetId = String(initData.assetId);
+    const uploadToken = typeof initData.uploadToken === 'string' ? initData.uploadToken : undefined;
     const target = initData.target as {
       mode: 'direct_put' | 'server_binary';
       provider: string;
@@ -9184,15 +9185,30 @@ class DataService {
             params.onProgress?.(96);
 
             // Step 3: Verify existence and non-zero byte size in Supabase Storage before marking ready
+            const verifyHeaders: Record<string, string> = { ...headers };
+            if (uploadToken) {
+              verifyHeaders['x-upload-token'] = uploadToken;
+            }
             const verifyRes = await fetch('/api/admin/store/upload-verify', {
               method: 'POST',
-              headers,
-              body: JSON.stringify({ assetId }),
+              headers: verifyHeaders,
+              body: JSON.stringify({ assetId, uploadToken }),
               signal: params.signal,
             });
-            const verifyData = await verifyRes.json().catch(() => ({}));
+            const rawVerifyText = await verifyRes.text();
+            let verifyData: any = {};
+            try {
+              verifyData = rawVerifyText ? JSON.parse(rawVerifyText) : {};
+            } catch {
+              throw new Error(
+                `Upload verification API returned invalid JSON (/api/admin/store/upload-verify HTTP ${verifyRes.status}): ${rawVerifyText.trimStart().slice(0, 120) || 'empty response'}.`
+              );
+            }
             if (!verifyRes.ok || !verifyData?.verified) {
-              throw new Error(verifyData?.error || 'Post-upload verification failed. Please retry upload.');
+              throw new Error(
+                verifyData?.error ||
+                  `Post-upload verification failed (/api/admin/store/upload-verify HTTP ${verifyRes.status}). Please retry upload.`
+              );
             }
             params.onProgress?.(100);
             return verifyData;
@@ -9228,16 +9244,26 @@ class DataService {
       if (headers.Authorization) {
         binaryHeaders.Authorization = headers.Authorization;
       }
+      if (uploadToken) {
+        binaryHeaders['x-upload-token'] = uploadToken;
+      }
       const binResult = await runXhrUpload(binaryUploadUrl, 'POST', binaryHeaders);
       const parsed = (() => {
         try {
           return JSON.parse(binResult.responseText || '{}');
         } catch {
-          return {};
+          return null;
         }
       })();
+      if (parsed === null) {
+        throw new Error(
+          `Binary upload API returned invalid JSON (/api/admin/store/upload-binary HTTP ${binResult.status}): ${binResult.responseText.trimStart().slice(0, 120) || 'empty response'}.`
+        );
+      }
       if (binResult.status < 200 || binResult.status >= 300 || !parsed?.assetId) {
-        throw new Error(parsed?.error || `Upload failed (HTTP ${binResult.status}).`);
+        throw new Error(
+          parsed?.error || `Binary upload failed (/api/admin/store/upload-binary HTTP ${binResult.status}).`
+        );
       }
       params.onProgress?.(100);
       return parsed;

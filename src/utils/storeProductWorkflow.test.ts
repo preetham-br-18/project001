@@ -21,6 +21,7 @@ import {
 } from './storeAssetSecurity';
 import {
   StoreStorageAdapter,
+  buildStoreMetaObjectKey,
   buildSupabaseAuthHeaders,
   getSupabaseConfig,
   resolveStorageStatus,
@@ -559,5 +560,131 @@ describe('VirIntern Store Admin Workflow, Upload Reliability & Storage Layer', (
       ).allowed,
       false
     );
+  });
+
+  it('persists and retrieves stateless JSON asset metadata in Supabase VirIntern bucket across cold Lambdas', async () => {
+    const remoteJsonObjects = new Map<string, string>();
+    const originalFetch = globalThis.fetch;
+
+    globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
+      const urlStr = String(input);
+      const method = (init?.method || 'GET').toUpperCase();
+      if (urlStr.includes('/storage/v1/object/VirIntern/') && method === 'POST') {
+        const key = urlStr.split('/storage/v1/object/VirIntern/')[1];
+        remoteJsonObjects.set(decodeURIComponent(key), String(init?.body || ''));
+        return new Response(JSON.stringify({ Key: key }), { status: 200 });
+      }
+      if (urlStr.includes('/storage/v1/object/authenticated/VirIntern/') && method === 'GET') {
+        const key = decodeURIComponent(urlStr.split('/storage/v1/object/authenticated/VirIntern/')[1]);
+        const stored = remoteJsonObjects.get(key);
+        if (!stored) {
+          return new Response(JSON.stringify({ error: 'not_found' }), { status: 404 });
+        }
+        return new Response(stored, {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (urlStr.includes('/storage/v1/object/VirIntern/') && method === 'DELETE') {
+        const key = decodeURIComponent(urlStr.split('/storage/v1/object/VirIntern/')[1]);
+        remoteJsonObjects.delete(key);
+        return new Response(JSON.stringify({ message: 'deleted' }), { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      const envConfig = {
+        STORE_STORAGE_PROVIDER: 'supabase',
+        SUPABASE_URL: 'https://demo-proj.supabase.co',
+        SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_unit_test_key',
+        SUPABASE_STORAGE_BUCKET: 'VirIntern',
+      };
+      const lambdaA = new StoreStorageAdapter(os.tmpdir(), envConfig);
+      const lambdaB = new StoreStorageAdapter(os.tmpdir(), envConfig);
+      const metaKey = buildStoreMetaObjectKey('dlv_cold_lambda_1');
+
+      const saved = await lambdaA.putJsonObject(metaKey, {
+        assetId: 'dlv_cold_lambda_1',
+        kind: 'deliverable',
+        originalFileName: 'handbook.pdf',
+        verified: true,
+      });
+      assert.equal(saved, true);
+
+      const loadedFromB = await lambdaB.getJsonObject<{ assetId: string; verified: boolean }>(metaKey);
+      assert.equal(loadedFromB?.assetId, 'dlv_cold_lambda_1');
+      assert.equal(loadedFromB?.verified, true);
+
+      const deleted = await lambdaB.deleteJsonObject(metaKey);
+      assert.equal(deleted, true);
+      assert.equal(await lambdaA.getJsonObject(metaKey), null);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('routes Vercel /api/* requests through api/index.ts serverless Express handler with JSON responses', async () => {
+    const repoRoot = process.cwd();
+    const vercelJsonPath = path.join(repoRoot, 'vercel.json');
+    const apiEntryPath = path.join(repoRoot, 'api', 'index.ts');
+
+    assert.equal(fs.existsSync(vercelJsonPath), true);
+    assert.equal(fs.existsSync(apiEntryPath), true);
+
+    const vercelConfig = JSON.parse(fs.readFileSync(vercelJsonPath, 'utf8'));
+    const apiRewrite = vercelConfig.rewrites?.find((r: any) => r.source === '/api/(.*)');
+    assert.equal(apiRewrite?.destination, '/api/index');
+
+    const prevVercel = process.env.VERCEL;
+    process.env.VERCEL = '1';
+    try {
+      const mod = await import('../../api/index.ts');
+      const handler = mod.default;
+      assert.equal(typeof handler, 'function');
+
+      const server = http.createServer((req, res) => handler(req, res));
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+      const addr = server.address();
+      assert.ok(addr && typeof addr === 'object');
+      const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+      try {
+        const healthRes = await fetch(`${baseUrl}/api/health`);
+        assert.equal(healthRes.status, 200);
+        const healthJson = await healthRes.json();
+        assert.equal(healthJson.status, 'ok');
+
+        const uploadInitRes = await fetch(`${baseUrl}/api/admin/store/upload-init`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            kind: 'cover',
+            fileName: 'cover.png',
+            mimeType: 'image/png',
+            sizeBytes: 1024,
+          }),
+        });
+        assert.equal(uploadInitRes.status, 401);
+        assert.match(uploadInitRes.headers.get('content-type') || '', /application\/json/i);
+        const uploadInitJson = await uploadInitRes.json();
+        assert.equal(uploadInitJson.code, 'AUTH_REQUIRED');
+
+        const missingApiRes = await fetch(`${baseUrl}/api/nonexistent-store-route`);
+        assert.equal(missingApiRes.status, 404);
+        assert.match(missingApiRes.headers.get('content-type') || '', /application\/json/i);
+        const missingApiJson = await missingApiRes.json();
+        assert.equal(missingApiJson.code, 'API_ROUTE_NOT_FOUND');
+
+        const dlRes = await fetch(`${baseUrl}/api/store/purchases/pur_missing/signed-url`);
+        assert.equal(dlRes.status, 401);
+        assert.match(dlRes.headers.get('content-type') || '', /application\/json/i);
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    } finally {
+      if (prevVercel === undefined) delete process.env.VERCEL;
+      else process.env.VERCEL = prevVercel;
+    }
   });
 });

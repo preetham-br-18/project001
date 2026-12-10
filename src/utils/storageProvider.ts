@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import fs from 'fs';
+import path from 'path';
 import {
   StoreAssetKind,
   StoreStorageProviderId,
@@ -200,11 +201,24 @@ export function buildStoreObjectKey(kind: StoreAssetKind, storedFileName: string
   return `store/${kind}/${safeBase}`;
 }
 
+export function buildStoreMetaObjectKey(assetId: string): string {
+  const safeId = String(assetId || '').replace(/[^a-zA-Z0-9._-]/g, '_');
+  return `store/_meta/${safeId}.json`;
+}
+
 export class StoreStorageAdapter {
+  private readonly envSource: NodeJS.ProcessEnv | (() => NodeJS.ProcessEnv);
+
   constructor(
     private readonly localAssetsDir: string,
-    private readonly env: NodeJS.ProcessEnv = process.env
-  ) {}
+    envSource: NodeJS.ProcessEnv | (() => NodeJS.ProcessEnv) = process.env
+  ) {
+    this.envSource = envSource;
+  }
+
+  private get env(): NodeJS.ProcessEnv {
+    return typeof this.envSource === 'function' ? this.envSource() : this.envSource;
+  }
 
   getStatus(): StorageProviderStatus {
     return resolveStorageStatus(this.env);
@@ -634,5 +648,105 @@ export class StoreStorageAdapter {
       return true;
     }
     return false;
+  }
+
+  private resolveLocalJsonPath(storageKey: string): string | null {
+    const safeFileName = storageKey.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const metaDir = path.join(this.localAssetsDir, '_meta');
+    return resolveContainedAssetPath(metaDir, safeFileName);
+  }
+
+  async putJsonObject(storageKey: string, payload: unknown): Promise<boolean> {
+    const body = JSON.stringify(payload);
+    const status = this.getStatus();
+    if (status.provider === 'supabase') {
+      const supa = getSupabaseConfig(this.env);
+      if (!supa.ready) return false;
+      try {
+        const uploadUrl = `${supa.url}/storage/v1/object/${encodeRfc3986Path(
+          supa.bucket
+        )}/${encodeRfc3986Path(storageKey)}`;
+        const res = await fetch(uploadUrl, {
+          method: 'POST',
+          headers: {
+            ...buildSupabaseAuthHeaders(supa.serviceRoleKey),
+            'Content-Type': 'application/json',
+            'x-upsert': 'true',
+          },
+          body,
+        });
+        return res.ok;
+      } catch {
+        return false;
+      }
+    }
+
+    try {
+      const localPath = this.resolveLocalJsonPath(storageKey);
+      if (!localPath) return false;
+      fs.mkdirSync(path.dirname(localPath), { recursive: true });
+      fs.writeFileSync(localPath, body, 'utf-8');
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async getJsonObject<T>(storageKey: string): Promise<T | null> {
+    const supa = getSupabaseConfig(this.env);
+    if (supa.ready && this.getStatus().provider === 'supabase') {
+      try {
+        const getUrl = `${supa.url}/storage/v1/object/authenticated/${encodeRfc3986Path(
+          supa.bucket
+        )}/${encodeRfc3986Path(storageKey)}`;
+        const res = await fetch(getUrl, {
+          method: 'GET',
+          headers: buildSupabaseAuthHeaders(supa.serviceRoleKey),
+        });
+        if (!res.ok) return null;
+        return (await res.json()) as T;
+      } catch {
+        return null;
+      }
+    }
+
+    try {
+      const localPath = this.resolveLocalJsonPath(storageKey);
+      if (!localPath || !fs.existsSync(localPath)) return null;
+      return JSON.parse(fs.readFileSync(localPath, 'utf-8')) as T;
+    } catch {
+      return null;
+    }
+  }
+
+  async deleteJsonObject(storageKey: string): Promise<boolean> {
+    const status = this.getStatus();
+    if (status.provider === 'supabase') {
+      const supa = getSupabaseConfig(this.env);
+      if (!supa.ready) return false;
+      try {
+        const delUrl = `${supa.url}/storage/v1/object/${encodeRfc3986Path(
+          supa.bucket
+        )}/${encodeRfc3986Path(storageKey)}`;
+        const res = await fetch(delUrl, {
+          method: 'DELETE',
+          headers: buildSupabaseAuthHeaders(supa.serviceRoleKey),
+        });
+        return res.ok || res.status === 404;
+      } catch {
+        return false;
+      }
+    }
+
+    try {
+      const localPath = this.resolveLocalJsonPath(storageKey);
+      if (localPath && fs.existsSync(localPath)) {
+        fs.unlinkSync(localPath);
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
   }
 }
