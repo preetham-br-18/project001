@@ -15,6 +15,11 @@ View your app in AI Studio: https://ai.studio/apps/678d1ac6-83b0-4db1-8af0-3463b
 
 1. Install dependencies:
    `npm install`
-2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
+2. Configure environment variables in `.env.local` (or hosting Environment Variables / Secrets):
+   - **Cashfree Payments (Server-Side)**:
+     - `CASHFREE_APP_ID`, `CASHFREE_SECRET_KEY`, `CASHFREE_ENV`
+   - **Gemini & Firebase**:
+     - `GEMINI_API_KEY`, `VITE_FIREBASE_*` (see `.env.example`)
 3. Run the app:
    `npm run dev`
+

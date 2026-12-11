@@ -12,8 +12,9 @@ import {
   ExternalLink,
   FileText,
   HelpCircle,
-  Layers,
+  KeyRound,
   Lock,
+  Mail,
   Package,
   RefreshCw,
   Search,
@@ -45,27 +46,68 @@ import {
   isProductAvailableForPurchase,
   isStoreProduct,
 } from '../utils/pricingUtils';
+import {
+  buildGoogleDriveAccessUrl,
+  extractGoogleDriveFileId,
+  isValidCustomerEmail,
+} from '../utils/googleDriveUtils';
+
+function resolvePurchaseDriveUrl(purchase: PurchaseRecord): string | null {
+  if (purchase.status !== 'successful' || purchase.accessStatus !== 'granted') return null;
+  const parsed = purchase.googleDriveUrlSnapshot
+    ? extractGoogleDriveFileId(purchase.googleDriveUrlSnapshot)
+    : { fileId: null, isFolder: false };
+  const fileId = purchase.googleDriveFileIdSnapshot || parsed.fileId || '';
+  if (!fileId) return purchase.googleDriveUrlSnapshot || null;
+  return (
+    buildGoogleDriveAccessUrl(fileId, {
+      isFolder: parsed.isFolder,
+      originalUrl: purchase.googleDriveUrlSnapshot,
+    }) ||
+    purchase.googleDriveUrlSnapshot ||
+    null
+  );
+}
 import { StoreProductCover } from './StoreProductCover';
 import { RevealSection, StaggerGrid, StaggerItem, TiltCard3D } from './MotionPrimitives';
 
 const LazyStoreHero3DScene = lazy(() => import('./3d/StoreHero3DScene'));
 
-declare global {
-  interface Window {
-    Cashfree?: (config: { mode: 'sandbox' | 'production' }) => {
-      checkout: (options: {
-        paymentSessionId: string;
-        redirectTarget?: '_self' | '_blank' | '_top' | '_modal';
-      }) => Promise<{
-        error?: { message?: string };
-        redirect?: boolean;
-        paymentDetails?: { paymentMessage?: string };
-      }>;
-    };
+const PENDING_STORE_ORDER_KEY = 'virintern_pending_store_order';
+
+interface PendingStoreOrderRef {
+  purchaseId: string;
+  orderId: string;
+  customerEmail: string;
+  productName: string;
+}
+
+function savePendingStoreOrder(ref: PendingStoreOrderRef): void {
+  if (typeof window === 'undefined') return;
+  try {
+    sessionStorage.setItem(PENDING_STORE_ORDER_KEY, JSON.stringify(ref));
+  } catch {}
+}
+
+function readPendingStoreOrder(): PendingStoreOrderRef | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = sessionStorage.getItem(PENDING_STORE_ORDER_KEY);
+    if (!raw) return null;
+    return JSON.parse(raw) as PendingStoreOrderRef;
+  } catch {
+    return null;
   }
 }
 
-function loadCashfreeSdk(): Promise<boolean> {
+function clearPendingStoreOrder(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    sessionStorage.removeItem(PENDING_STORE_ORDER_KEY);
+  } catch {}
+}
+
+function loadCashfreeStoreSdk(): Promise<boolean> {
   if (typeof window === 'undefined') return Promise.resolve(false);
   if (window.Cashfree) return Promise.resolve(true);
   return new Promise((resolve) => {
@@ -85,30 +127,33 @@ function loadCashfreeSdk(): Promise<boolean> {
   });
 }
 
-interface VirInternStoreViewProps {
-  initialSection?: 'catalog' | 'my-purchases';
-  onOpenAuth: (mode?: 'login' | 'register') => void;
-}
-
-interface PaymentResultBanner {
+interface StorePaymentBanner {
   status: 'successful' | 'pending' | 'failed';
   title: string;
   message: string;
   orderId?: string;
   purchaseId?: string;
+  customerEmail?: string;
   transactionId?: string;
   amountLabel?: string;
+}
+
+interface VirInternStoreViewProps {
+  initialSection?: 'catalog' | 'my-purchases';
+  onOpenAuth: (mode?: 'login' | 'register') => void;
 }
 
 export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
   initialSection = 'catalog',
   onOpenAuth,
 }) => {
-  const { user, refreshUser } = useAuth();
+  const { user } = useAuth();
   const catalogRef = useRef<HTMLDivElement | null>(null);
-  const returnHandledRef = useRef(false);
+  const returnVerifyHandledRef = useRef(false);
 
-  const [storeSection, setStoreSection] = useState<'catalog' | 'my-purchases'>(initialSection);
+  const [storeSection, setStoreSection] = useState<'catalog' | 'my-purchases' | 'retrieve-order'>(
+    initialSection
+  );
   const [selectedProductId, setSelectedProductId] = useState<string | null>(null);
 
   const [products, setProducts] = useState<PaidProduct[]>([]);
@@ -125,16 +170,6 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
   const [openFaqIdx, setOpenFaqIdx] = useState<number | null>(0);
   const [showPreviewModal, setShowPreviewModal] = useState(false);
 
-  // Checkout Modal State
-  const [checkoutProduct, setCheckoutProduct] = useState<PaidProduct | null>(null);
-  const [couponInput, setCouponInput] = useState('');
-  const [couponResult, setCouponResult] = useState<CouponValidationResult | null>(null);
-  const [validatingCoupon, setValidatingCoupon] = useState(false);
-  const [customerPhone, setCustomerPhone] = useState('');
-  const [processingPayment, setProcessingPayment] = useState(false);
-  const [checkoutBanner, setCheckoutBanner] = useState<PaymentResultBanner | null>(null);
-  const [verifyingOrderId, setVerifyingOrderId] = useState<string | null>(null);
-
   // PDP Reviews State
   const [reviews, setReviews] = useState<ProductReview[]>([]);
   const [loadingReviews, setLoadingReviews] = useState(false);
@@ -145,7 +180,28 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
     null
   );
 
-  // Protected Reader / Download State
+  // Cashfree Store Checkout Modal State
+  const [checkoutProduct, setCheckoutProduct] = useState<PaidProduct | null>(null);
+  const [checkoutName, setCheckoutName] = useState('');
+  const [checkoutEmail, setCheckoutEmail] = useState('');
+  const [checkoutPhone, setCheckoutPhone] = useState('');
+  const [checkoutCouponInput, setCheckoutCouponInput] = useState('');
+  const [checkoutCouponResult, setCheckoutCouponResult] = useState<CouponValidationResult | null>(null);
+  const [checkoutSubmitting, setCheckoutSubmitting] = useState(false);
+  const [checkoutError, setCheckoutError] = useState<string | null>(null);
+
+  // Verification Banner & Verified Access Confirmation State
+  const [verifyingOrderKey, setVerifyingOrderKey] = useState<string | null>(null);
+  const [paymentBanner, setPaymentBanner] = useState<StorePaymentBanner | null>(null);
+  const [confirmedAccess, setConfirmedAccess] = useState<ProtectedPurchaseAccessPayload | null>(null);
+
+  // Retrieve Order Form State (for unregistered / guest purchases)
+  const [retrieveOrderId, setRetrieveOrderId] = useState('');
+  const [retrieveEmail, setRetrieveEmail] = useState('');
+  const [retrievingOrder, setRetrievingOrder] = useState(false);
+  const [retrieveError, setRetrieveError] = useState<string | null>(null);
+
+  // Protected Reader / Download State (preserved for existing historical purchases)
   const [readerPayload, setReaderPayload] = useState<ProtectedPurchaseAccessPayload | null>(null);
   const [loadingReaderId, setLoadingReaderId] = useState<string | null>(null);
   const [downloadingPurchaseId, setDownloadingPurchaseId] = useState<string | null>(null);
@@ -186,70 +242,152 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
     };
   }, [user?.uid]);
 
-  const runServerVerification = async (params: { orderId?: string; purchaseId?: string }) => {
+  const buildVerifiedPayloadFallback = (
+    purchase: PurchaseRecord,
+    googleDriveAccessUrl?: string
+  ): ProtectedPurchaseAccessPayload => {
+    const resolvedDriveUrl =
+      googleDriveAccessUrl || resolvePurchaseDriveUrl(purchase) || undefined;
+    const prod = products.find((p) => p.id === purchase.productId);
+    return {
+      purchase,
+      hasUploadedFile: Boolean(purchase.digitalFileIdSnapshot || prod?.digitalFileId),
+      googleDriveAccessUrl: resolvedDriveUrl,
+      googleDriveFileId: purchase.googleDriveFileIdSnapshot || prod?.googleDriveFileId,
+      digitalFileName:
+        purchase.digitalFileNameSnapshot || prod?.digitalFileName || `${purchase.productName}.pdf`,
+      digitalFileSizeBytes: prod?.digitalFileSizeBytes ?? null,
+      digitalFormat: purchase.digitalFormatSnapshot || prod?.digitalFormat || 'Digital Resource',
+      productContent: {
+        name: prod?.name || purchase.productName,
+        category: prod?.category || purchase.productCategory,
+        subtitle: prod?.subtitle,
+        description: prod?.description || '',
+        fullDetails: prod?.fullDetails || prod?.description || '',
+        whatYouWillLearn: prod?.whatYouWillLearn || [],
+        chapters: prod?.chapters || [],
+        whoShouldBuy: prod?.whoShouldBuy || [],
+        previewSampleText: prod?.previewSampleText || '',
+        thumbnailUrl: prod?.thumbnailUrl || purchase.productThumbnailSnapshot,
+        isDeactivatedOrRemoved: !prod,
+      },
+    };
+  };
+
+  const runServerPaymentVerification = async (params: {
+    orderId?: string;
+    purchaseId?: string;
+    customerEmail?: string;
+  }) => {
     const key = params.orderId || params.purchaseId || 'verify';
-    setVerifyingOrderId(key);
+    setVerifyingOrderKey(key);
     try {
-      const res = await dataService.verifyCashfreePayment(params);
-      if (res.status === 'successful') {
-        await refreshUser();
-        setCheckoutBanner({
+      const pendingRef = readPendingStoreOrder();
+      const resolvedEmail =
+        params.customerEmail ||
+        (pendingRef &&
+        ((params.orderId && pendingRef.orderId === params.orderId) ||
+          (params.purchaseId && pendingRef.purchaseId === params.purchaseId))
+          ? pendingRef.customerEmail
+          : undefined) ||
+        user?.email ||
+        undefined;
+
+      const res = await dataService.verifyCashfreePayment({
+        orderId: params.orderId,
+        purchaseId: params.purchaseId,
+        customerEmail: resolvedEmail,
+      });
+
+      if (
+        res.status === 'successful' &&
+        res.purchase.status === 'successful' &&
+        res.purchase.accessStatus === 'granted'
+      ) {
+        clearPendingStoreOrder();
+        setCheckoutProduct(null);
+
+        let fullPayload: ProtectedPurchaseAccessPayload | null = null;
+        try {
+          fullPayload = await dataService.retrieveStoreOrderAccess({
+            orderId: res.purchase.orderId,
+            customerEmail: res.purchase.userEmail,
+          });
+        } catch {
+          fullPayload = buildVerifiedPayloadFallback(
+            res.purchase,
+            res.googleDriveAccessUrl
+          );
+        }
+
+        setConfirmedAccess(fullPayload);
+        setPaymentBanner({
           status: 'successful',
-          title: 'Payment Verified & Digital Access Unlocked',
+          title: 'Payment Verified & Product Unlocked',
           message: res.message,
           orderId: res.purchase.orderId,
           purchaseId: res.purchase.id,
+          customerEmail: res.purchase.userEmail,
           transactionId: res.purchase.transactionId,
           amountLabel: formatCurrency(res.purchase.finalAmount, res.purchase.currency),
         });
       } else if (res.status === 'pending') {
-        setCheckoutBanner({
+        setPaymentBanner({
           status: 'pending',
-          title: 'Payment Verification Pending',
-          message: res.message,
+          title: 'Payment Confirmation Pending',
+          message:
+            res.message ||
+            'Your payment is still pending with Cashfree. Digital product access remains locked until payment succeeds.',
           orderId: res.purchase.orderId,
           purchaseId: res.purchase.id,
+          customerEmail: res.purchase.userEmail,
           amountLabel: formatCurrency(res.purchase.finalAmount, res.purchase.currency),
         });
       } else {
-        setCheckoutBanner({
+        setPaymentBanner({
           status: 'failed',
           title: 'Payment Failed or Cancelled',
-          message: res.message,
+          message:
+            res.message ||
+            'Payment was not completed. Access to this digital product has not been unlocked.',
           orderId: res.purchase.orderId,
           purchaseId: res.purchase.id,
+          customerEmail: res.purchase.userEmail,
           amountLabel: formatCurrency(res.purchase.finalAmount, res.purchase.currency),
         });
       }
     } catch (err: any) {
-      setCheckoutBanner({
+      setPaymentBanner({
         status: 'failed',
-        title: 'Verification Could Not Be Completed',
+        title: 'Unable to Verify Payment Status',
         message:
           err?.message ||
-          'Cashfree verification returned an error. Click Re-check Status if your bank confirmed payment.',
+          'Cashfree verification could not complete right now. Please click Re-check Status to try again.',
         orderId: params.orderId,
         purchaseId: params.purchaseId,
+        customerEmail: params.customerEmail,
       });
     } finally {
-      setVerifyingOrderId(null);
+      setVerifyingOrderKey(null);
     }
   };
 
-  // Handle Cashfree return redirect to ?tab=store&payment_status=verify&order_id=...&purchase_id=...
+  // Handle redirect return from Cashfree checkout (?tab=store&payment_status=verify&order_id=...&purchase_id=...)
   useEffect(() => {
-    if (!user?.uid || returnHandledRef.current || typeof window === 'undefined') return;
+    if (returnVerifyHandledRef.current || typeof window === 'undefined') return;
     const params = new URLSearchParams(window.location.search);
+    const paymentStatus = params.get('payment_status');
     const orderId = params.get('order_id') || undefined;
     const purchaseId = params.get('purchase_id') || undefined;
-    const paymentStatus = params.get('payment_status');
-    const tabParam = params.get('tab');
-
-    if (paymentStatus === 'verify' && (orderId || purchaseId) && tabParam === 'store') {
-      returnHandledRef.current = true;
+    if (paymentStatus === 'verify' && (orderId || purchaseId)) {
+      returnVerifyHandledRef.current = true;
       window.history.replaceState({}, document.title, window.location.pathname);
-      setStoreSection('my-purchases');
-      runServerVerification({ orderId, purchaseId });
+      const pendingRef = readPendingStoreOrder();
+      runServerPaymentVerification({
+        orderId,
+        purchaseId,
+        customerEmail: pendingRef?.customerEmail || user?.email || undefined,
+      });
     }
   }, [user?.uid]);
 
@@ -343,111 +481,143 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
     }
   };
 
-  const handleOpenCheckout = (product: PaidProduct) => {
-    if (!user) {
-      onOpenAuth('login');
-      return;
-    }
-    const owned = getProductPurchaseRecord(product.id);
-    if (owned) {
-      setStoreSection('my-purchases');
-      setSelectedProductId(null);
-      return;
-    }
+  const openCheckoutModal = (product: PaidProduct) => {
     setCheckoutProduct(product);
-    setCouponInput('');
-    setCouponResult(null);
-    setCheckoutBanner(null);
+    setCheckoutName(user?.name || '');
+    setCheckoutEmail(user?.email || '');
+    setCheckoutPhone('');
+    setCheckoutCouponInput('');
+    setCheckoutCouponResult(null);
+    setCheckoutError(null);
   };
 
-  const handleValidateCoupon = async (explicitCode?: string) => {
+  const handleApplyCheckoutCoupon = async () => {
     if (!checkoutProduct) return;
-    const code = (explicitCode !== undefined ? explicitCode : couponInput).trim().toUpperCase();
-    setCouponInput(code);
+    const code = checkoutCouponInput.trim().toUpperCase();
+    setCheckoutCouponInput(code);
     if (!code) {
-      setCouponResult(null);
+      setCheckoutCouponResult(null);
       return;
     }
-    setValidatingCoupon(true);
-    try {
-      const res = await dataService.validateCoupon(checkoutProduct, code);
-      setCouponResult(res);
-    } finally {
-      setValidatingCoupon(false);
-    }
+    const res = await dataService.validateCoupon(checkoutProduct, code);
+    setCheckoutCouponResult(res);
   };
 
-  const handlePayWithCashfree = async () => {
-    if (!user || !checkoutProduct) return;
-    setProcessingPayment(true);
-    setCheckoutBanner(null);
+  const handleStartCheckout = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!checkoutProduct) return;
+
+    const cleanEmail = checkoutEmail.trim().toLowerCase();
+    const cleanName = checkoutName.trim() || cleanEmail.split('@')[0] || 'Student';
+    if (!isValidCustomerEmail(cleanEmail)) {
+      setCheckoutError(
+        'Enter a valid Google / customer email address. Google Drive access will be shared with this exact email after payment.'
+      );
+      return;
+    }
+
+    setCheckoutSubmitting(true);
+    setCheckoutError(null);
+    setPaymentBanner(null);
 
     try {
-      const validCode =
-        couponResult?.valid && couponResult.offer
-          ? couponResult.offer.couponCode
-          : couponInput.trim() || undefined;
+      const couponCode =
+        checkoutCouponResult?.valid && checkoutCouponResult.offer
+          ? checkoutCouponResult.offer.couponCode
+          : checkoutCouponInput.trim() || undefined;
 
       const orderRes = await dataService.createPaymentOrder({
         productId: checkoutProduct.id,
-        couponCode: validCode,
-        userName: user.name,
-        customerPhone: customerPhone.trim() || undefined,
+        couponCode,
+        userName: cleanName,
+        customerEmail: cleanEmail,
+        customerPhone: checkoutPhone.trim() || undefined,
         returnTab: 'store',
       });
 
-      const loaded = await loadCashfreeSdk();
+      savePendingStoreOrder({
+        purchaseId: orderRes.purchase.id,
+        orderId: orderRes.orderId,
+        customerEmail: cleanEmail,
+        productName: checkoutProduct.name,
+      });
+
+      const loaded = await loadCashfreeStoreSdk();
       if (!loaded || !window.Cashfree) {
         await dataService.recordPaymentFailure(
           orderRes.purchase.id,
-          'Cashfree Checkout SDK failed to initialize in browser.'
+          'Cashfree JS SDK v3 could not be loaded.',
+          { orderId: orderRes.orderId, customerEmail: cleanEmail }
         );
-        setCheckoutBanner({
-          status: 'failed',
-          title: 'Checkout SDK Unavailable',
-          message: 'Could not load Cashfree secure checkout. Please check your connection and retry.',
-          orderId: orderRes.orderId,
-          purchaseId: orderRes.purchase.id,
-        });
+        setCheckoutError('Unable to load Cashfree Checkout SDK. Please check your connection and try again.');
         return;
       }
 
-      const cashfree = window.Cashfree({
-        mode: orderRes.mode || gatewayStatus.mode || 'sandbox',
-      });
+      const cashfree = window.Cashfree({ mode: orderRes.mode || gatewayStatus.mode || 'sandbox' });
       const result = await cashfree.checkout({
         paymentSessionId: orderRes.paymentSessionId,
         redirectTarget: '_modal',
       });
 
-      if (result?.redirect) {
-        setActionNotice({
-          type: 'info',
-          text: 'Redirecting to Cashfree secure checkout...',
-        });
-      } else {
-        await runServerVerification({
+      if (result?.error || !result?.redirect) {
+        await runServerPaymentVerification({
           orderId: orderRes.orderId,
           purchaseId: orderRes.purchase.id,
+          customerEmail: cleanEmail,
         });
       }
     } catch (err: any) {
-      setCheckoutBanner({
-        status: 'failed',
-        title: 'Unable to Initiate Cashfree Order',
-        message: err?.message || 'Could not start payment checkout right now.',
-      });
+      setCheckoutError(err?.message || 'Could not initiate Cashfree payment order.');
     } finally {
-      setProcessingPayment(false);
+      setCheckoutSubmitting(false);
     }
   };
 
-  const handleOpenReader = async (purchase: PurchaseRecord) => {
+  const handleRetrieveOrderSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setRetrieveError(null);
+    const cleanOrderId = retrieveOrderId.trim();
+    const cleanEmail = retrieveEmail.trim().toLowerCase();
+    if (!cleanOrderId) {
+      setRetrieveError('Enter your Cashfree Order Reference ID.');
+      return;
+    }
+    if (!isValidCustomerEmail(cleanEmail)) {
+      setRetrieveError('Enter the exact email address used during checkout.');
+      return;
+    }
+
+    setRetrievingOrder(true);
+    try {
+      const payload = await dataService.retrieveStoreOrderAccess({
+        orderId: cleanOrderId,
+        customerEmail: cleanEmail,
+      });
+      setConfirmedAccess(payload);
+    } catch (err: any) {
+      setRetrieveError(err?.message || 'No verified paid purchase matched that Order ID and Email.');
+    } finally {
+      setRetrievingOrder(false);
+    }
+  };
+
+  const handleOpenPurchaseAccess = async (purchase: PurchaseRecord) => {
+    if (purchase.status !== 'successful' || purchase.accessStatus !== 'granted') {
+      setActionNotice({
+        type: 'error',
+        text: 'Access unlocks only after verified successful payment.',
+      });
+      return;
+    }
     setLoadingReaderId(purchase.id);
     setActionNotice(null);
     try {
       const payload = await dataService.getProtectedPurchaseAccess(purchase.id);
-      setReaderPayload(payload);
+      if (payload.googleDriveAccessUrl || purchase.googleDriveUrlSnapshot || purchase.googleDriveFileIdSnapshot) {
+        setConfirmedAccess(payload);
+      } else {
+        setReaderPayload(payload);
+      }
     } catch (err: any) {
       setActionNotice({
         type: 'error',
@@ -613,23 +783,20 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
               {ownedRecord ? (
                 <button
                   type="button"
-                  onClick={() => {
-                    setStoreSection('my-purchases');
-                    setSelectedProductId(null);
-                  }}
+                  onClick={() => handleOpenPurchaseAccess(ownedRecord)}
                   className="min-h-[40px] px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors cursor-pointer flex items-center justify-center gap-1"
                 >
                   <CheckCircle2 className="w-3.5 h-3.5" />
-                  Owned
+                  Access
                 </button>
               ) : (
                 <button
                   type="button"
-                  onClick={() => handleOpenCheckout(product)}
-                  className="min-h-[40px] px-3 py-2 rounded-xl bg-[#0A66C2] hover:bg-[#004182] text-white text-xs font-bold transition-colors shadow-xs cursor-pointer flex items-center justify-center gap-1"
+                  onClick={() => openCheckoutModal(product)}
+                  className="min-h-[40px] px-3 py-2 rounded-xl bg-[#0A66C2] hover:bg-[#004182] text-white text-xs font-bold transition-colors shadow-xs cursor-pointer flex items-center justify-center gap-1.5"
                 >
-                  <CreditCard className="w-3.5 h-3.5" />
-                  Buy Now
+                  <CreditCard className="w-3.5 h-3.5 shrink-0" />
+                  <span>Buy Now</span>
                 </button>
               )}
             </div>
@@ -663,8 +830,8 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
 
                 <p className="text-sm sm:text-base text-slate-300 leading-relaxed max-w-xl">
                   Curated digital ebooks, technical interview playbooks, placement blueprints, and
-                  hands-on engineering handbooks with instant Cashfree checkout and protected
-                  lifetime digital access.
+                  hands-on engineering handbooks. Instant Google Drive access unlocked right after
+                  verified Cashfree checkout.
                 </p>
 
                 <div className="flex flex-wrap items-center gap-3 pt-1">
@@ -675,26 +842,34 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
                     }
                     className="min-h-[44px] px-6 py-3 rounded-xl bg-gradient-to-r from-[#0A66C2] to-indigo-600 hover:from-[#004182] hover:to-indigo-700 text-white text-sm font-bold shadow-lg shadow-blue-950/50 transition-all cursor-pointer inline-flex items-center gap-2"
                   >
-                    <span>Explore Products</span>
+                    <span>Browse Catalog</span>
                     <ArrowRight className="w-4 h-4" />
                   </button>
 
                   <button
                     type="button"
                     onClick={() => {
-                      if (!user) {
-                        onOpenAuth('login');
-                        return;
-                      }
-                      setStoreSection('my-purchases');
+                      setStoreSection('retrieve-order');
+                      setSelectedProductId(null);
                     }}
-                    className="min-h-[44px] px-5 py-3 rounded-xl bg-white/10 hover:bg-white/15 border border-white/20 backdrop-blur-md text-white text-sm font-bold transition-colors cursor-pointer inline-flex items-center gap-2 tabular-nums"
+                    className="min-h-[44px] px-5 py-3 rounded-xl bg-white/10 hover:bg-white/15 border border-white/20 backdrop-blur-md text-white text-sm font-bold transition-colors cursor-pointer inline-flex items-center gap-2"
                   >
-                    <ShoppingBag className="w-4 h-4 text-sky-300" />
-                    <span>
-                      My Purchases{user && verifiedPurchasesCount > 0 ? ` (${verifiedPurchasesCount})` : ''}
-                    </span>
+                    <KeyRound className="w-4 h-4 text-sky-300" />
+                    <span>Retrieve Purchase</span>
                   </button>
+
+                  {user && verifiedPurchasesCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setStoreSection('my-purchases');
+                      }}
+                      className="min-h-[44px] px-5 py-3 rounded-xl bg-white/10 hover:bg-white/15 border border-white/20 backdrop-blur-md text-white text-sm font-bold transition-colors cursor-pointer inline-flex items-center gap-2 tabular-nums"
+                    >
+                      <ShoppingBag className="w-4 h-4 text-sky-300" />
+                      <span>My Purchases ({verifiedPurchasesCount})</span>
+                    </button>
+                  )}
                 </div>
 
                 {/* Real spotlight card when an active Store product exists */}
@@ -758,7 +933,7 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
       {/* =================================================================== */}
       <div ref={catalogRef} className="max-w-7xl mx-auto px-4 sm:px-6 space-y-6 pt-2">
         <div className="flex flex-wrap items-center justify-between gap-3 bg-white p-3.5 sm:p-4 rounded-2xl border border-slate-200/80 shadow-2xs">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={() => {
@@ -773,6 +948,22 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
             >
               <BookOpen className="w-4 h-4" />
               <span>Store Catalog</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setStoreSection('retrieve-order');
+                setSelectedProductId(null);
+              }}
+              className={`min-h-[40px] px-4 py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer inline-flex items-center gap-2 ${
+                storeSection === 'retrieve-order'
+                  ? 'bg-[#0A66C2] text-white shadow-xs'
+                  : 'text-slate-600 hover:bg-slate-100'
+              }`}
+            >
+              <KeyRound className="w-4 h-4" />
+              <span>Retrieve Purchase</span>
             </button>
 
             <button
@@ -812,7 +1003,87 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
           )}
         </div>
 
-        {/* Action & Payment Result Notifications */}
+        {/* Cashfree Payment Verification Banner */}
+        {paymentBanner && (
+          <div
+            className={`p-5 rounded-2xl border space-y-2.5 shadow-2xs ${
+              paymentBanner.status === 'successful'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                : paymentBanner.status === 'pending'
+                ? 'bg-amber-50 border-amber-200 text-amber-900'
+                : 'bg-red-50 border-red-200 text-red-800'
+            }`}
+          >
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                {paymentBanner.status === 'successful' ? (
+                  <CheckCircle2 className="w-5 h-5 shrink-0 mt-0.5 text-emerald-700" />
+                ) : paymentBanner.status === 'pending' ? (
+                  <Clock className="w-5 h-5 shrink-0 mt-0.5 text-amber-700" />
+                ) : (
+                  <XCircle className="w-5 h-5 shrink-0 mt-0.5 text-red-600" />
+                )}
+                <div className="space-y-1">
+                  <h3 className="text-sm font-extrabold">{paymentBanner.title}</h3>
+                  <p className="text-xs opacity-90">{paymentBanner.message}</p>
+                  <div className="flex flex-wrap gap-3 text-[11px] font-mono pt-0.5">
+                    {paymentBanner.orderId && <span>Order ID: {paymentBanner.orderId}</span>}
+                    {paymentBanner.customerEmail && (
+                      <span>Email: {paymentBanner.customerEmail}</span>
+                    )}
+                    {paymentBanner.transactionId && (
+                      <span>Txn: {paymentBanner.transactionId}</span>
+                    )}
+                    {paymentBanner.amountLabel && <span>Amount: {paymentBanner.amountLabel}</span>}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                {paymentBanner.status === 'successful' && confirmedAccess && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmedAccess({ ...confirmedAccess })}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold cursor-pointer"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    View Access & Download
+                  </button>
+                )}
+                {paymentBanner.status !== 'successful' &&
+                  (paymentBanner.orderId || paymentBanner.purchaseId) && (
+                    <button
+                      type="button"
+                      disabled={Boolean(verifyingOrderKey)}
+                      onClick={() =>
+                        runServerPaymentVerification({
+                          orderId: paymentBanner.orderId,
+                          purchaseId: paymentBanner.purchaseId,
+                          customerEmail: paymentBanner.customerEmail,
+                        })
+                      }
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-current text-xs font-bold cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${verifyingOrderKey ? 'animate-spin' : ''}`}
+                      />
+                      {verifyingOrderKey ? 'Verifying...' : 'Re-verify Payment'}
+                    </button>
+                  )}
+                <button
+                  type="button"
+                  onClick={() => setPaymentBanner(null)}
+                  className="p-1 rounded-lg hover:bg-black/5 cursor-pointer"
+                  aria-label="Dismiss payment status"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Action Notifications */}
         {actionNotice && (
           <div
             className={`p-4 rounded-xl border text-xs font-medium flex items-start justify-between gap-3 ${
@@ -832,69 +1103,6 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
             >
               <X className="w-4 h-4" />
             </button>
-          </div>
-        )}
-
-        {checkoutBanner && !checkoutProduct && (
-          <div
-            className={`p-5 rounded-2xl border space-y-2.5 ${
-              checkoutBanner.status === 'successful'
-                ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                : checkoutBanner.status === 'pending'
-                ? 'bg-amber-50 border-amber-200 text-amber-900'
-                : 'bg-red-50 border-red-200 text-red-800'
-            }`}
-          >
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div className="flex items-start gap-3">
-                {checkoutBanner.status === 'successful' ? (
-                  <CheckCircle2 className="w-5 h-5 shrink-0 mt-0.5" />
-                ) : checkoutBanner.status === 'pending' ? (
-                  <Clock className="w-5 h-5 shrink-0 mt-0.5" />
-                ) : (
-                  <XCircle className="w-5 h-5 shrink-0 mt-0.5" />
-                )}
-                <div className="space-y-1">
-                  <h3 className="text-sm font-bold">{checkoutBanner.title}</h3>
-                  <p className="text-xs opacity-90">{checkoutBanner.message}</p>
-                  <div className="flex flex-wrap gap-3 text-[11px] font-mono pt-0.5">
-                    {checkoutBanner.orderId && <span>Order: {checkoutBanner.orderId}</span>}
-                    {checkoutBanner.transactionId && (
-                      <span>Payment ID: {checkoutBanner.transactionId}</span>
-                    )}
-                    {checkoutBanner.amountLabel && <span>Paid: {checkoutBanner.amountLabel}</span>}
-                  </div>
-                </div>
-              </div>
-              <div className="flex items-center gap-2">
-                {checkoutBanner.status !== 'successful' &&
-                  (checkoutBanner.orderId || checkoutBanner.purchaseId) && (
-                    <button
-                      type="button"
-                      disabled={Boolean(verifyingOrderId)}
-                      onClick={() =>
-                        runServerVerification({
-                          orderId: checkoutBanner.orderId,
-                          purchaseId: checkoutBanner.purchaseId,
-                        })
-                      }
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-current text-xs font-bold cursor-pointer disabled:opacity-50"
-                    >
-                      <RefreshCw
-                        className={`w-3.5 h-3.5 ${verifyingOrderId ? 'animate-spin' : ''}`}
-                      />
-                      Re-check Status
-                    </button>
-                  )}
-                <button
-                  type="button"
-                  onClick={() => setCheckoutBanner(null)}
-                  className="text-xs font-bold underline cursor-pointer"
-                >
-                  Dismiss
-                </button>
-              </div>
-            </div>
           </div>
         )}
 
@@ -1334,7 +1542,7 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
                     <div className="flex items-center justify-between py-1.5">
                       <span className="text-slate-500">Delivery</span>
                       <span className="font-bold text-emerald-700">
-                        Instant Unlock in My Purchases
+                        Instant Google Drive Access After Payment
                       </span>
                     </div>
                   </div>
@@ -1342,27 +1550,31 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
                   {(() => {
                     const owned = getProductPurchaseRecord(selectedProduct.id);
                     if (owned) {
+                      const driveUrl = resolvePurchaseDriveUrl(owned);
                       return (
                         <div className="space-y-2.5">
                           <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-bold text-emerald-800 flex items-center gap-2">
                             <CheckCircle2 className="w-4 h-4 shrink-0" />
-                            <span>You already own this digital resource</span>
+                            <span>You own this digital resource</span>
                           </div>
+                          {driveUrl && (
+                            <a
+                              href={driveUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="w-full min-h-[44px] px-4 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-bold cursor-pointer flex items-center justify-center gap-2"
+                            >
+                              <ExternalLink className="w-4 h-4" />
+                              Download Your Ebook / Access Product
+                            </a>
+                          )}
                           <button
                             type="button"
-                            onClick={() => handleOpenReader(owned)}
+                            onClick={() => handleOpenPurchaseAccess(owned)}
                             className="w-full min-h-[44px] px-4 py-3 rounded-xl bg-[#0A66C2] hover:bg-[#004182] text-white text-sm font-bold cursor-pointer flex items-center justify-center gap-2"
                           >
                             <BookOpen className="w-4 h-4" />
-                            Open Digital Reader
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDownloadFile(owned)}
-                            className="w-full min-h-[44px] px-4 py-3 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-800 text-sm font-bold cursor-pointer flex items-center justify-center gap-2"
-                          >
-                            <Download className="w-4 h-4" />
-                            Download Digital Copy
+                            View Access Details & Instructions
                           </button>
                         </div>
                       );
@@ -1370,27 +1582,26 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
                     return (
                       <button
                         type="button"
-                        onClick={() => handleOpenCheckout(selectedProduct)}
+                        onClick={() => openCheckoutModal(selectedProduct)}
                         className="w-full min-h-[48px] px-5 py-3.5 rounded-xl bg-gradient-to-r from-[#0A66C2] to-indigo-600 hover:from-[#004182] hover:to-indigo-700 text-white text-sm font-extrabold shadow-md transition-all cursor-pointer flex items-center justify-center gap-2"
                       >
-                        <CreditCard className="w-4 h-4" />
+                        <CreditCard className="w-4 h-4 shrink-0" />
                         <span>
-                          {user
-                            ? `Buy Now · ${formatCurrency(
-                                selectedProduct.sellingPrice,
-                                selectedProduct.currency
-                              )}`
-                            : 'Sign In to Purchase'}
+                          Buy Now ·{' '}
+                          {formatCurrency(
+                            selectedProduct.sellingPrice,
+                            selectedProduct.currency
+                          )}
                         </span>
                       </button>
                     );
                   })()}
 
-                  <div className="flex items-center gap-2 text-[11px] text-slate-500 pt-1">
-                    <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
+                  <div className="flex items-start gap-2 text-[11px] text-slate-500 pt-1">
+                    <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
                     <span>
-                      Secured by Cashfree ({gatewayStatus.env}) with server-side verification &
-                      protected digital access.
+                      Secure Cashfree payment verification. Your Google Drive download link unlocks
+                      immediately after successful payment.
                     </span>
                   </div>
                 </div>
@@ -1412,11 +1623,11 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
                 </div>
                 <button
                   type="button"
-                  onClick={() => handleOpenCheckout(selectedProduct)}
-                  className="flex-1 max-w-[220px] min-h-[44px] px-4 py-2.5 rounded-xl bg-[#0A66C2] text-white text-xs font-extrabold cursor-pointer flex items-center justify-center gap-1.5"
+                  onClick={() => openCheckoutModal(selectedProduct)}
+                  className="flex-1 max-w-[220px] min-h-[44px] px-4 py-2.5 rounded-xl bg-[#0A66C2] hover:bg-[#004182] text-white text-xs font-extrabold cursor-pointer flex items-center justify-center gap-1.5"
                 >
-                  <CreditCard className="w-4 h-4" />
-                  <span>{user ? 'Buy Now' : 'Sign In to Buy'}</span>
+                  <CreditCard className="w-4 h-4 shrink-0" />
+                  <span>Buy Now</span>
                 </button>
               </div>
             )}
@@ -1541,7 +1752,86 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
         )}
 
         {/* ================================================================= */}
-        {/* VIEW 3: MY PURCHASES LIBRARY */}
+        {/* VIEW 3: RETRIEVE PURCHASE (GUEST OR SIGNED-IN ORDER ACCESS) */}
+        {/* ================================================================= */}
+        {storeSection === 'retrieve-order' && (
+          <div className="max-w-2xl mx-auto">
+            <div className="bg-white rounded-3xl border border-slate-200/80 p-6 sm:p-8 space-y-5 shadow-2xs">
+              <div className="flex items-start justify-between gap-3">
+                <div className="space-y-1">
+                  <div className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-[#0A66C2]">
+                    <KeyRound className="w-3.5 h-3.5" />
+                    <span>Instant Order Lookup</span>
+                  </div>
+                  <h2 className="text-xl font-extrabold text-slate-900 tracking-tight">
+                    Retrieve Your Digital Product Access
+                  </h2>
+                  <p className="text-xs text-slate-500 leading-relaxed">
+                    Purchased as a guest or want to reopen your restricted Google Drive link? Enter
+                    your Cashfree Order ID and checkout email to verify and access your product.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStoreSection('catalog');
+                    setSelectedProductId(null);
+                  }}
+                  className="px-3 py-1.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-bold text-slate-700 cursor-pointer shrink-0"
+                >
+                  Back to Store
+                </button>
+              </div>
+
+              <form onSubmit={handleRetrieveOrderSubmit} className="space-y-4">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                    Order Reference ID *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={retrieveOrderId}
+                    onChange={(e) => setRetrieveOrderId(e.target.value)}
+                    placeholder="e.g. VIR_1740000000000_ABC123"
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs font-mono text-slate-900 focus:border-[#0A66C2] outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                    Verified Checkout Email *
+                  </label>
+                  <input
+                    type="email"
+                    required
+                    value={retrieveEmail}
+                    onChange={(e) => setRetrieveEmail(e.target.value)}
+                    placeholder="student@gmail.com"
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs text-slate-900 focus:border-[#0A66C2] outline-none"
+                  />
+                </div>
+
+                {retrieveError && (
+                  <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 font-medium">
+                    {retrieveError}
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={retrievingOrder}
+                  className="w-full min-h-[44px] px-5 py-3 rounded-xl bg-[#0A66C2] hover:bg-[#004182] text-white text-xs font-extrabold cursor-pointer flex items-center justify-center gap-2 disabled:opacity-50"
+                >
+                  <ShieldCheck className="w-4 h-4" />
+                  {retrievingOrder ? 'Verifying Order & Drive Access...' : 'Verify & Access Product'}
+                </button>
+              </form>
+            </div>
+          </div>
+        )}
+
+        {/* ================================================================= */}
+        {/* VIEW 4: MY PURCHASES LIBRARY */}
         {/* ================================================================= */}
         {storeSection === 'my-purchases' && (
           <div className="space-y-6">
@@ -1553,7 +1843,7 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
                   </h2>
                   <p className="text-xs text-slate-500 mt-0.5">
                     Protected access to your verified ebooks, interview guides, and career resources —
-                    even if catalog listings change later.
+                    unlocked only after verified Cashfree payment.
                   </p>
                 </div>
                 <button
@@ -1574,14 +1864,18 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
                   <p className="text-sm font-bold text-slate-700">No digital purchases yet</p>
                   <p className="text-xs text-slate-500 max-w-sm mx-auto">
                     Explore our interview playbooks, AI guides, and placement kits to unlock
-                    lifetime access.
+                    instant Google Drive access after payment.
                   </p>
                   <button
                     type="button"
-                    onClick={() => setStoreSection('catalog')}
-                    className="px-4 py-2 rounded-xl bg-[#0A66C2] text-white text-xs font-bold cursor-pointer"
+                    onClick={() => {
+                      setStoreSection('catalog');
+                      setSelectedProductId(null);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0A66C2] hover:bg-[#004182] text-white text-xs font-bold cursor-pointer"
                   >
-                    Explore VirIntern Store
+                    <BookOpen className="w-3.5 h-3.5 shrink-0" />
+                    <span>Browse Store Catalog</span>
                   </button>
                 </div>
               ) : (
@@ -1611,6 +1905,8 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
                       createdAt: pur.createdAt,
                       updatedAt: pur.updatedAt,
                     };
+
+                    const driveAccessUrl = granted ? resolvePurchaseDriveUrl(pur) : null;
 
                     return (
                       <div
@@ -1669,49 +1965,71 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
                         <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200/70">
                           {granted ? (
                             <>
+                              {driveAccessUrl ? (
+                                <a
+                                  href={driveAccessUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="flex-1 min-h-[38px] px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer flex items-center justify-center gap-1.5"
+                                >
+                                  <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                                  Access Product
+                                </a>
+                              ) : null}
                               <button
                                 type="button"
                                 disabled={loadingReaderId === pur.id}
-                                onClick={() => handleOpenReader(pur)}
+                                onClick={() => handleOpenPurchaseAccess(pur)}
                                 className="flex-1 min-h-[38px] px-3 py-2 rounded-xl bg-[#0A66C2] hover:bg-[#004182] text-white text-xs font-bold cursor-pointer flex items-center justify-center gap-1.5 disabled:opacity-50"
                               >
                                 <BookOpen className="w-3.5 h-3.5" />
-                                {loadingReaderId === pur.id ? 'Opening...' : 'Open Digital Reader'}
+                                {loadingReaderId === pur.id
+                                  ? 'Opening...'
+                                  : driveAccessUrl
+                                  ? 'Access Details'
+                                  : 'Open Digital Reader'}
                               </button>
-                              <button
-                                type="button"
-                                disabled={downloadingPurchaseId === pur.id}
-                                onClick={() => handleDownloadFile(pur)}
-                                className="min-h-[38px] px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-800 text-xs font-bold cursor-pointer flex items-center justify-center gap-1.5 disabled:opacity-50"
-                              >
-                                <Download className="w-3.5 h-3.5" />
-                                {downloadingPurchaseId === pur.id ? 'Preparing...' : 'Download'}
-                              </button>
+                              {pur.digitalFileIdSnapshot && (
+                                <button
+                                  type="button"
+                                  disabled={downloadingPurchaseId === pur.id}
+                                  onClick={() => handleDownloadFile(pur)}
+                                  className="min-h-[38px] px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-800 text-xs font-bold cursor-pointer flex items-center justify-center gap-1.5 disabled:opacity-50"
+                                >
+                                  <Download className="w-3.5 h-3.5" />
+                                  {downloadingPurchaseId === pur.id ? 'Preparing...' : 'Download'}
+                                </button>
+                              )}
                             </>
                           ) : pur.status === 'pending' ? (
                             <button
                               type="button"
-                              disabled={Boolean(verifyingOrderId)}
+                              disabled={verifyingOrderKey === pur.orderId}
                               onClick={() =>
-                                runServerVerification({
+                                runServerPaymentVerification({
                                   orderId: pur.orderId,
                                   purchaseId: pur.id,
+                                  customerEmail: pur.userEmail,
                                 })
                               }
-                              className="w-full min-h-[38px] px-3 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold cursor-pointer flex items-center justify-center gap-1.5 disabled:opacity-50"
+                              className="w-full min-h-[38px] px-3 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold cursor-pointer inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
                             >
                               <RefreshCw
-                                className={`w-3.5 h-3.5 ${
-                                  verifyingOrderId ? 'animate-spin' : ''
+                                className={`w-3.5 h-3.5 shrink-0 ${
+                                  verifyingOrderKey === pur.orderId ? 'animate-spin' : ''
                                 }`}
                               />
-                              Re-check Payment Status
+                              <span>
+                                {verifyingOrderKey === pur.orderId
+                                  ? 'Verifying Payment...'
+                                  : 'Verify Payment Status'}
+                              </span>
                             </button>
                           ) : (
                             <p className="text-[11px] text-red-600 font-medium">
                               {pur.revokedReason ||
                                 pur.failureReason ||
-                                'Access unavailable for this transaction.'}
+                                'Access locked until verified payment succeeds.'}
                             </p>
                           )}
                         </div>
@@ -1724,225 +2042,6 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
           </div>
         )}
       </div>
-
-      {/* =================================================================== */}
-      {/* CHECKOUT ORDER SUMMARY MODAL (CASHFREE ONLY) */}
-      {/* ================================================================= */}
-      {checkoutProduct && (
-        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl border border-slate-200 shadow-2xl max-w-lg w-full overflow-hidden max-h-[92vh] flex flex-col">
-            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between bg-slate-50/70">
-              <div className="flex items-center gap-2">
-                <Lock className="w-4 h-4 text-[#0A66C2]" />
-                <h3 className="text-sm font-extrabold text-slate-900">
-                  Order Summary & Cashfree Checkout
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setCheckoutProduct(null)}
-                className="p-1.5 rounded-lg hover:bg-slate-200/70 text-slate-500 cursor-pointer"
-                aria-label="Close checkout"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="p-6 space-y-5 overflow-y-auto">
-              {/* Item Preview */}
-              <div className="flex items-start gap-3.5 p-3.5 rounded-2xl bg-slate-50 border border-slate-200/80">
-                <StoreProductCover product={checkoutProduct} size="sm" />
-                <div className="min-w-0 flex-1 space-y-0.5">
-                  <span className="text-[10px] font-bold uppercase tracking-wider text-[#0A66C2]">
-                    {checkoutProduct.category}
-                  </span>
-                  <p className="text-sm font-extrabold text-slate-900 leading-snug">
-                    {checkoutProduct.name}
-                  </p>
-                  <p className="text-[11px] text-slate-500">
-                    {checkoutProduct.digitalFormat || 'Digital Resource'} ·{' '}
-                    {checkoutProduct.accessDuration || 'Lifetime'} access
-                  </p>
-                </div>
-              </div>
-
-              {/* Verification Result inside Modal */}
-              {checkoutBanner && (
-                <div
-                  className={`p-4 rounded-2xl border space-y-2 ${
-                    checkoutBanner.status === 'successful'
-                      ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                      : checkoutBanner.status === 'pending'
-                      ? 'bg-amber-50 border-amber-200 text-amber-900'
-                      : 'bg-red-50 border-red-200 text-red-800'
-                  }`}
-                >
-                  <div className="flex items-start gap-2.5">
-                    {checkoutBanner.status === 'successful' ? (
-                      <CheckCircle2 className="w-5 h-5 shrink-0 mt-0.5" />
-                    ) : checkoutBanner.status === 'pending' ? (
-                      <Clock className="w-5 h-5 shrink-0 mt-0.5" />
-                    ) : (
-                      <XCircle className="w-5 h-5 shrink-0 mt-0.5" />
-                    )}
-                    <div className="space-y-1 text-xs">
-                      <p className="font-extrabold">{checkoutBanner.title}</p>
-                      <p className="opacity-90">{checkoutBanner.message}</p>
-                      {checkoutBanner.orderId && (
-                        <p className="font-mono text-[11px]">Order ID: {checkoutBanner.orderId}</p>
-                      )}
-                      {checkoutBanner.transactionId && (
-                        <p className="font-mono text-[11px]">
-                          Transaction ID: {checkoutBanner.transactionId}
-                        </p>
-                      )}
-                    </div>
-                  </div>
-                  {checkoutBanner.status === 'successful' ? (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setCheckoutProduct(null);
-                        setSelectedProductId(null);
-                        setStoreSection('my-purchases');
-                      }}
-                      className="w-full py-2.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-extrabold cursor-pointer"
-                    >
-                      Open My Purchases & Download
-                    </button>
-                  ) : checkoutBanner.orderId || checkoutBanner.purchaseId ? (
-                    <button
-                      type="button"
-                      disabled={Boolean(verifyingOrderId)}
-                      onClick={() =>
-                        runServerVerification({
-                          orderId: checkoutBanner.orderId,
-                          purchaseId: checkoutBanner.purchaseId,
-                        })
-                      }
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-current text-xs font-bold cursor-pointer"
-                    >
-                      <RefreshCw
-                        className={`w-3.5 h-3.5 ${verifyingOrderId ? 'animate-spin' : ''}`}
-                      />
-                      Re-check Status
-                    </button>
-                  ) : null}
-                </div>
-              )}
-
-              {/* Coupon Input */}
-              {(!checkoutBanner || checkoutBanner.status !== 'successful') && (
-                <>
-                  <div className="space-y-2">
-                    <label className="text-xs font-bold text-slate-700 block">
-                      Coupon / Offer Code (Optional)
-                    </label>
-                    <div className="flex gap-2">
-                      <input
-                        type="text"
-                        value={couponInput}
-                        onChange={(e) => setCouponInput(e.target.value.toUpperCase())}
-                        placeholder="Enter coupon code"
-                        className="flex-1 px-3.5 py-2 rounded-xl border border-slate-200 text-xs font-mono uppercase focus:border-[#0A66C2] outline-none"
-                      />
-                      <button
-                        type="button"
-                        disabled={validatingCoupon}
-                        onClick={() => handleValidateCoupon()}
-                        className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
-                      >
-                        {validatingCoupon ? 'Checking...' : 'Apply'}
-                      </button>
-                    </div>
-
-                    {couponResult && (
-                      <p
-                        className={`text-xs font-semibold ${
-                          couponResult.valid ? 'text-emerald-700' : 'text-red-600'
-                        }`}
-                      >
-                        {couponResult.valid
-                          ? `Coupon applied: -${formatCurrency(
-                              couponResult.discountAmount,
-                              checkoutProduct.currency
-                            )}`
-                          : couponResult.reason || 'Coupon is not valid.'}
-                      </p>
-                    )}
-                  </div>
-
-                  {/* Optional Phone for Cashfree */}
-                  <div className="space-y-1.5">
-                    <label className="text-xs font-bold text-slate-700 block">
-                      Phone Number for Cashfree Receipt (Optional)
-                    </label>
-                    <input
-                      type="tel"
-                      value={customerPhone}
-                      onChange={(e) => setCustomerPhone(e.target.value)}
-                      placeholder="10-digit mobile number"
-                      className="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-xs focus:border-[#0A66C2] outline-none"
-                    />
-                  </div>
-
-                  {/* Price Breakdown */}
-                  <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200/80 space-y-2 text-xs tabular-nums">
-                    <div className="flex justify-between text-slate-600">
-                      <span>Original Price</span>
-                      <span className="line-through">
-                        {formatCurrency(checkoutProduct.originalPrice, checkoutProduct.currency)}
-                      </span>
-                    </div>
-                    <div className="flex justify-between text-slate-700 font-semibold">
-                      <span>Store Selling Price</span>
-                      <span>
-                        {formatCurrency(checkoutProduct.sellingPrice, checkoutProduct.currency)}
-                      </span>
-                    </div>
-                    {couponResult?.valid && couponResult.discountAmount > 0 && (
-                      <div className="flex justify-between text-emerald-700 font-semibold">
-                        <span>Coupon Discount ({couponResult.offer?.couponCode})</span>
-                        <span>
-                          -{formatCurrency(couponResult.discountAmount, checkoutProduct.currency)}
-                        </span>
-                      </div>
-                    )}
-                    <div className="pt-2 border-t border-slate-200 flex justify-between items-baseline text-sm font-extrabold text-slate-900">
-                      <span>Payable Amount</span>
-                      <span>
-                        {formatCurrency(
-                          couponResult?.valid
-                            ? couponResult.finalAmount
-                            : checkoutProduct.sellingPrice,
-                          checkoutProduct.currency
-                        )}
-                      </span>
-                    </div>
-                  </div>
-
-                  <button
-                    type="button"
-                    disabled={processingPayment}
-                    onClick={handlePayWithCashfree}
-                    className="w-full min-h-[46px] px-5 py-3 rounded-xl bg-gradient-to-r from-[#0A66C2] to-indigo-600 hover:from-[#004182] hover:to-indigo-700 text-white text-sm font-extrabold shadow-md cursor-pointer disabled:opacity-50 flex items-center justify-center gap-2"
-                  >
-                    <CreditCard className="w-4 h-4" />
-                    {processingPayment
-                      ? 'Connecting to Cashfree...'
-                      : `Pay ${formatCurrency(
-                          couponResult?.valid
-                            ? couponResult.finalAmount
-                            : checkoutProduct.sellingPrice,
-                          checkoutProduct.currency
-                        )} via Cashfree`}
-                  </button>
-                </>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
 
       {/* =================================================================== */}
       {/* SAMPLE PREVIEW MODAL */}
@@ -1973,8 +2072,291 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
       )}
 
       {/* =================================================================== */}
-      {/* PROTECTED DIGITAL READER MODAL */}
-      {/* ================================================================= */}
+      {/* CASHFREE STORE CHECKOUT MODAL (EMAIL + COUPON + PAYMENT) */}
+      {/* =================================================================== */}
+      {checkoutProduct && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl border border-slate-200 shadow-2xl max-w-lg w-full max-h-[90vh] flex flex-col overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between bg-slate-50">
+              <div className="min-w-0">
+                <p className="text-[10px] font-bold uppercase tracking-wider text-[#0A66C2]">
+                  Cashfree Verified Checkout
+                </p>
+                <h3 className="text-sm font-extrabold text-slate-900 truncate">
+                  {checkoutProduct.name}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCheckoutProduct(null)}
+                className="p-1.5 rounded-lg hover:bg-slate-200/70 text-slate-500 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleStartCheckout} className="p-6 overflow-y-auto space-y-4">
+              <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200/80 flex items-center justify-between gap-3 tabular-nums">
+                <div>
+                  <p className="text-xs font-bold text-slate-900">{checkoutProduct.category}</p>
+                  <p className="text-[11px] text-slate-500">
+                    {checkoutProduct.digitalFormat || 'Google Drive Digital Product'} ·{' '}
+                    {checkoutProduct.accessDuration || 'Lifetime'}
+                  </p>
+                </div>
+                <div className="text-right">
+                  <p className="text-lg font-extrabold text-slate-900">
+                    {formatCurrency(
+                      checkoutCouponResult?.valid
+                        ? checkoutCouponResult.finalAmount
+                        : checkoutProduct.sellingPrice,
+                      checkoutProduct.currency
+                    )}
+                  </p>
+                  {checkoutCouponResult?.valid && (
+                    <p className="text-[10px] font-bold text-emerald-700">
+                      Coupon saved {formatCurrency(checkoutCouponResult.discountAmount, checkoutProduct.currency)}
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Full Name *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={checkoutName}
+                  onChange={(e) => setCheckoutName(e.target.value)}
+                  placeholder="Your full name"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs text-slate-900 focus:border-[#0A66C2] outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Customer Email Address *
+                </label>
+                <div className="relative">
+                  <Mail className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="email"
+                    required
+                    value={checkoutEmail}
+                    onChange={(e) => setCheckoutEmail(e.target.value)}
+                    placeholder="you@gmail.com"
+                    className="w-full pl-9 pr-3.5 py-2.5 rounded-xl border border-slate-200 text-xs text-slate-900 focus:border-[#0A66C2] outline-none"
+                  />
+                </div>
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Used for your order receipt and to retrieve your Google Drive download link anytime after verified Cashfree payment.
+                </p>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Phone Number (Optional)
+                </label>
+                <input
+                  type="tel"
+                  value={checkoutPhone}
+                  onChange={(e) => setCheckoutPhone(e.target.value)}
+                  placeholder="10-digit mobile number"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs text-slate-900 focus:border-[#0A66C2] outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Coupon Code (Optional)
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={checkoutCouponInput}
+                    onChange={(e) => setCheckoutCouponInput(e.target.value.toUpperCase())}
+                    placeholder="ENTER CODE"
+                    className="flex-1 px-3.5 py-2 rounded-xl border border-slate-200 text-xs font-mono uppercase text-slate-900 focus:border-[#0A66C2] outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleApplyCheckoutCoupon}
+                    className="px-3.5 py-2 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-bold text-slate-700 cursor-pointer"
+                  >
+                    Apply
+                  </button>
+                </div>
+                {checkoutCouponResult && (
+                  <p
+                    className={`text-[11px] mt-1 font-medium ${
+                      checkoutCouponResult.valid ? 'text-emerald-700' : 'text-red-600'
+                    }`}
+                  >
+                    {checkoutCouponResult.valid
+                      ? `Applied "${checkoutCouponResult.offer?.couponCode}" (${formatCurrency(
+                          checkoutCouponResult.discountAmount,
+                          checkoutProduct.currency
+                        )} off)`
+                      : checkoutCouponResult.reason || 'Invalid coupon code.'}
+                  </p>
+                )}
+              </div>
+
+              {checkoutError && (
+                <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 font-medium">
+                  {checkoutError}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={checkoutSubmitting}
+                className="w-full min-h-[46px] px-5 py-3 rounded-xl bg-gradient-to-r from-[#0A66C2] to-indigo-600 hover:from-[#004182] hover:to-indigo-700 text-white text-xs font-extrabold cursor-pointer flex items-center justify-center gap-2 disabled:opacity-50"
+              >
+                <Lock className="w-4 h-4" />
+                {checkoutSubmitting
+                  ? 'Creating Cashfree Order...'
+                  : `Pay ${formatCurrency(
+                      checkoutCouponResult?.valid
+                        ? checkoutCouponResult.finalAmount
+                        : checkoutProduct.sellingPrice,
+                      checkoutProduct.currency
+                    )} with Cashfree`}
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* =================================================================== */}
+      {/* CUSTOMER ACCESS & CONFIRMATION MODAL (STRICTLY POST-VERIFICATION) */}
+      {/* =================================================================== */}
+      {confirmedAccess &&
+        confirmedAccess.purchase.status === 'successful' &&
+        confirmedAccess.purchase.accessStatus === 'granted' && (
+          <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4">
+            <div className="bg-white rounded-3xl border border-slate-200 shadow-2xl max-w-xl w-full max-h-[90vh] flex flex-col overflow-hidden">
+              <div className="px-6 py-4 border-b border-emerald-200 bg-emerald-50 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0" />
+                  <div className="min-w-0">
+                    <p className="text-[10px] font-bold uppercase tracking-wider text-emerald-700">
+                      Payment Confirmed · Digital Access Unlocked
+                    </p>
+                    <h3 className="text-sm font-extrabold text-slate-900 truncate">
+                      {confirmedAccess.productContent.name}
+                    </h3>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setConfirmedAccess(null)}
+                  className="p-1.5 rounded-lg hover:bg-emerald-100 text-emerald-800 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-6 overflow-y-auto space-y-5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs bg-slate-50 p-4 rounded-2xl border border-slate-200/80">
+                  <div>
+                    <p className="text-[10px] uppercase tracking-wider font-bold text-slate-400">
+                      Order Reference ID
+                    </p>
+                    <p className="font-mono font-bold text-slate-900 mt-0.5 break-all">
+                      {confirmedAccess.purchase.orderId}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[10px] uppercase tracking-wider font-bold text-slate-400">
+                      Verified Customer Email
+                    </p>
+                    <p className="font-bold text-slate-900 mt-0.5 break-all">
+                      {confirmedAccess.purchase.userEmail}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[10px] uppercase tracking-wider font-bold text-slate-400">
+                      Payment Status
+                    </p>
+                    <p className="font-bold text-emerald-700 mt-0.5">
+                      Verified ·{' '}
+                      {formatCurrency(
+                        confirmedAccess.purchase.finalAmount,
+                        confirmedAccess.purchase.currency
+                      )}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[10px] uppercase tracking-wider font-bold text-slate-400">
+                      Delivery Status
+                    </p>
+                    <p className="font-bold text-emerald-700 mt-0.5">
+                      Download Link Unlocked
+                    </p>
+                  </div>
+                </div>
+
+                {confirmedAccess.googleDriveAccessUrl && (
+                  <a
+                    href={confirmedAccess.googleDriveAccessUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="w-full min-h-[48px] px-5 py-3.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white text-sm font-extrabold shadow-md transition-all flex items-center justify-center gap-2"
+                  >
+                    <ExternalLink className="w-4 h-4 shrink-0" />
+                    <span>Download Your Ebook / Access Your Product</span>
+                  </a>
+                )}
+
+                {confirmedAccess.hasUploadedFile && user && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const current = confirmedAccess;
+                      setConfirmedAccess(null);
+                      setReaderPayload(current);
+                    }}
+                    className="w-full min-h-[42px] px-4 py-2.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-bold text-slate-800 cursor-pointer flex items-center justify-center gap-2"
+                  >
+                    <BookOpen className="w-4 h-4" />
+                    <span>Open In-App Reader & Chapters</span>
+                  </button>
+                )}
+
+                <div className="p-4 rounded-2xl bg-blue-50/70 border border-blue-200/80 space-y-2 text-xs text-slate-700">
+                  <p className="font-extrabold text-[#0A66C2]">
+                    How to access your purchase:
+                  </p>
+                  <ol className="list-decimal list-inside space-y-1 leading-relaxed">
+                    <li>
+                      Click{' '}
+                      <span className="font-bold text-slate-900">
+                        Download Your Ebook / Access Your Product
+                      </span>{' '}
+                      above to open and download your digital product on Google Drive.
+                    </li>
+                    <li>
+                      Save your Order ID (
+                      <span className="font-mono font-bold">{confirmedAccess.purchase.orderId}</span>)
+                      and email (
+                      <span className="font-bold text-slate-900">
+                        {confirmedAccess.purchase.userEmail}
+                      </span>
+                      ) to re-open your download link anytime via the Store&apos;s Retrieve Purchase tab.
+                    </li>
+                  </ol>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+      {/* =================================================================== */}
+      {/* PROTECTED DIGITAL READER MODAL (LEGACY FILES) */}
+      {/* =================================================================== */}
       {readerPayload && (
         <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="bg-white rounded-3xl border border-slate-200 shadow-2xl max-w-3xl w-full max-h-[90vh] flex flex-col overflow-hidden">
@@ -1988,17 +2370,28 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
                 </h3>
               </div>
               <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled={downloadingPurchaseId === readerPayload.purchase.id}
-                  onClick={() => handleDownloadFile(readerPayload.purchase)}
-                  className="px-3.5 py-2 rounded-xl bg-[#0A66C2] hover:bg-[#004182] text-white text-xs font-bold cursor-pointer inline-flex items-center gap-1.5 disabled:opacity-50"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  {readerPayload.hasUploadedFile
-                    ? `Download ${readerPayload.digitalFileName || 'Digital File'}`
-                    : 'Download Digital Edition'}
-                </button>
+                {readerPayload.googleDriveAccessUrl && (
+                  <a
+                    href={readerPayload.googleDriveAccessUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1.5"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    Access in Google Drive
+                  </a>
+                )}
+                {readerPayload.hasUploadedFile && (
+                  <button
+                    type="button"
+                    disabled={downloadingPurchaseId === readerPayload.purchase.id}
+                    onClick={() => handleDownloadFile(readerPayload.purchase)}
+                    className="px-3.5 py-2 rounded-xl bg-[#0A66C2] hover:bg-[#004182] text-white text-xs font-bold cursor-pointer inline-flex items-center gap-1.5 disabled:opacity-50"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Download {readerPayload.digitalFileName || 'Digital File'}
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setReaderPayload(null)}

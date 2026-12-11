@@ -740,6 +740,8 @@ export interface AdminUserRecord {
 }
 
 export type ProductCatalogScope = 'career_kit' | 'store';
+export type DigitalProductStatus = 'draft' | 'published' | 'unpublished';
+export type DigitalUploadStatus = 'none' | 'ready' | 'missing' | 'external_drive';
 export type DigitalProductFormat =
   | 'ebook'
   | 'guide'
@@ -774,6 +776,7 @@ export interface ProductReview {
 
 export interface PaidProduct {
   id: string;
+  slug?: string;
   name: string;
   subtitle?: string;
   description: string;
@@ -781,6 +784,14 @@ export interface PaidProduct {
   category: string;
   catalogScope?: ProductCatalogScope;
   productType?: DigitalProductFormat;
+  status?: DigitalProductStatus;
+  version?: string;
+  uploadStatus?: DigitalUploadStatus;
+  storageProvider?: string;
+  digitalFileSha256?: string;
+  googleDriveUrl?: string;
+  googleDriveFileId?: string;
+  hasGoogleDriveDelivery?: boolean;
   thumbnailUrl?: string;
   originalPrice: number;
   sellingPrice: number;
@@ -844,6 +855,12 @@ export interface OfferCoupon {
 
 export type PurchaseStatus = 'pending' | 'successful' | 'failed' | 'refunded';
 export type PurchaseAccessStatus = 'none' | 'granted' | 'revoked';
+export type DriveGrantStatus =
+  | 'not_required'
+  | 'pending_config'
+  | 'granted'
+  | 'revoked'
+  | 'failed';
 
 export interface PurchaseRecord {
   id: string;
@@ -865,6 +882,14 @@ export interface PurchaseRecord {
   digitalFileIdSnapshot?: string;
   digitalFileNameSnapshot?: string;
   digitalFormatSnapshot?: string;
+  googleDriveUrlSnapshot?: string;
+  googleDriveFileIdSnapshot?: string;
+  drivePermissionId?: string;
+  driveGrantStatus?: DriveGrantStatus;
+  driveGrantedEmail?: string;
+  driveGrantedAt?: string;
+  driveRevokedAt?: string;
+  driveGrantError?: string;
   originalPrice: number;
   sellingPriceAtPurchase: number;
   offerId?: string;
@@ -920,6 +945,12 @@ export interface MonetizationAnalytics {
 export interface ProtectedPurchaseAccessPayload {
   purchase: PurchaseRecord;
   hasUploadedFile: boolean;
+  googleDriveAccessUrl?: string;
+  googleDriveFileId?: string;
+  driveGrantStatus?: DriveGrantStatus;
+  driveGrantedEmail?: string;
+  drivePermissionId?: string;
+  driveGrantMessage?: string;
   digitalFileName: string;
   digitalFileSizeBytes: number | null;
   digitalFormat: string;

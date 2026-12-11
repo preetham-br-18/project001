@@ -5,6 +5,7 @@ import {
   PaidProduct,
   PurchaseRecord,
 } from '../types';
+import { parseGoogleDriveProductUrl } from './googleDriveUtils';
 
 export function roundMoney(val: number): number {
   if (!Number.isFinite(val)) return 0;
@@ -66,6 +67,7 @@ export function isDateRangeCurrentlyActive(
 
 export function isProductAvailableForPurchase(product: PaidProduct, nowMs = Date.now()): boolean {
   if (!product || product.isDeleted) return false;
+  if (product.status === 'draft' || product.status === 'unpublished') return false;
   if (!product.isActive || !product.isVisible) return false;
   if (product.originalPrice < 0 || product.sellingPrice < 0) return false;
   if (product.sellingPrice > product.originalPrice) return false;
@@ -89,25 +91,126 @@ export function getOfferStatus(offer: OfferCoupon, nowMs = Date.now()): 'active'
   return 'active';
 }
 
-export function validateProductDraft(product: Partial<PaidProduct>): string | null {
-  if (!product.name || !product.name.trim()) return 'Product name is required.';
-  if (!product.category || !product.category.trim()) return 'Product category is required.';
-  if (!product.description || !product.description.trim()) return 'Short description is required.';
-  const orig = Number(product.originalPrice);
-  const sell = Number(product.sellingPrice);
-  if (!Number.isFinite(orig) || orig < 0) return 'Original price cannot be negative.';
-  if (!Number.isFinite(sell) || sell < 0) return 'Selling price cannot be negative.';
-  if (sell > orig) return 'Selling price cannot exceed original price.';
+export function deriveProductStatus(
+  product: Partial<PaidProduct>
+): 'draft' | 'published' | 'unpublished' {
+  if (product.status === 'draft' || product.status === 'published' || product.status === 'unpublished') {
+    return product.status;
+  }
+  if (product.isActive && product.isVisible) return 'published';
+  if (product.isActive && !product.isVisible) return 'unpublished';
+  return 'draft';
+}
+
+export function applyProductStatusFlags(status: 'draft' | 'published' | 'unpublished'): {
+  status: 'draft' | 'published' | 'unpublished';
+  isActive: boolean;
+  isVisible: boolean;
+} {
+  if (status === 'published') {
+    return { status: 'published', isActive: true, isVisible: true };
+  }
+  if (status === 'unpublished') {
+    return { status: 'unpublished', isActive: true, isVisible: false };
+  }
+  return { status: 'draft', isActive: false, isVisible: false };
+}
+
+export interface ProductFieldValidationErrors {
+  name?: string;
+  category?: string;
+  description?: string;
+  sellingPrice?: string;
+  originalPrice?: string;
+  discountPercentage?: string;
+  offerDates?: string;
+  version?: string;
+  googleDriveUrl?: string;
+  digitalFileId?: string;
+}
+
+export function validateProductDraftFields(product: Partial<PaidProduct>): ProductFieldValidationErrors {
+  const errors: ProductFieldValidationErrors = {};
+  if (!product.name || !product.name.trim()) {
+    errors.name = 'Product name is required.';
+  }
+  if (!product.category || !product.category.trim()) {
+    errors.category = 'Product category is required.';
+  }
+  if (!product.description || !product.description.trim()) {
+    errors.description = 'Short description is required.';
+  }
+
+  const sellRaw = product.sellingPrice;
+  const sell = Number(sellRaw);
+  if (sellRaw === undefined || sellRaw === null || !Number.isFinite(sell) || sell < 0) {
+    errors.sellingPrice = 'Selling price cannot be negative.';
+  }
+
+  const hasOriginalPrice =
+    product.originalPrice !== undefined &&
+    product.originalPrice !== null &&
+    String(product.originalPrice).trim() !== '';
+  const orig = hasOriginalPrice ? Number(product.originalPrice) : sell;
+  if (!Number.isFinite(orig) || orig < 0) {
+    errors.originalPrice = 'Original price cannot be negative.';
+  } else if (Number.isFinite(sell) && sell >= 0 && sell > orig) {
+    errors.sellingPrice = 'Selling price cannot exceed original price.';
+  }
+
   const pct = Number(product.discountPercentage ?? 0);
-  if (!Number.isFinite(pct) || pct < 0 || pct > 100) return 'Discount percentage must be between 0 and 100.';
+  if (!Number.isFinite(pct) || pct < 0 || pct > 100) {
+    errors.discountPercentage = 'Discount percentage must be between 0 and 100.';
+  }
+
+  if (product.version !== undefined && product.version.trim() && !/^[a-zA-Z0-9._-]{1,24}$/.test(product.version.trim())) {
+    errors.version = 'Version must be 1–24 alphanumeric characters (e.g. 1.0 or 2.1.0).';
+  }
+
   if (product.offerStartDate && product.offerExpiryDate) {
     const s = Date.parse(product.offerStartDate);
     const e = Date.parse(product.offerExpiryDate);
     if (!Number.isNaN(s) && !Number.isNaN(e) && e < s) {
-      return 'Offer expiry date must be after the offer start date.';
+      errors.offerDates = 'Offer expiry date must be after the offer start date.';
     }
   }
-  return null;
+
+  // Validate Google Drive URL if provided (for Draft, Unpublished, or Published Store products)
+  const rawDriveUrl = String(product.googleDriveUrl || '').trim();
+  if (rawDriveUrl) {
+    const parsedDrive = parseGoogleDriveProductUrl(rawDriveUrl);
+    if (parsedDrive.ok === false) {
+      errors.googleDriveUrl = parsedDrive.error;
+    }
+  }
+
+  // Publish gating for VirIntern Store products: require Google Drive Download URL (or legacy digitalFileId)
+  const status = deriveProductStatus(product);
+  const scope = product.catalogScope || (isStoreProduct(product as PaidProduct) ? 'store' : 'career_kit');
+  if (status === 'published' && scope === 'store') {
+    const hasLegacyFile = Boolean(product.digitalFileId && product.digitalFileId.trim());
+    if (!rawDriveUrl && !hasLegacyFile) {
+      errors.googleDriveUrl = 'Google Drive Download URL is required before publishing a Store product.';
+    }
+  }
+
+  return errors;
+}
+
+export function validateProductDraft(product: Partial<PaidProduct>): string | null {
+  const errors = validateProductDraftFields(product);
+  const firstError =
+    errors.name ||
+    errors.category ||
+    errors.description ||
+    errors.originalPrice ||
+    errors.sellingPrice ||
+    errors.discountPercentage ||
+    errors.version ||
+    errors.offerDates ||
+    errors.googleDriveUrl ||
+    errors.digitalFileId;
+  return firstError || null;
 }
 
 export function validateOfferDraft(offer: Partial<OfferCoupon>): string | null {

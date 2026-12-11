@@ -55,13 +55,19 @@ import {
 } from '../utils/documentSecurity';
 import {
   applyOfferToProduct,
+  applyProductStatusFlags,
   computeDiscountPercentage,
   computeMonetizationAnalytics,
+  deriveProductStatus,
   isProductAvailableForPurchase,
   roundMoney,
   validateOfferDraft,
   validateProductDraft
 } from '../utils/pricingUtils';
+import {
+  parseGoogleDriveProductUrl,
+  sanitizeProductSlug,
+} from '../utils/googleDriveUtils';
 import {
   buildDeterministicApplicationId,
   normalizeAndValidateExternalUrl,
@@ -8096,22 +8102,36 @@ class DataService {
       }
     } catch {}
 
+    const redactProductForPublic = (p: PaidProduct): PaidProduct => {
+      const hasDrive = Boolean(p.hasGoogleDriveDelivery || p.googleDriveFileId || p.googleDriveUrl);
+      const { googleDriveUrl: _u, googleDriveFileId: _i, ...rest } = p;
+      return { ...rest, hasGoogleDriveDelivery: hasDrive };
+    };
+
+    const isAdminViewer = includeAll && isAuthorizedAdmin(auth?.currentUser?.uid, auth?.currentUser?.email);
     const activeClean = currentList.filter((p) => !p.isDeleted);
-    return includeAll
-      ? activeClean.sort((a, b) => (a.displayOrder ?? 999) - (b.displayOrder ?? 999))
-      : activeClean
-          .filter((p) => isProductAvailableForPurchase(p))
-          .sort((a, b) => (a.displayOrder ?? 999) - (b.displayOrder ?? 999));
+    const sorted = (includeAll
+      ? activeClean
+      : activeClean.filter((p) => isProductAvailableForPurchase(p))
+    ).sort((a, b) => (a.displayOrder ?? 999) - (b.displayOrder ?? 999));
+    return isAdminViewer ? sorted : sorted.map(redactProductForPublic);
   }
 
   public subscribePaidProducts(
     callback: (products: PaidProduct[]) => void,
     includeAll = false
   ): () => void {
+    const isAdminViewer = includeAll && isAuthorizedAdmin(auth?.currentUser?.uid, auth?.currentUser?.email);
     const filterList = (list: PaidProduct[]) => {
       const clean = (list || []).filter((p) => !p.isDeleted);
       const filtered = includeAll ? clean : clean.filter((p) => isProductAvailableForPurchase(p));
-      return filtered.sort((a, b) => (a.displayOrder ?? 999) - (b.displayOrder ?? 999));
+      const sorted = filtered.sort((a, b) => (a.displayOrder ?? 999) - (b.displayOrder ?? 999));
+      if (isAdminViewer) return sorted;
+      return sorted.map((p) => {
+        const hasDrive = Boolean(p.hasGoogleDriveDelivery || p.googleDriveFileId || p.googleDriveUrl);
+        const { googleDriveUrl: _u, googleDriveFileId: _i, ...rest } = p;
+        return { ...rest, hasGoogleDriveDelivery: hasDrive };
+      });
     };
 
     callback(filterList(this.getLocal<PaidProduct[]>('paid_products', [this.getDefaultSeedProduct()])));
@@ -8171,14 +8191,32 @@ class DataService {
     const cleanList = (arr?: string[]) =>
       Array.isArray(arr) ? arr.map((item) => item.trim()).filter(Boolean) : undefined;
 
+    const status = deriveProductStatus(product);
+    const statusFlags = applyProductStatusFlags(status);
+    const rawDriveUrl = String(product.googleDriveUrl || '').trim();
+    const parsedDrive = rawDriveUrl ? parseGoogleDriveProductUrl(rawDriveUrl) : null;
+    if (parsedDrive && parsedDrive.ok === false) {
+      throw new Error(parsedDrive.error);
+    }
+    const cleanId = product.id.trim().replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase();
+    const resolvedSlug = sanitizeProductSlug(product.slug, product.name) || cleanId;
+
     const normalized: PaidProduct = {
       ...product,
-      id: product.id.trim().replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase(),
+      id: cleanId,
+      slug: resolvedSlug,
       name: product.name.trim(),
       subtitle: product.subtitle?.trim() || undefined,
       description: product.description.trim(),
       fullDetails: (product.fullDetails || product.description).trim(),
       category: product.category.trim(),
+      status: statusFlags.status,
+      isActive: statusFlags.isActive,
+      isVisible: statusFlags.isVisible,
+      version: product.version?.trim() || undefined,
+      googleDriveUrl: parsedDrive && parsedDrive.ok ? parsedDrive.normalizedUrl : undefined,
+      googleDriveFileId: parsedDrive && parsedDrive.ok ? parsedDrive.fileId : undefined,
+      hasGoogleDriveDelivery: Boolean(parsedDrive && parsedDrive.ok),
       originalPrice: orig,
       sellingPrice: sell,
       discountPercentage: computeDiscountPercentage(orig, sell),
@@ -8646,6 +8684,7 @@ class DataService {
     productId: string;
     couponCode?: string;
     userName?: string;
+    customerEmail?: string;
     customerPhone?: string;
     returnTab?: 'career' | 'store';
   }): Promise<{
@@ -8660,7 +8699,9 @@ class DataService {
     currency: string;
     purchase: PurchaseRecord;
   }> {
-    const headers = await this.getAuthHeaders();
+    const headers = auth?.currentUser
+      ? await this.getAuthHeaders()
+      : { 'Content-Type': 'application/json' };
     const res = await fetch('/api/payments/cashfree/create-order', {
       method: 'POST',
       headers,
@@ -8668,9 +8709,13 @@ class DataService {
     });
     const data = await res.json().catch(() => ({}));
     if (data?.purchase) {
-      // Mirror only pending purchase creation in Firestore (allowed by firestore.rules)
+      // Mirror only pending signed-in purchase creation in Firestore (allowed by firestore.rules)
       try {
-        if ((await canQueryFirestoreWithAuth()) && data.purchase.status === 'pending') {
+        if (
+          !String(data.purchase.userId || '').startsWith('guest_') &&
+          (await canQueryFirestoreWithAuth()) &&
+          data.purchase.status === 'pending'
+        ) {
           await withTimeout(
             setDoc(doc(db, 'purchases', data.purchase.id), cleanFirestoreData(data.purchase)),
             4000
@@ -8688,14 +8733,18 @@ class DataService {
   public async verifyCashfreePayment(params: {
     purchaseId?: string;
     orderId?: string;
+    customerEmail?: string;
   }): Promise<{
     success: boolean;
     alreadyVerified?: boolean;
     status: 'successful' | 'pending' | 'failed';
     message: string;
     purchase: PurchaseRecord;
+    googleDriveAccessUrl?: string;
   }> {
-    const headers = await this.getAuthHeaders();
+    const headers = auth?.currentUser
+      ? await this.getAuthHeaders()
+      : { 'Content-Type': 'application/json' };
     const res = await fetch('/api/payments/cashfree/verify', {
       method: 'POST',
       headers,
@@ -8706,7 +8755,8 @@ class DataService {
       throw new Error(data?.error || 'Cashfree payment verification failed.');
     }
 
-    if (data.status === 'failed') {
+    const isGuest = String(data.purchase.userId || '').startsWith('guest_');
+    if (!isGuest && data.status === 'failed') {
       try {
         if (await canQueryFirestoreWithAuth()) {
           await withTimeout(
@@ -8719,7 +8769,7 @@ class DataService {
           ).catch(() => {});
         }
       } catch {}
-    } else if (data.status === 'successful' && !data.alreadyVerified) {
+    } else if (!isGuest && data.status === 'successful' && !data.alreadyVerified) {
       // Create at most ONE deterministic purchase notification to prevent duplicate alerts
       const targetPurchase = data.purchase as PurchaseRecord;
       const uid = targetPurchase.userId;
@@ -8751,17 +8801,28 @@ class DataService {
     return data;
   }
 
-  public async recordPaymentFailure(purchaseId: string, failureReason: string): Promise<void> {
+  public async recordPaymentFailure(
+    purchaseId: string,
+    failureReason: string,
+    extra?: { orderId?: string; customerEmail?: string }
+  ): Promise<void> {
     try {
-      const headers = await this.getAuthHeaders();
+      const headers = auth?.currentUser
+        ? await this.getAuthHeaders()
+        : { 'Content-Type': 'application/json' };
       await fetch('/api/payments/cashfree/fail', {
         method: 'POST',
         headers,
-        body: JSON.stringify({ purchaseId, failureReason }),
+        body: JSON.stringify({
+          purchaseId,
+          failureReason,
+          orderId: extra?.orderId,
+          customerEmail: extra?.customerEmail,
+        }),
       });
     } catch {}
     try {
-      if (await canQueryFirestoreWithAuth()) {
+      if (!purchaseId.startsWith('pur_guest_') && (await canQueryFirestoreWithAuth())) {
         await withTimeout(
           updateDoc(doc(db, 'purchases', purchaseId), {
             status: 'failed',
@@ -8894,29 +8955,18 @@ class DataService {
     return computeMonetizationAnalytics(products, offers, purchases);
   }
 
-  public async uploadStoreAsset(params: {
-    kind: 'cover' | 'preview' | 'deliverable';
-    fileName: string;
-    mimeType: string;
-    base64Data: string;
-    productId?: string;
-  }): Promise<{
-    assetId: string;
-    kind: 'cover' | 'preview' | 'deliverable';
-    fileName: string;
-    mimeType: string;
-    sizeBytes: number;
-    publicUrl: string | null;
-  }> {
-    const headers = await this.getAuthHeaders();
-    const res = await fetch('/api/admin/store/upload-asset', {
+  public async retrieveStoreOrderAccess(params: {
+    orderId: string;
+    customerEmail: string;
+  }): Promise<ProtectedPurchaseAccessPayload> {
+    const res = await fetch('/api/store/orders/retrieve-access', {
       method: 'POST',
-      headers,
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok || !data?.assetId) {
-      throw new Error(data?.error || 'Asset upload failed.');
+    if (!res.ok || !data?.success) {
+      throw new Error(data?.error || 'Unable to verify order reference and customer email.');
     }
     return data;
   }

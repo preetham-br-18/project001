@@ -24,12 +24,16 @@ import { ScrollProgressBar, VIRINTERN_EASE } from './components/MotionPrimitives
 
 export default function App() {
   const { user, loading, isAdmin, authError, clearAuthError, refreshUser } = useAuth();
-  const initialVerifyParam =
-    typeof window !== 'undefined'
-      ? new URLSearchParams(window.location.search).get('verify')
-      : null;
+  const initialParams =
+    typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+  const initialVerifyParam = initialParams?.get('verify');
+  const initialTabParam = initialParams?.get('tab');
   const [activeTab, setActiveTab] = useState<ActiveTab>(
-    initialVerifyParam ? 'verify' : 'home'
+    initialVerifyParam || initialTabParam === 'verify'
+      ? 'verify'
+      : initialTabParam === 'store'
+      ? 'store'
+      : 'home'
   );
   const [storeInitialSection, setStoreInitialSection] = useState<'catalog' | 'my-purchases'>('catalog');
   const [opportunitiesInitialView, setOpportunitiesInitialView] = useState<'browse' | 'applications'>('browse');

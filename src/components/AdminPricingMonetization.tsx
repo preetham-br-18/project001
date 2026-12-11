@@ -22,9 +22,9 @@ import {
   Sparkles,
   Copy,
   RefreshCw,
-  Upload,
-  FileText,
   BookOpen,
+  ExternalLink,
+  Link2,
 } from 'lucide-react';
 import {
   DigitalProductFormat,
@@ -38,10 +38,12 @@ import {
 import { dataService } from '../services/dataService';
 import {
   STORE_CATEGORY_SECTIONS,
+  applyProductStatusFlags,
   computeDiscountPercentage,
   computeMonetizationAnalytics,
   computeSellingPriceFromFixedDiscount,
   computeSellingPriceFromPercent,
+  deriveProductStatus,
   formatCurrency,
   getOfferStatus,
   isProductAvailableForPurchase,
@@ -49,6 +51,11 @@ import {
   validateOfferDraft,
   validateProductDraft,
 } from '../utils/pricingUtils';
+import {
+  buildGoogleDrivePreviewUrl,
+  parseGoogleDriveProductUrl,
+  sanitizeProductSlug,
+} from '../utils/googleDriveUtils';
 import { exportToCsv } from '../utils/adminUtils';
 import { useAuth } from '../contexts/AuthContext';
 import { AnimatedCounter, VIRINTERN_EASE } from './MotionPrimitives';
@@ -86,6 +93,7 @@ const emptyProductDraft = (
   scope: ProductCatalogScope = 'career_kit'
 ): PaidProduct => ({
   id: '',
+  slug: '',
   name: '',
   subtitle: '',
   description: '',
@@ -93,6 +101,11 @@ const emptyProductDraft = (
   category: scope === 'store' ? 'Interview Preparation' : 'Career Kit',
   catalogScope: scope,
   productType: scope === 'store' ? 'ebook' : 'bundle',
+  status: scope === 'store' ? 'draft' : 'published',
+  version: '1.0',
+  googleDriveUrl: '',
+  googleDriveFileId: '',
+  hasGoogleDriveDelivery: false,
   thumbnailUrl: '',
   originalPrice: scope === 'store' ? 699 : 999,
   sellingPrice: scope === 'store' ? 249 : 199,
@@ -100,7 +113,7 @@ const emptyProductDraft = (
   discountAmount: scope === 'store' ? 450 : 800,
   features:
     scope === 'store'
-      ? ['Lifetime Protected Digital Access', 'Downloadable Digital Edition']
+      ? ['Protected Google Drive Digital Access', 'Instant Delivery After Verified Payment']
       : ['Official Verified Certificate', 'Lifetime Resource Access'],
   whatYouWillLearn: [],
   chapters: [],
@@ -115,8 +128,8 @@ const emptyProductDraft = (
   pageCount: scope === 'store' ? 120 : undefined,
   accessDuration: 'Lifetime',
   currency: 'INR',
-  isActive: true,
-  isVisible: true,
+  isActive: scope !== 'store',
+  isVisible: scope !== 'store',
   isFeatured: false,
   isBestSeller: false,
   isNewArrival: scope === 'store',
@@ -181,15 +194,13 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
   const [productScopeFilter, setProductScopeFilter] = useState<'all' | 'store' | 'career_kit'>('all');
   const [editingProduct, setEditingProduct] = useState<PaidProduct | null>(null);
   const [isNewProduct, setIsNewProduct] = useState(false);
+  const [slugTouched, setSlugTouched] = useState(false);
   const [newFeatureText, setNewFeatureText] = useState('');
   const [newLearnText, setNewLearnText] = useState('');
   const [newChapterText, setNewChapterText] = useState('');
   const [newAudienceText, setNewAudienceText] = useState('');
   const [newFaqQuestion, setNewFaqQuestion] = useState('');
   const [newFaqAnswer, setNewFaqAnswer] = useState('');
-  const [uploadingAssetKind, setUploadingAssetKind] = useState<
-    'cover' | 'preview' | 'deliverable' | null
-  >(null);
   const [fixedDiscountInput, setFixedDiscountInput] = useState<number>(0);
 
   // Quick price editor modal
@@ -311,14 +322,19 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
     const draft = emptyProductDraft(products.length + 1, scope);
     setFixedDiscountInput(Math.max(0, draft.originalPrice - draft.sellingPrice));
     setIsNewProduct(true);
+    setSlugTouched(false);
     setEditingProduct(draft);
     resetEditorSubInputs();
   };
 
   const openEditProduct = (prod: PaidProduct) => {
     setIsNewProduct(false);
+    setSlugTouched(Boolean(prod.slug));
+    const currentStatus = deriveProductStatus(prod);
     setEditingProduct({
       ...prod,
+      status: currentStatus,
+      slug: prod.slug || sanitizeProductSlug(prod.id, prod.name),
       catalogScope: prod.catalogScope || (isStoreProduct(prod) ? 'store' : 'career_kit'),
       features: [...(prod.features || [])],
       whatYouWillLearn: [...(prod.whatYouWillLearn || [])],
@@ -330,76 +346,30 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
     resetEditorSubInputs();
   };
 
-  const handleUploadStoreAsset = async (
-    file: File | undefined,
-    kind: 'cover' | 'preview' | 'deliverable'
-  ) => {
-    if (!file || !editingProduct) return;
-    setUploadingAssetKind(kind);
-    try {
-      const base64Data = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result || ''));
-        reader.onerror = () => reject(new Error('Failed to read selected file.'));
-        reader.readAsDataURL(file);
-      });
-      const res = await dataService.uploadStoreAsset({
-        kind,
-        fileName: file.name,
-        mimeType: file.type || 'application/octet-stream',
-        base64Data,
-        productId: editingProduct.id || undefined,
-      });
-      setEditingProduct((prev) => {
-        if (!prev) return prev;
-        if (kind === 'cover' && res.publicUrl) {
-          return { ...prev, thumbnailUrl: res.publicUrl };
-        }
-        if (kind === 'preview' && res.publicUrl) {
-          return {
-            ...prev,
-            previewFileUrl: res.publicUrl,
-            previewFileName: res.fileName,
-          };
-        }
-        if (kind === 'deliverable') {
-          return {
-            ...prev,
-            digitalFileId: res.assetId,
-            digitalFileName: res.fileName,
-            digitalFileSizeBytes: res.sizeBytes,
-          };
-        }
-        return prev;
-      });
-      showNotice(
-        'success',
-        kind === 'deliverable'
-          ? `Attached protected deliverable "${res.fileName}" (${Math.max(1, Math.round(res.sizeBytes / 1024))} KB).`
-          : `Uploaded ${kind} file "${res.fileName}".`
-      );
-    } catch (err: any) {
-      showNotice('error', err?.message || `Failed to upload ${kind} file.`);
-    } finally {
-      setUploadingAssetKind(null);
-    }
-  };
-
-  const handleSaveProduct = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const saveProductWithStatus = async (overrideStatus?: 'draft' | 'published' | 'unpublished') => {
     if (!editingProduct) return;
+    const targetSlug = sanitizeProductSlug(editingProduct.slug, editingProduct.name);
     const finalId =
       editingProduct.id.trim() ||
-      editingProduct.name
-        .trim()
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, '-')
-        .replace(/^-|-$/g, '') ||
+      targetSlug ||
       `prod-${Date.now()}`;
+
+    const nextStatus = overrideStatus || deriveProductStatus(editingProduct);
+    const statusFlags = applyProductStatusFlags(nextStatus);
+    const parsedDrive = editingProduct.googleDriveUrl?.trim()
+      ? parseGoogleDriveProductUrl(editingProduct.googleDriveUrl)
+      : null;
 
     const candidate: PaidProduct = {
       ...editingProduct,
       id: finalId,
+      slug: targetSlug || finalId,
+      status: statusFlags.status,
+      isActive: statusFlags.isActive,
+      isVisible: statusFlags.isVisible,
+      googleDriveUrl: editingProduct.googleDriveUrl?.trim() || '',
+      googleDriveFileId: parsedDrive && parsedDrive.ok ? parsedDrive.fileId : '',
+      hasGoogleDriveDelivery: Boolean(parsedDrive && parsedDrive.ok),
       discountPercentage: computeDiscountPercentage(
         editingProduct.originalPrice,
         editingProduct.sellingPrice
@@ -416,10 +386,43 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
     setBusyId(candidate.id);
     try {
       await dataService.savePaidProduct(candidate);
-      showNotice('success', `Saved "${candidate.name}" (${formatCurrency(candidate.sellingPrice, candidate.currency)}).`);
+      showNotice(
+        'success',
+        `Saved "${candidate.name}" as ${candidate.status?.toUpperCase()} (${formatCurrency(candidate.sellingPrice, candidate.currency)}).`
+      );
       setEditingProduct(null);
     } catch (err: any) {
       showNotice('error', err?.message || 'Failed to save paid product.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleSaveProduct = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await saveProductWithStatus();
+  };
+
+  const handleSetProductPublishState = async (
+    prod: PaidProduct,
+    nextStatus: 'draft' | 'published' | 'unpublished'
+  ) => {
+    const flags = applyProductStatusFlags(nextStatus);
+    const candidate: PaidProduct = {
+      ...prod,
+      ...flags,
+    };
+    const err = validateProductDraft(candidate);
+    if (err) {
+      showNotice('error', err);
+      return;
+    }
+    setBusyId(prod.id);
+    try {
+      await dataService.savePaidProduct(candidate);
+      showNotice('success', `"${prod.name}" marked as ${nextStatus.toUpperCase()}.`);
+    } catch (e: any) {
+      showNotice('error', e?.message || 'Could not update publish status.');
     } finally {
       setBusyId(null);
     }
@@ -778,7 +781,7 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
             );
           })}
 
-          <div className="mt-3 pt-3 border-t border-slate-200 px-3 pb-1 space-y-1.5">
+          <div className="mt-3 pt-3 border-t border-slate-200 px-3 pb-1 space-y-2">
             <div className="flex items-center justify-between text-[11px]">
               <span className="text-slate-600 font-medium">Payment Gateway</span>
               <span
@@ -792,10 +795,10 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
               </span>
             </div>
             {!gatewayStatus.configured && (
-              <p className="text-[11px] text-slate-500 leading-snug">
-                Set <code className="font-mono text-[10px]">CASHFREE_APP_ID</code>,{' '}
-                <code className="font-mono text-[10px]">CASHFREE_SECRET_KEY</code> &{' '}
-                <code className="font-mono text-[10px]">CASHFREE_ENV</code> in environment variables for online checkout. Admin manual grants work anytime.
+              <p className="text-[10px] text-slate-500 leading-snug">
+                Configure <code className="font-mono">CASHFREE_APP_ID</code>,{' '}
+                <code className="font-mono">CASHFREE_SECRET_KEY</code> &{' '}
+                <code className="font-mono">CASHFREE_ENV</code>.
               </p>
             )}
           </div>
@@ -1014,7 +1017,7 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                     VirIntern Store & Career Kit Offerings
                   </h2>
                   <p className="text-xs text-[#666666]">
-                    Manage Store ebooks/guides, cover & private deliverable uploads, pricing, discounts, visibility, and curation flags in real time
+                    Manage Store ebooks & digital resources powered by Restricted Google Drive delivery, Cashfree verification, pricing, and curation flags.
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -1068,7 +1071,7 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                       type="text"
                       value={productSearch}
                       onChange={(e) => setProductSearch(e.target.value)}
-                      placeholder="Search products by name, ID, or category..."
+                      placeholder="Search products by name, ID, slug, or category..."
                       className="w-full pl-9 pr-3 py-2 rounded-lg border border-[#E0DFDC] text-xs focus:outline-none focus:border-[#0A66C2]"
                     />
                   </div>
@@ -1097,6 +1100,10 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                     const liveAvailable = isProductAvailableForPurchase(prod);
                     const isBusy = busyId === prod.id;
                     const inStore = isStoreProduct(prod);
+                    const prodStatus = deriveProductStatus(prod);
+                    const drivePreviewHref = prod.googleDriveFileId
+                      ? buildGoogleDrivePreviewUrl(prod.googleDriveFileId, { originalUrl: prod.googleDriveUrl })
+                      : prod.googleDriveUrl || '';
                     return (
                       <div
                         key={prod.id}
@@ -1123,6 +1130,17 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                                 <h3 className="text-sm font-bold text-[#191919]">{prod.name}</h3>
                                 <span
                                   className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded ${
+                                    prodStatus === 'published'
+                                      ? 'bg-emerald-50 text-[#057642] border border-emerald-200'
+                                      : prodStatus === 'unpublished'
+                                      ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                                      : 'bg-slate-100 text-slate-600 border border-slate-200'
+                                  }`}
+                                >
+                                  {prodStatus}
+                                </span>
+                                <span
+                                  className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded ${
                                     inStore
                                       ? 'bg-sky-50 text-[#0A66C2] border border-sky-200'
                                       : 'bg-slate-100 text-slate-700'
@@ -1138,17 +1156,33 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                                     {prod.badgeLabel}
                                   </span>
                                 )}
-                                {prod.digitalFileName && (
-                                  <span className="text-[10px] font-semibold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded">
-                                    File: {prod.digitalFileName}
+                                {prod.googleDriveFileId ? (
+                                  <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-[#057642] bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded">
+                                    <Link2 className="w-3 h-3" />
+                                    Drive Linked ({prod.googleDriveFileId.slice(0, 8)}…)
                                   </span>
-                                )}
+                                ) : inStore ? (
+                                  <span className="text-[10px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded">
+                                    Drive URL Required
+                                  </span>
+                                ) : null}
                               </div>
                               <p className="text-xs text-[#666666] mt-0.5">{prod.description}</p>
                               <div className="flex flex-wrap items-center gap-3 mt-1.5 text-[11px] text-[#666666]">
-                                <span>ID: <code className="font-mono">{prod.id}</code></span>
+                                <span>Slug: <code className="font-mono">{prod.slug || prod.id}</code></span>
                                 <span>Access: {prod.accessDuration}</span>
-                                <span>{prod.features?.length || 0} included items</span>
+                                <span>{prod.features?.length || 0} highlights</span>
+                                {drivePreviewHref && (
+                                  <a
+                                    href={drivePreviewHref}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-1 text-[#0A66C2] font-semibold hover:underline"
+                                  >
+                                    Preview Linked Document
+                                    <ExternalLink className="w-3 h-3" />
+                                  </a>
+                                )}
                                 {prod.offerExpiryDate && (
                                   <span>
                                     Window: {prod.offerStartDate || 'Now'} to {prod.offerExpiryDate}
@@ -1213,35 +1247,27 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                         {/* Status Toggles & Action Row */}
                         <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs">
                           <div className="flex flex-wrap items-center gap-2">
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => handleToggleProductField(prod, 'isActive')}
-                              className={`px-2.5 py-1 rounded-md font-semibold cursor-pointer ${
-                                prod.isActive
-                                  ? 'bg-emerald-50 text-[#057642]'
-                                  : 'bg-slate-100 text-slate-600'
-                              }`}
-                            >
-                              {prod.isActive ? 'Active' : 'Inactive'}
-                            </button>
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => handleToggleProductField(prod, 'isVisible')}
-                              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md font-semibold cursor-pointer ${
-                                prod.isVisible
-                                  ? 'bg-blue-50 text-[#0A66C2]'
-                                  : 'bg-slate-100 text-slate-600'
-                              }`}
-                            >
-                              {prod.isVisible ? (
+                            {prodStatus !== 'published' ? (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => handleSetProductPublishState(prod, 'published')}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md font-semibold bg-emerald-50 text-[#057642] hover:bg-emerald-100 cursor-pointer"
+                              >
                                 <Eye className="w-3.5 h-3.5" />
-                              ) : (
+                                Publish
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => handleSetProductPublishState(prod, 'unpublished')}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md font-semibold bg-amber-50 text-amber-800 hover:bg-amber-100 cursor-pointer"
+                              >
                                 <EyeOff className="w-3.5 h-3.5" />
-                              )}
-                              {prod.isVisible ? 'Visible' : 'Hidden'}
-                            </button>
+                                Unpublish
+                              </button>
+                            )}
                             <button
                               type="button"
                               disabled={isBusy}
@@ -1290,7 +1316,7 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                             >
                               Recommended
                             </button>
-                            {!liveAvailable && prod.isActive && prod.isVisible && (
+                            {!liveAvailable && prodStatus === 'published' && (
                               <span className="text-[11px] font-semibold text-amber-700">
                                 Offer window outside current date
                               </span>
@@ -1738,13 +1764,48 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                 </select>
               </div>
               <div>
+                <label className="block font-semibold text-[#191919] mb-1">URL Slug</label>
+                <input
+                  type="text"
+                  value={editingProduct.slug || ''}
+                  onChange={(e) => {
+                    setSlugTouched(true);
+                    setEditingProduct({
+                      ...editingProduct,
+                      slug: e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, '-'),
+                    });
+                  }}
+                  placeholder="system-design-playbook"
+                  className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC] font-mono"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-[#191919] mb-1">Publish Status *</label>
+                <select
+                  value={deriveProductStatus(editingProduct)}
+                  onChange={(e) => {
+                    const nextStatus = e.target.value as 'draft' | 'published' | 'unpublished';
+                    const flags = applyProductStatusFlags(nextStatus);
+                    setEditingProduct({
+                      ...editingProduct,
+                      ...flags,
+                    });
+                  }}
+                  className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC] bg-white font-semibold"
+                >
+                  <option value="draft">Draft (Admin Only)</option>
+                  <option value="published">Published (Live in Store)</option>
+                  <option value="unpublished">Unpublished (Hidden from Store)</option>
+                </select>
+              </div>
+              <div>
                 <label className="block font-semibold text-[#191919] mb-1">Product ID (Unique)</label>
                 <input
                   type="text"
                   disabled={!isNewProduct}
                   value={editingProduct.id}
                   onChange={(e) => setEditingProduct({ ...editingProduct, id: e.target.value })}
-                  placeholder="auto-generated-from-name"
+                  placeholder="auto-generated-from-title"
                   className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC] disabled:bg-slate-50 font-mono"
                 />
               </div>
@@ -1773,7 +1834,14 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                   type="text"
                   required
                   value={editingProduct.name}
-                  onChange={(e) => setEditingProduct({ ...editingProduct, name: e.target.value })}
+                  onChange={(e) => {
+                    const nextName = e.target.value;
+                    setEditingProduct({
+                      ...editingProduct,
+                      name: nextName,
+                      slug: slugTouched ? editingProduct.slug : sanitizeProductSlug('', nextName),
+                    });
+                  }}
                   placeholder="e.g., System Design Interview Mastery Playbook"
                   className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC]"
                 />
@@ -1855,100 +1923,123 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
               </div>
             </div>
 
-            {/* Store Media & Protected Digital File Uploads (Server-side without Firebase Storage) */}
-            <div className="rounded-xl border border-[#E0DFDC] bg-slate-50/70 p-4 space-y-3 text-xs">
-              <p className="font-bold text-[#191919]">
-                Cover Art, Preview Sample & Protected Digital Deliverable
-              </p>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="space-y-1.5">
-                  <label className="block font-semibold text-[#191919]">Cover Image URL or Upload</label>
-                  <input
-                    type="text"
-                    value={editingProduct.thumbnailUrl || ''}
-                    onChange={(e) =>
-                      setEditingProduct({ ...editingProduct, thumbnailUrl: e.target.value })
-                    }
-                    placeholder="/api/store/assets/public/... or https://..."
-                    className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC] bg-white"
-                  />
-                  <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#E0DFDC] bg-white hover:bg-slate-50 font-semibold cursor-pointer">
-                    <Upload className="w-3.5 h-3.5 text-[#0A66C2]" />
-                    <span>{uploadingAssetKind === 'cover' ? 'Uploading...' : 'Upload Cover Image'}</span>
-                    <input
-                      type="file"
-                      accept="image/png,image/jpeg,image/webp"
-                      className="hidden"
-                      onChange={(e) => handleUploadStoreAsset(e.target.files?.[0], 'cover')}
-                    />
-                  </label>
-                </div>
-
-                <div className="space-y-1.5">
-                  <label className="block font-semibold text-[#191919]">
-                    Protected Digital Deliverable (Authenticated Download Only)
-                  </label>
-                  <div className="px-3 py-2 rounded-lg border border-[#E0DFDC] bg-white text-[11px] text-slate-600 truncate">
-                    {editingProduct.digitalFileName
-                      ? `Attached: ${editingProduct.digitalFileName}`
-                      : 'No deliverable attached yet (clean HTML edition generated automatically if omitted)'}
-                  </div>
-                  <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-semibold cursor-pointer">
-                    <Upload className="w-3.5 h-3.5" />
-                    <span>
-                      {uploadingAssetKind === 'deliverable'
-                        ? 'Uploading Private File...'
-                        : 'Upload Protected PDF / ZIP / EPUB'}
-                    </span>
-                    <input
-                      type="file"
-                      accept=".pdf,.zip,.epub,.docx,.md,.txt"
-                      className="hidden"
-                      onChange={(e) => handleUploadStoreAsset(e.target.files?.[0], 'deliverable')}
-                    />
-                  </label>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                <div className="space-y-1.5">
-                  <label className="block font-semibold text-[#191919]">Free Preview Sample File (Optional)</label>
-                  <div className="flex items-center gap-2">
-                    <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#E0DFDC] bg-white hover:bg-slate-50 font-semibold cursor-pointer">
-                      <FileText className="w-3.5 h-3.5 text-indigo-600" />
-                      <span>
-                        {uploadingAssetKind === 'preview' ? 'Uploading...' : 'Upload Sample File'}
-                      </span>
-                      <input
-                        type="file"
-                        accept=".pdf,.txt,.md,image/png,image/jpeg,image/webp"
-                        className="hidden"
-                        onChange={(e) => handleUploadStoreAsset(e.target.files?.[0], 'preview')}
-                      />
-                    </label>
-                    {editingProduct.previewFileName && (
-                      <span className="text-[11px] text-indigo-700 font-semibold truncate">
-                        {editingProduct.previewFileName}
-                      </span>
+            {/* Google Drive Digital Product Delivery + Cover Art */}
+            {(() => {
+              const rawDrive = String(editingProduct.googleDriveUrl || '').trim();
+              const parsedDrive = rawDrive ? parseGoogleDriveProductUrl(rawDrive) : null;
+              return (
+                <div className="rounded-xl border border-indigo-200 bg-indigo-50/40 p-4 space-y-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="font-bold text-[#191919] flex items-center gap-1.5">
+                      <Link2 className="w-4 h-4 text-[#0A66C2]" />
+                      Google Drive Download Delivery &amp; Cover Image
+                    </p>
+                    {parsedDrive && parsedDrive.ok && (
+                      <div className="flex items-center gap-2">
+                        <a
+                          href={parsedDrive.previewUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white border border-indigo-200 text-[11px] font-semibold text-[#0A66C2] hover:bg-blue-50"
+                        >
+                          Preview Linked Document
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                        <a
+                          href={parsedDrive.accessUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white border border-slate-200 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                        >
+                          Open Drive Link
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      </div>
                     )}
                   </div>
+
+                  <div className="space-y-1.5">
+                    <label className="block font-semibold text-[#191919]">
+                      Google Drive Download URL{' '}
+                      {(editingProduct.catalogScope === 'store' || isStoreProduct(editingProduct)) && (
+                        <span className="text-[#0A66C2]">(Required to Publish)</span>
+                      )}
+                    </label>
+                    <input
+                      type="url"
+                      value={editingProduct.googleDriveUrl || ''}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        const p = parseGoogleDriveProductUrl(val);
+                        setEditingProduct({
+                          ...editingProduct,
+                          googleDriveUrl: val,
+                          googleDriveFileId: p.ok ? p.fileId : '',
+                          hasGoogleDriveDelivery: p.ok,
+                        });
+                      }}
+                      placeholder="https://drive.google.com/file/d/YOUR_FILE_ID/view"
+                      className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC] bg-white font-mono text-[11px]"
+                    />
+                    {rawDrive && parsedDrive && parsedDrive.ok && (
+                      <p className="text-[11px] text-[#057642] font-semibold flex items-center gap-1">
+                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                        Valid Google Drive {parsedDrive.isFolder ? 'Folder' : 'File'} ID extracted:{' '}
+                        <code className="font-mono">{parsedDrive.fileId}</code>
+                      </p>
+                    )}
+                    {rawDrive && parsedDrive && parsedDrive.ok === false && (
+                      <p className="text-[11px] text-red-700 font-semibold flex items-center gap-1">
+                        <XCircle className="w-3.5 h-3.5 shrink-0" />
+                        {parsedDrive.error}
+                      </p>
+                    )}
+                    <p className="text-[11px] text-slate-600">
+                      Paste a publicly accessible Google Drive sharing link (e.g. &ldquo;Anyone with the link&rdquo; can view or download). VirIntern hides this URL on the public Store and reveals the download link to customers only after Cashfree payment verification succeeds.
+                    </p>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                    <div className="space-y-1.5">
+                      <label className="block font-semibold text-[#191919]">Product Cover Image URL</label>
+                      <input
+                        type="url"
+                        value={editingProduct.thumbnailUrl || ''}
+                        onChange={(e) =>
+                          setEditingProduct({ ...editingProduct, thumbnailUrl: e.target.value })
+                        }
+                        placeholder="https://..."
+                        className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC] bg-white"
+                      />
+                      {editingProduct.thumbnailUrl && (
+                        <div className="flex items-center gap-2 pt-1">
+                          <img
+                            src={editingProduct.thumbnailUrl}
+                            alt="Cover preview"
+                            className="w-12 h-14 rounded-lg object-cover border border-[#E0DFDC] bg-white"
+                          />
+                          <span className="text-[11px] text-slate-500">Live cover preview</span>
+                        </div>
+                      )}
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-[#191919] mb-1">
+                        Sample Excerpt Text (Shown in Preview Modal)
+                      </label>
+                      <textarea
+                        rows={3}
+                        value={editingProduct.previewSampleText || ''}
+                        onChange={(e) =>
+                          setEditingProduct({ ...editingProduct, previewSampleText: e.target.value })
+                        }
+                        placeholder="Paste a free sample chapter or excerpt..."
+                        className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC] bg-white"
+                      />
+                    </div>
+                  </div>
                 </div>
-                <div>
-                  <label className="block font-semibold text-[#191919] mb-1">
-                    Sample Excerpt Text (Shown in Preview Modal)
-                  </label>
-                  <textarea
-                    rows={2}
-                    value={editingProduct.previewSampleText || ''}
-                    onChange={(e) =>
-                      setEditingProduct({ ...editingProduct, previewSampleText: e.target.value })
-                    }
-                    placeholder="Paste a free sample chapter or excerpt..."
-                    className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC] bg-white"
-                  />
-                </div>
-              </div>
-            </div>
+              );
+            })()}
 
             {/* Dynamic Pricing Block */}
             <div className="rounded-xl border border-[#E0DFDC] bg-slate-50/70 p-4 grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
@@ -2400,7 +2491,7 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
               </div>
             </div>
 
-            <div className="flex justify-end gap-2 pt-3 border-t border-[#E0DFDC]">
+            <div className="flex flex-wrap justify-end gap-2 pt-3 border-t border-[#E0DFDC]">
               <button
                 type="button"
                 onClick={() => setEditingProduct(null)}
@@ -2409,11 +2500,23 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                 Cancel
               </button>
               <button
+                type="button"
+                disabled={busyId !== null}
+                onClick={() => saveProductWithStatus('draft')}
+                className="px-4 py-2 rounded-lg border border-slate-300 bg-slate-50 hover:bg-slate-100 text-slate-800 text-xs font-semibold cursor-pointer"
+              >
+                Save as Draft
+              </button>
+              <button
                 type="submit"
                 disabled={busyId !== null}
                 className="px-5 py-2 rounded-lg bg-[#0A66C2] hover:bg-[#004182] text-white text-xs font-semibold cursor-pointer"
               >
-                {busyId ? 'Saving...' : 'Save Product'}
+                {busyId
+                  ? 'Saving...'
+                  : deriveProductStatus(editingProduct) === 'published'
+                  ? 'Save & Publish'
+                  : 'Save Product'}
               </button>
             </div>
           </form>

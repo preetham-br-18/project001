@@ -23,7 +23,6 @@ import {
   isValidAssetId,
   resolveContainedAssetPath,
   sanitizeUploadFileName,
-  validateStoreAssetUpload,
 } from './src/utils/storeAssetSecurity.ts';
 import type {
   DocumentTemplate,
@@ -43,6 +42,14 @@ import {
   toPublicVerifiedDocument,
   validateDocumentTemplateInput,
 } from './src/utils/documentSecurity.ts';
+import {
+  buildGoogleDriveAccessUrl,
+  extractGoogleDriveFileId,
+  isValidCustomerEmail,
+  isValidGoogleDriveFileId,
+  parseGoogleDriveProductUrl,
+  sanitizeProductSlug,
+} from './src/utils/googleDriveUtils.ts';
 
 dotenv.config();
 
@@ -527,6 +534,7 @@ interface ServerProductReview {
 
 interface ServerPaidProduct {
   id: string;
+  slug?: string;
   name: string;
   subtitle?: string;
   description: string;
@@ -534,6 +542,11 @@ interface ServerPaidProduct {
   category: string;
   catalogScope?: 'career_kit' | 'store';
   productType?: 'ebook' | 'guide' | 'prep_kit' | 'bundle' | 'template' | 'course_material';
+  status?: 'draft' | 'published' | 'unpublished';
+  version?: string;
+  googleDriveUrl?: string;
+  googleDriveFileId?: string;
+  hasGoogleDriveDelivery?: boolean;
   thumbnailUrl?: string;
   originalPrice: number;
   sellingPrice: number;
@@ -613,6 +626,14 @@ interface ServerPurchaseRecord {
   digitalFileIdSnapshot?: string;
   digitalFileNameSnapshot?: string;
   digitalFormatSnapshot?: string;
+  googleDriveUrlSnapshot?: string;
+  googleDriveFileIdSnapshot?: string;
+  drivePermissionId?: string;
+  driveGrantStatus?: 'not_required' | 'pending_config' | 'granted' | 'revoked' | 'failed';
+  driveGrantedEmail?: string;
+  driveGrantedAt?: string;
+  driveRevokedAt?: string;
+  driveGrantError?: string;
   originalPrice: number;
   sellingPriceAtPurchase: number;
   offerId?: string;
@@ -810,6 +831,7 @@ function roundMoneyServer(val: number): number {
 
 function isProductActiveForPurchaseServer(p: ServerPaidProduct, nowMs = Date.now()): boolean {
   if (!p || p.isDeleted || !p.isActive || !p.isVisible) return false;
+  if (p.status === 'draft' || p.status === 'unpublished') return false;
   if (p.originalPrice < 0 || p.sellingPrice < 0 || p.sellingPrice > p.originalPrice) return false;
   if (p.limitedTimeOffer || p.offerStartDate || p.offerExpiryDate) {
     const startMs = p.offerStartDate ? Date.parse(p.offerStartDate) : NaN;
@@ -4552,6 +4574,73 @@ function getRequestOrigin(req: express.Request): string {
   return `${proto}://${host}`.replace(/\/+$/, '');
 }
 
+function sanitizeProductForCaller(p: ServerPaidProduct, isAdminCaller: boolean): ServerPaidProduct {
+  const hasGoogleDriveDelivery = Boolean(
+    (p.googleDriveFileId && isValidGoogleDriveFileId(p.googleDriveFileId)) ||
+      (p.googleDriveUrl && extractGoogleDriveFileId(p.googleDriveUrl).fileId)
+  );
+  const slug = p.slug || sanitizeProductSlug(p.id, p.name);
+  if (isAdminCaller) {
+    return {
+      ...p,
+      slug,
+      hasGoogleDriveDelivery,
+    };
+  }
+  const { googleDriveUrl: _hiddenUrl, googleDriveFileId: _hiddenId, ...publicSafe } = p;
+  return {
+    ...publicSafe,
+    slug,
+    hasGoogleDriveDelivery,
+  };
+}
+
+function sanitizePurchaseForClient(
+  purchase: ServerPurchaseRecord,
+  includeRestrictedDriveAccess: boolean
+): ServerPurchaseRecord {
+  if (includeRestrictedDriveAccess) {
+    return { ...purchase };
+  }
+  const {
+    googleDriveUrlSnapshot: _hiddenSnapshotUrl,
+    googleDriveFileIdSnapshot: _hiddenSnapshotId,
+    ...safePurchase
+  } = purchase;
+  return safePurchase;
+}
+
+function resolvePurchaseDriveTarget(purchase: ServerPurchaseRecord): {
+  fileId: string;
+  originalUrl: string;
+  isFolder: boolean;
+  accessUrl: string;
+} {
+  const product = paidProductsStore.get(purchase.productId);
+  const rawUrl = purchase.googleDriveUrlSnapshot || product?.googleDriveUrl || '';
+  const extracted = extractGoogleDriveFileId(rawUrl);
+  const fileId =
+    (purchase.googleDriveFileIdSnapshot && isValidGoogleDriveFileId(purchase.googleDriveFileIdSnapshot)
+      ? purchase.googleDriveFileIdSnapshot
+      : '') ||
+    (product?.googleDriveFileId && isValidGoogleDriveFileId(product.googleDriveFileId)
+      ? product.googleDriveFileId
+      : '') ||
+    extracted.fileId ||
+    '';
+
+  const accessUrl = fileId
+    ? buildGoogleDriveAccessUrl(fileId, { isFolder: extracted.isFolder, originalUrl: rawUrl })
+    : '';
+
+  return {
+    fileId,
+    originalUrl: rawUrl,
+    isFolder: extracted.isFolder,
+    accessUrl,
+  };
+}
+
 function finalizeVerifiedCashfreePurchase(
   purchase: ServerPurchaseRecord,
   details: { cfOrderId?: string; cfPaymentId?: string; gatewaySignature?: string }
@@ -4594,7 +4683,9 @@ function finalizeVerifiedCashfreePurchase(
     broadcastEvent('user_updated', existingUser);
   }
 
-  broadcastEvent('purchases_updated', { purchase });
+  broadcastEvent('purchases_updated', {
+    purchase: sanitizePurchaseForClient(purchase, true),
+  });
   return true;
 }
 
@@ -4623,7 +4714,10 @@ app.get('/api/paid-products', async (req, res) => {
       list = list.filter((p) => isProductActiveForPurchaseServer(p));
     }
     list.sort((a, b) => (a.displayOrder ?? 999) - (b.displayOrder ?? 999));
-    return res.json({ success: true, products: list });
+    return res.json({
+      success: true,
+      products: list.map((p) => sanitizeProductForCaller(p, isAdminCaller)),
+    });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
   }
@@ -4666,10 +4760,55 @@ app.post('/api/paid-products', async (req, res) => {
         ? data.catalogScope
         : existing?.catalogScope;
 
+    const requestedStatus: 'draft' | 'published' | 'unpublished' =
+      data.status === 'draft' || data.status === 'published' || data.status === 'unpublished'
+        ? data.status
+        : data.isActive === false
+        ? 'draft'
+        : data.isVisible === false
+        ? 'unpublished'
+        : 'published';
+
+    const resolvedIsActive = requestedStatus !== 'draft' && data.isActive !== false;
+    const resolvedIsVisible = requestedStatus === 'published' && data.isVisible !== false;
+
+    let resolvedDriveUrl = existing?.googleDriveUrl;
+    let resolvedDriveFileId = existing?.googleDriveFileId;
+    if (data.googleDriveUrl !== undefined) {
+      const rawUrl = String(data.googleDriveUrl || '').trim();
+      if (!rawUrl) {
+        resolvedDriveUrl = undefined;
+        resolvedDriveFileId = undefined;
+      } else {
+        const parsedDrive = parseGoogleDriveProductUrl(rawUrl);
+        if (parsedDrive.ok === false) {
+          return res.status(400).json({ error: parsedDrive.error });
+        }
+        resolvedDriveUrl = parsedDrive.normalizedUrl;
+        resolvedDriveFileId = parsedDrive.fileId;
+      }
+    }
+
+    if (
+      requestedStatus === 'published' &&
+      catalogScope === 'store' &&
+      !resolvedDriveFileId &&
+      !(data.digitalFileId || existing?.digitalFileId)
+    ) {
+      return res.status(400).json({
+        error: 'Google Drive Download URL is required before publishing a VirIntern Store product.',
+      });
+    }
+
     const reviewStats = getReviewSummaryForProduct(String(data.id).trim());
+    const resolvedSlug =
+      sanitizeProductSlug(data.slug, data.name || existing?.name) ||
+      existing?.slug ||
+      sanitizeProductSlug(data.id, data.name);
 
     const product: ServerPaidProduct = {
       id: String(data.id).trim(),
+      slug: resolvedSlug || undefined,
       name: String(data.name).trim(),
       subtitle: data.subtitle ? String(data.subtitle).trim().slice(0, 240) : undefined,
       description: String(data.description || '').trim(),
@@ -4677,6 +4816,11 @@ app.post('/api/paid-products', async (req, res) => {
       category: String(data.category).trim(),
       catalogScope,
       productType: data.productType || existing?.productType,
+      status: requestedStatus,
+      version: data.version ? String(data.version).trim().slice(0, 24) : existing?.version,
+      googleDriveUrl: resolvedDriveUrl,
+      googleDriveFileId: resolvedDriveFileId,
+      hasGoogleDriveDelivery: Boolean(resolvedDriveFileId || resolvedDriveUrl),
       thumbnailUrl: data.thumbnailUrl ? String(data.thumbnailUrl).trim() : '',
       originalPrice: roundMoneyServer(orig),
       sellingPrice: roundMoneyServer(sell),
@@ -4701,8 +4845,8 @@ app.post('/api/paid-products', async (req, res) => {
       reviewCount: reviewStats.reviewCount,
       accessDuration: String(data.accessDuration || 'Lifetime').trim(),
       currency: String(data.currency || 'INR').toUpperCase().trim(),
-      isActive: data.isActive !== false,
-      isVisible: data.isVisible !== false,
+      isActive: resolvedIsActive,
+      isVisible: resolvedIsVisible,
       isFeatured: Boolean(data.isFeatured),
       isBestSeller: Boolean(data.isBestSeller),
       isNewArrival: Boolean(data.isNewArrival),
@@ -4729,8 +4873,8 @@ app.post('/api/paid-products', async (req, res) => {
       timestamp: now,
     });
     saveJsonFile('audit_logs.json', auditLogsStore.slice(0, 500));
-    broadcastEvent('paid_products_updated', { product });
-    return res.json({ success: true, product });
+    broadcastEvent('paid_products_updated', { product: sanitizeProductForCaller(product, false) });
+    return res.json({ success: true, product: sanitizeProductForCaller(product, true) });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
   }
@@ -4766,64 +4910,6 @@ app.delete('/api/paid-products/:id', async (req, res) => {
     return res.json({ success: true, id });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
-  }
-});
-
-// Store Asset Upload (Admin-only, no Firebase Storage dependency)
-app.post('/api/admin/store/upload-asset', async (req, res) => {
-  try {
-    const authUser = await verifyFirebaseAuthRequest(req);
-    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
-      return res.status(403).json({ error: 'Authorized administrator access required.' });
-    }
-    const { kind, fileName, mimeType, base64Data, productId } = req.body || {};
-    const validated = validateStoreAssetUpload({ kind, fileName, mimeType, base64Data });
-    if (validated.ok === false) {
-      return res.status(400).json({ error: validated.error });
-    }
-
-    const prefix = validated.kind === 'cover' ? 'cov' : validated.kind === 'preview' ? 'prv' : 'dlv';
-    const assetId = `${prefix}_${Date.now()}_${crypto.randomBytes(5).toString('hex')}`;
-    const ext = path.extname(validated.fileName) || '';
-    const storedFileName = `${assetId}${ext}`;
-    const targetDir =
-      validated.kind === 'deliverable' ? STORE_ASSETS_PRIVATE_DIR : STORE_ASSETS_PUBLIC_DIR;
-    const targetPath = resolveContainedAssetPath(targetDir, storedFileName);
-    if (!targetPath) {
-      return res.status(400).json({ error: 'Invalid file destination path.' });
-    }
-
-    fs.writeFileSync(targetPath, validated.buffer);
-
-    const meta: StoreAssetMeta = {
-      assetId,
-      kind: validated.kind,
-      originalFileName: validated.fileName,
-      storedFileName,
-      mimeType: validated.mimeType,
-      sizeBytes: validated.buffer.length,
-      uploadedByUid: authUser.uid,
-      productId: productId ? String(productId).trim().slice(0, 128) : undefined,
-      createdAt: new Date().toISOString(),
-    };
-    storeAssetsStore.set(assetId, meta);
-    saveJsonFile('store_assets_meta.json', Object.fromEntries(storeAssetsStore));
-
-    return res.json({
-      success: true,
-      assetId,
-      kind: meta.kind,
-      fileName: meta.originalFileName,
-      mimeType: meta.mimeType,
-      sizeBytes: meta.sizeBytes,
-      // Only cover and preview assets get a public fetch URL; deliverables strictly require verified purchase
-      publicUrl:
-        meta.kind === 'deliverable'
-          ? null
-          : `/api/store/assets/public/${encodeURIComponent(assetId)}`,
-    });
-  } catch (err: any) {
-    return res.status(500).json({ error: err.message || 'Failed to upload store asset.' });
   }
 });
 
@@ -4863,6 +4949,50 @@ app.get('/api/store/assets/public/:assetId', (req, res) => {
   }
 });
 
+function buildPurchaseAccessResponse(purchase: ServerPurchaseRecord) {
+  const product = paidProductsStore.get(purchase.productId);
+  const driveTarget = resolvePurchaseDriveTarget(purchase);
+  const fileId = product?.digitalFileId || purchase.digitalFileIdSnapshot;
+  const fileMeta = fileId && isValidAssetId(fileId) ? storeAssetsStore.get(fileId) : undefined;
+  const deliverableAvailable = Boolean(
+    fileMeta &&
+      fileMeta.kind === 'deliverable' &&
+      resolveContainedAssetPath(STORE_ASSETS_PRIVATE_DIR, fileMeta.storedFileName) &&
+      fs.existsSync(resolveContainedAssetPath(STORE_ASSETS_PRIVATE_DIR, fileMeta.storedFileName)!)
+  );
+
+  return {
+    success: true,
+    purchase: sanitizePurchaseForClient(purchase, true),
+    hasUploadedFile: deliverableAvailable,
+    googleDriveAccessUrl: driveTarget.accessUrl || undefined,
+    googleDriveFileId: driveTarget.fileId || undefined,
+    digitalFileName:
+      fileMeta?.originalFileName ||
+      product?.digitalFileName ||
+      purchase.digitalFileNameSnapshot ||
+      `${sanitizeUploadFileName(purchase.productName)}.html`,
+    digitalFileSizeBytes: fileMeta?.sizeBytes || product?.digitalFileSizeBytes || null,
+    digitalFormat:
+      product?.digitalFormat ||
+      purchase.digitalFormatSnapshot ||
+      (driveTarget.fileId ? 'Google Drive Digital Edition' : fileMeta ? fileMeta.mimeType : 'Interactive Digital Guide'),
+    productContent: {
+      name: product?.name || purchase.productName,
+      category: product?.category || purchase.productCategory,
+      subtitle: product?.subtitle,
+      description: product?.description || '',
+      fullDetails: product?.fullDetails || '',
+      whatYouWillLearn: product?.whatYouWillLearn || product?.features || [],
+      chapters: product?.chapters || [],
+      whoShouldBuy: product?.whoShouldBuy || [],
+      previewSampleText: product?.previewSampleText || '',
+      thumbnailUrl: product?.thumbnailUrl || purchase.productThumbnailSnapshot,
+      isDeactivatedOrRemoved: Boolean(!product || product.isDeleted || !product.isActive),
+    },
+  };
+}
+
 // Protected Digital Access & Reader Payload (Requires verified purchase or admin)
 app.get('/api/store/purchases/:purchaseId/access', async (req, res) => {
   try {
@@ -4878,44 +5008,47 @@ app.get('/api/store/purchases/:purchaseId/access', async (req, res) => {
       return res.status(purchase ? 403 : 404).json({ error: check.reason || 'Access denied.' });
     }
 
-    const product = paidProductsStore.get(purchase.productId);
-    const fileId = product?.digitalFileId || purchase.digitalFileIdSnapshot;
-    const fileMeta = fileId && isValidAssetId(fileId) ? storeAssetsStore.get(fileId) : undefined;
-    const deliverableAvailable = Boolean(
-      fileMeta &&
-        fileMeta.kind === 'deliverable' &&
-        resolveContainedAssetPath(STORE_ASSETS_PRIVATE_DIR, fileMeta.storedFileName) &&
-        fs.existsSync(resolveContainedAssetPath(STORE_ASSETS_PRIVATE_DIR, fileMeta.storedFileName)!)
+    return res.json(buildPurchaseAccessResponse(purchase));
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// Guest / Unregistered Customer Order Access Retrieval (Requires matching verified Order ID + Customer Email)
+app.post('/api/store/orders/retrieve-access', async (req, res) => {
+  try {
+    const orderId = String(req.body?.orderId || '').trim();
+    const customerEmail = String(req.body?.customerEmail || '').trim().toLowerCase();
+    if (!orderId) {
+      return res.status(400).json({ error: 'Order Reference ID is required.' });
+    }
+    if (!isValidCustomerEmail(customerEmail)) {
+      return res.status(400).json({ error: 'Enter the exact valid email address used during checkout.' });
+    }
+
+    const purchase = Array.from(purchasesStore.values()).find(
+      (p) =>
+        p.orderId.trim().toLowerCase() === orderId.toLowerCase() &&
+        p.userEmail.trim().toLowerCase() === customerEmail
     );
 
-    return res.json({
-      success: true,
-      purchase,
-      hasUploadedFile: deliverableAvailable,
-      digitalFileName:
-        fileMeta?.originalFileName ||
-        product?.digitalFileName ||
-        purchase.digitalFileNameSnapshot ||
-        `${sanitizeUploadFileName(purchase.productName)}.html`,
-      digitalFileSizeBytes: fileMeta?.sizeBytes || product?.digitalFileSizeBytes || null,
-      digitalFormat:
-        product?.digitalFormat ||
-        purchase.digitalFormatSnapshot ||
-        (fileMeta ? fileMeta.mimeType : 'Interactive Digital Guide'),
-      productContent: {
-        name: product?.name || purchase.productName,
-        category: product?.category || purchase.productCategory,
-        subtitle: product?.subtitle,
-        description: product?.description || '',
-        fullDetails: product?.fullDetails || '',
-        whatYouWillLearn: product?.whatYouWillLearn || product?.features || [],
-        chapters: product?.chapters || [],
-        whoShouldBuy: product?.whoShouldBuy || [],
-        previewSampleText: product?.previewSampleText || '',
-        thumbnailUrl: product?.thumbnailUrl || purchase.productThumbnailSnapshot,
-        isDeactivatedOrRemoved: Boolean(!product || product.isDeleted || !product.isActive),
-      },
-    });
+    if (!purchase) {
+      return res.status(404).json({
+        error: 'No purchase found matching that Order ID and Customer Email.',
+      });
+    }
+    if (purchase.accessStatus === 'revoked') {
+      return res.status(403).json({
+        error: 'Access to this order has been revoked.',
+      });
+    }
+    if (purchase.status !== 'successful' || purchase.accessStatus !== 'granted') {
+      return res.status(403).json({
+        error: 'Payment has not been verified as successful for this order yet.',
+      });
+    }
+
+    return res.json(buildPurchaseAccessResponse(purchase));
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
   }
@@ -5221,30 +5354,47 @@ app.get('/api/purchases', async (req, res) => {
 app.post('/api/payments/cashfree/create-order', async (req, res) => {
   try {
     const authUser = await verifyFirebaseAuthRequest(req);
-    if (!authUser) {
-      return res.status(401).json({ error: 'Sign in with your verified account to start checkout.' });
-    }
-    const { productId, couponCode, userName, customerPhone, returnTab } = req.body || {};
+    const { productId, couponCode, userName, customerEmail, customerPhone, returnTab } = req.body || {};
     const product = paidProductsStore.get(String(productId || ''));
     if (!product) {
       return res.status(404).json({ error: 'Selected paid product was not found.' });
     }
     if (!isProductActiveForPurchaseServer(product)) {
-      return res.status(400).json({ error: 'This offering is inactive, hidden, or its promotional window has expired.' });
+      return res.status(400).json({ error: 'This offering is inactive, unpublished, or its promotional window has expired.' });
     }
 
-    // Prevent duplicate purchase if student already owns active granted access for this product
+    const isStoreOrder = product.catalogScope === 'store' || returnTab === 'store';
+    if (!authUser && !isStoreOrder) {
+      return res.status(401).json({ error: 'Sign in with your verified account to start checkout.' });
+    }
+
+    const requestedEmail = String(customerEmail || authUser?.email || '').trim().toLowerCase();
+    if (!isValidCustomerEmail(requestedEmail)) {
+      return res.status(400).json({
+        error: 'A valid customer email address is required for order confirmation and access retrieval.',
+      });
+    }
+
+    const emailHash = crypto.createHash('sha256').update(requestedEmail).digest('hex').slice(0, 16);
+    const effectiveUid = authUser?.uid || `guest_${emailHash}`;
+    const effectiveName = String(
+      userName || authUser?.displayName || requestedEmail.split('@')[0] || 'VirIntern Customer'
+    )
+      .trim()
+      .slice(0, 100);
+
+    // Prevent duplicate purchase if this user/email already owns active granted access for this product
     const existingActivePurchase = Array.from(purchasesStore.values()).find(
       (p) =>
-        p.userId === authUser.uid &&
         p.productId === product.id &&
         p.status === 'successful' &&
-        p.accessStatus === 'granted'
+        p.accessStatus === 'granted' &&
+        (p.userId === effectiveUid || p.userEmail.trim().toLowerCase() === requestedEmail)
     );
     if (existingActivePurchase) {
       return res.status(409).json({
-        error: `You already have active access to "${product.name}".`,
-        purchase: existingActivePurchase,
+        error: `Active access for "${product.name}" has already been unlocked for ${requestedEmail}. Use Retrieve Purchase to open it.`,
+        purchase: sanitizePurchaseForClient(existingActivePurchase, true),
       });
     }
 
@@ -5255,8 +5405,20 @@ app.post('/api/payments/cashfree/create-order', async (req, res) => {
 
     const cf = getCashfreeConfig();
     const now = new Date().toISOString();
-    const purchaseId = `pur_${authUser.uid}_${Date.now()}`;
-    const orderId = `CF_${authUser.uid.slice(0, 8)}_${Date.now()}`;
+    const purchaseId = `pur_${effectiveUid}_${Date.now()}`;
+    const orderId = `CF_${effectiveUid.replace(/[^a-zA-Z0-9]/g, '').slice(0, 8)}_${Date.now()}`;
+
+    const parsedDrive = product.googleDriveUrl ? parseGoogleDriveProductUrl(product.googleDriveUrl) : null;
+    const resolvedDriveId =
+      (product.googleDriveFileId && isValidGoogleDriveFileId(product.googleDriveFileId)
+        ? product.googleDriveFileId
+        : undefined) || (parsedDrive && parsedDrive.ok ? parsedDrive.fileId : undefined);
+    const resolvedDriveAccessUrl = resolvedDriveId
+      ? buildGoogleDriveAccessUrl(resolvedDriveId, {
+          isFolder: parsedDrive && parsedDrive.ok ? parsedDrive.isFolder : false,
+          originalUrl: product.googleDriveUrl,
+        })
+      : undefined;
 
     const snapshotFields = {
       catalogScopeSnapshot: product.catalogScope || ('career_kit' as const),
@@ -5264,6 +5426,8 @@ app.post('/api/payments/cashfree/create-order', async (req, res) => {
       digitalFileIdSnapshot: product.digitalFileId || undefined,
       digitalFileNameSnapshot: product.digitalFileName || undefined,
       digitalFormatSnapshot: product.digitalFormat || undefined,
+      googleDriveUrlSnapshot: resolvedDriveAccessUrl,
+      googleDriveFileIdSnapshot: resolvedDriveId,
     };
 
     if (!cf.configured) {
@@ -5271,9 +5435,9 @@ app.post('/api/payments/cashfree/create-order', async (req, res) => {
         id: purchaseId,
         orderId,
         paymentGateway: 'cashfree',
-        userId: authUser.uid,
-        userName: String(userName || authUser.displayName || authUser.email || 'Student'),
-        userEmail: authUser.email,
+        userId: effectiveUid,
+        userName: effectiveName,
+        userEmail: requestedEmail,
         productId: product.id,
         productName: product.name,
         productCategory: product.category,
@@ -5295,12 +5459,13 @@ app.post('/api/payments/cashfree/create-order', async (req, res) => {
       };
       purchasesStore.set(purchaseId, pendingRecord);
       saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
-      broadcastEvent('purchases_updated', { purchase: pendingRecord });
+      const safePending = sanitizePurchaseForClient(pendingRecord, false);
+      broadcastEvent('purchases_updated', { purchase: safePending });
       return res.status(503).json({
         gateway: 'cashfree',
         gatewayConfigured: false,
         error: 'Cashfree Payment Gateway is not configured yet. Set CASHFREE_APP_ID, CASHFREE_SECRET_KEY, and CASHFREE_ENV on the server.',
-        purchase: pendingRecord,
+        purchase: safePending,
       });
     }
 
@@ -5311,7 +5476,7 @@ app.post('/api/payments/cashfree/create-order', async (req, res) => {
     }
 
     const origin = getRequestOrigin(req);
-    const safeReturnTab = returnTab === 'store' ? 'store' : 'career';
+    const safeReturnTab = isStoreOrder ? 'store' : 'career';
     const returnUrl = `${origin}/?tab=${safeReturnTab}&payment_status=verify&order_id={order_id}&purchase_id=${encodeURIComponent(purchaseId)}`;
     const orderMeta: Record<string, string> = {
       return_url: returnUrl,
@@ -5333,9 +5498,9 @@ app.post('/api/payments/cashfree/create-order', async (req, res) => {
         order_amount: Number(evaluation.finalAmount.toFixed(2)),
         order_currency: 'INR',
         customer_details: {
-          customer_id: authUser.uid,
-          customer_name: String(userName || authUser.displayName || authUser.email || 'VirIntern Student').slice(0, 100),
-          customer_email: authUser.email || `${authUser.uid}@virintern.local`,
+          customer_id: effectiveUid,
+          customer_name: effectiveName,
+          customer_email: requestedEmail,
           customer_phone: sanitizeCustomerPhone(customerPhone),
         },
         order_meta: orderMeta,
@@ -5343,7 +5508,8 @@ app.post('/api/payments/cashfree/create-order', async (req, res) => {
         order_tags: {
           purchaseId,
           productId: product.id,
-          userId: authUser.uid,
+          userId: effectiveUid,
+          customerEmail: requestedEmail,
           couponCode: evaluation.offer?.couponCode || '',
         },
       }),
@@ -5361,9 +5527,9 @@ app.post('/api/payments/cashfree/create-order', async (req, res) => {
       cfOrderId: cfBody.cf_order_id ? String(cfBody.cf_order_id) : undefined,
       paymentSessionId: String(cfBody.payment_session_id),
       paymentGateway: 'cashfree',
-      userId: authUser.uid,
-      userName: String(userName || authUser.displayName || authUser.email || 'Student'),
-      userEmail: authUser.email,
+      userId: effectiveUid,
+      userName: effectiveName,
+      userEmail: requestedEmail,
       productId: product.id,
       productName: product.name,
       productCategory: product.category,
@@ -5384,7 +5550,8 @@ app.post('/api/payments/cashfree/create-order', async (req, res) => {
     };
     purchasesStore.set(purchaseId, pendingPurchase);
     saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
-    broadcastEvent('purchases_updated', { purchase: pendingPurchase });
+    const safePending = sanitizePurchaseForClient(pendingPurchase, false);
+    broadcastEvent('purchases_updated', { purchase: safePending });
 
     return res.json({
       success: true,
@@ -5397,7 +5564,7 @@ app.post('/api/payments/cashfree/create-order', async (req, res) => {
       paymentSessionId: pendingPurchase.paymentSessionId,
       amount: pendingPurchase.finalAmount,
       currency: pendingPurchase.currency,
-      purchase: pendingPurchase,
+      purchase: safePending,
     });
   } catch (err: any) {
     return res.status(500).json({ error: err.message || 'Unable to initiate Cashfree payment order' });
@@ -5407,28 +5574,48 @@ app.post('/api/payments/cashfree/create-order', async (req, res) => {
 app.post('/api/payments/cashfree/verify', async (req, res) => {
   try {
     const authUser = await verifyFirebaseAuthRequest(req);
-    if (!authUser) {
-      return res.status(401).json({ error: 'Authentication required for payment verification.' });
-    }
-    const { purchaseId, orderId } = req.body || {};
+    const { purchaseId, orderId, customerEmail } = req.body || {};
+    const cleanEmail = String(customerEmail || '').trim().toLowerCase();
+
     let purchase = purchaseId ? purchasesStore.get(String(purchaseId)) : undefined;
     if (!purchase && orderId) {
-      purchase = Array.from(purchasesStore.values()).find(
-        (p) => p.orderId === String(orderId) && p.userId === authUser.uid
-      );
+      purchase = Array.from(purchasesStore.values()).find((p) => p.orderId === String(orderId));
     }
-    if (!purchase || purchase.userId !== authUser.uid) {
-      return res.status(404).json({ error: 'Matching purchase order not found for your account.' });
+
+    if (!purchase) {
+      return res.status(404).json({ error: 'Matching purchase order not found.' });
+    }
+
+    const isAdminCaller = Boolean(
+      authUser && isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)
+    );
+    const matchesAuthOwner = Boolean(
+      authUser &&
+        (purchase.userId === authUser.uid ||
+          (authUser.email && purchase.userEmail.trim().toLowerCase() === authUser.email.trim().toLowerCase()))
+    );
+    const matchesGuestVerifyToken = Boolean(
+      purchase.userId.startsWith('guest_') &&
+        ((orderId && purchase.orderId === String(orderId) && purchaseId && purchase.id === String(purchaseId)) ||
+          (orderId && purchase.orderId === String(orderId) && cleanEmail && purchase.userEmail.trim().toLowerCase() === cleanEmail))
+    );
+
+    if (!isAdminCaller && !matchesAuthOwner && !matchesGuestVerifyToken) {
+      return res.status(authUser ? 403 : 401).json({
+        error: 'Authentication or matching order reference and checkout email is required to verify payment.',
+      });
     }
 
     // Idempotent shortcut if already verified via webhook or earlier check
     if (purchase.status === 'successful' && purchase.accessStatus === 'granted') {
+      const accessPayload = buildPurchaseAccessResponse(purchase);
       return res.json({
         success: true,
         alreadyVerified: true,
         status: 'successful',
-        message: 'Payment already verified and access unlocked.',
-        purchase,
+        message: 'Payment already verified and digital access unlocked.',
+        purchase: accessPayload.purchase,
+        googleDriveAccessUrl: accessPayload.googleDriveAccessUrl,
       });
     }
 
@@ -5466,12 +5653,14 @@ app.post('/api/payments/cashfree/verify', async (req, res) => {
         cfOrderId: outcome.cfOrderId,
         cfPaymentId: outcome.cfPaymentId,
       });
+      const accessPayload = buildPurchaseAccessResponse(purchase);
       return res.json({
         success: true,
         alreadyVerified: !newlyFinalized,
         status: 'successful',
         message: `Cashfree payment verified for "${purchase.productName}". Access unlocked!`,
-        purchase,
+        purchase: accessPayload.purchase,
+        googleDriveAccessUrl: accessPayload.googleDriveAccessUrl,
       });
     }
 
@@ -5484,12 +5673,13 @@ app.post('/api/payments/cashfree/verify', async (req, res) => {
       purchase.updatedAt = new Date().toISOString();
       purchasesStore.set(purchase.id, purchase);
       saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
-      broadcastEvent('purchases_updated', { purchase });
+      const safeFailed = sanitizePurchaseForClient(purchase, false);
+      broadcastEvent('purchases_updated', { purchase: safeFailed });
       return res.json({
         success: false,
         status: 'failed',
         message: purchase.failureReason,
-        purchase,
+        purchase: safeFailed,
       });
     }
 
@@ -5504,7 +5694,7 @@ app.post('/api/payments/cashfree/verify', async (req, res) => {
       success: false,
       status: 'pending',
       message: outcome.reason || 'Payment is still pending confirmation from Cashfree.',
-      purchase,
+      purchase: sanitizePurchaseForClient(purchase, false),
     });
   } catch (err: any) {
     return res.status(500).json({ error: err.message || 'Cashfree payment verification failed' });
@@ -5514,17 +5704,27 @@ app.post('/api/payments/cashfree/verify', async (req, res) => {
 app.post('/api/payments/cashfree/fail', async (req, res) => {
   try {
     const authUser = await verifyFirebaseAuthRequest(req);
-    if (!authUser) return res.status(401).json({ error: 'Authentication required.' });
-    const { purchaseId, orderId, failureReason } = req.body || {};
+    const { purchaseId, orderId, customerEmail, failureReason } = req.body || {};
+    const cleanEmail = String(customerEmail || '').trim().toLowerCase();
+
     let purchase = purchaseId ? purchasesStore.get(String(purchaseId)) : undefined;
     if (!purchase && orderId) {
-      purchase = Array.from(purchasesStore.values()).find(
-        (p) => p.orderId === String(orderId) && p.userId === authUser.uid
-      );
+      purchase = Array.from(purchasesStore.values()).find((p) => p.orderId === String(orderId));
     }
-    if (!purchase || purchase.userId !== authUser.uid) {
+    if (!purchase) {
       return res.status(404).json({ error: 'Purchase not found.' });
     }
+
+    const matchesOwner = Boolean(authUser && purchase.userId === authUser.uid);
+    const matchesGuest = Boolean(
+      purchase.userId.startsWith('guest_') &&
+        ((purchaseId && purchase.id === String(purchaseId)) ||
+          (orderId && cleanEmail && purchase.orderId === String(orderId) && purchase.userEmail.trim().toLowerCase() === cleanEmail))
+    );
+    if (!matchesOwner && !matchesGuest) {
+      return res.status(authUser ? 403 : 401).json({ error: 'Unauthorized order update.' });
+    }
+
     if (purchase.status === 'pending') {
       purchase.status = 'failed';
       purchase.accessStatus = 'none';
@@ -5532,15 +5732,15 @@ app.post('/api/payments/cashfree/fail', async (req, res) => {
       purchase.updatedAt = new Date().toISOString();
       purchasesStore.set(purchase.id, purchase);
       saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
-      broadcastEvent('purchases_updated', { purchase });
+      broadcastEvent('purchases_updated', { purchase: sanitizePurchaseForClient(purchase, false) });
     }
-    return res.json({ success: true, purchase });
+    return res.json({ success: true, purchase: sanitizePurchaseForClient(purchase, false) });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
   }
 });
 
-app.post('/api/payments/cashfree/webhook', (req, res) => {
+app.post('/api/payments/cashfree/webhook', async (req, res) => {
   try {
     const cf = getCashfreeConfig();
     const timestamp = String(req.headers['x-webhook-timestamp'] || '');
@@ -5592,7 +5792,7 @@ app.post('/api/payments/cashfree/webhook', (req, res) => {
             target.updatedAt = now;
             purchasesStore.set(target.id, target);
             saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
-            broadcastEvent('purchases_updated', { purchase: target });
+            broadcastEvent('purchases_updated', { purchase: sanitizePurchaseForClient(target, false) });
           }
         } else if (
           eventType === 'PAYMENT_FAILED_WEBHOOK' ||
@@ -5606,12 +5806,12 @@ app.post('/api/payments/cashfree/webhook', (req, res) => {
             target.failureReason =
               paymentObj.payment_message ||
               (eventType === 'PAYMENT_USER_DROPPED_WEBHOOK'
-                ? 'Student closed or dropped Cashfree payment session.'
+                ? 'Customer closed or dropped Cashfree payment session.'
                 : 'Cashfree payment failed.');
             target.updatedAt = now;
             purchasesStore.set(target.id, target);
             saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
-            broadcastEvent('purchases_updated', { purchase: target });
+            broadcastEvent('purchases_updated', { purchase: sanitizePurchaseForClient(target, false) });
           }
         } else if (
           eventType === 'REFUND_STATUS_WEBHOOK' &&
@@ -5635,7 +5835,7 @@ app.post('/api/payments/cashfree/webhook', (req, res) => {
             saveJsonFile('users.json', Object.fromEntries(usersStore));
             broadcastEvent('user_updated', u);
           }
-          broadcastEvent('purchases_updated', { purchase: target });
+          broadcastEvent('purchases_updated', { purchase: sanitizePurchaseForClient(target, false) });
         }
       }
     }
@@ -5672,19 +5872,25 @@ app.post('/api/admin/purchases/:id/access', async (req, res) => {
       purchase.grantedByAdminEmail = authUser.email;
       purchase.verifiedAt = purchase.verifiedAt || now;
       purchase.revokedReason = undefined;
+      purchase.updatedAt = now;
+      purchasesStore.set(id, purchase);
+      saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
     } else if (action === 'revoke') {
       purchase.accessStatus = 'revoked';
       purchase.revokedReason = String(reason || 'Access revoked by administrator');
+      purchase.updatedAt = now;
+      purchasesStore.set(id, purchase);
+      saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
     } else if (action === 'refund') {
       purchase.status = 'refunded';
       purchase.accessStatus = 'revoked';
       purchase.revokedReason = String(reason || 'Marked refunded by administrator');
+      purchase.updatedAt = now;
+      purchasesStore.set(id, purchase);
+      saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
     } else {
       return res.status(400).json({ error: 'Invalid access action. Expected grant, revoke, or refund.' });
     }
-    purchase.updatedAt = now;
-    purchasesStore.set(id, purchase);
-    saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
 
     const userActivePurchases = Array.from(purchasesStore.values()).some(
       (p) => p.userId === purchase.userId && p.status === 'successful' && p.accessStatus === 'granted'
@@ -5709,8 +5915,12 @@ app.post('/api/admin/purchases/:id/access', async (req, res) => {
       timestamp: now,
     });
     saveJsonFile('audit_logs.json', auditLogsStore.slice(0, 500));
-    broadcastEvent('purchases_updated', { purchase });
-    return res.json({ success: true, purchase });
+    const safeResult = sanitizePurchaseForClient(
+      purchase,
+      purchase.status === 'successful' && purchase.accessStatus === 'granted'
+    );
+    broadcastEvent('purchases_updated', { purchase: safeResult });
+    return res.json({ success: true, purchase: safeResult });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
   }
@@ -5730,6 +5940,10 @@ app.post('/api/admin/purchases/grant-direct', async (req, res) => {
     const now = new Date().toISOString();
     const id = `pur_${String(userId)}_${Date.now()}`;
     const finalAmt = Number.isFinite(Number(amountPaid)) ? roundMoneyServer(Number(amountPaid)) : 0;
+    const driveId = product.googleDriveFileId;
+    const driveUrl = driveId
+      ? buildGoogleDriveAccessUrl(driveId, { originalUrl: product.googleDriveUrl })
+      : product.googleDriveUrl;
     const purchase: ServerPurchaseRecord = {
       id,
       orderId: `adm_grant_${Date.now()}`,
@@ -5737,7 +5951,7 @@ app.post('/api/admin/purchases/grant-direct', async (req, res) => {
       paymentGateway: 'admin_grant',
       userId: String(userId),
       userName: String(userName || 'Student'),
-      userEmail: String(userEmail || ''),
+      userEmail: String(userEmail || '').trim().toLowerCase(),
       productId: product.id,
       productName: product.name,
       productCategory: product.category,
@@ -5747,6 +5961,8 @@ app.post('/api/admin/purchases/grant-direct', async (req, res) => {
       digitalFileIdSnapshot: product.digitalFileId || undefined,
       digitalFileNameSnapshot: product.digitalFileName || undefined,
       digitalFormatSnapshot: product.digitalFormat || undefined,
+      googleDriveUrlSnapshot: driveUrl,
+      googleDriveFileIdSnapshot: driveId,
       originalPrice: product.originalPrice,
       sellingPriceAtPurchase: product.sellingPrice,
       offerDiscount: roundMoneyServer(Math.max(0, product.sellingPrice - finalAmt)),
@@ -5762,6 +5978,7 @@ app.post('/api/admin/purchases/grant-direct', async (req, res) => {
     };
     purchasesStore.set(id, purchase);
     saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
+
     const targetUser = usersStore.get(String(userId));
     if (targetUser) {
       targetUser.hasPaidPackage = true;
@@ -5836,4 +6053,8 @@ function startServer() {
   });
 }
 
-startServer();
+if (!process.env.VERCEL) {
+  startServer();
+}
+
+export default app;

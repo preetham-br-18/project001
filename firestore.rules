@@ -293,8 +293,10 @@ service cloud.firestore {
     function isValidPaidProduct(data, productId) {
       return data.keys().hasAll(['id', 'name', 'category', 'originalPrice', 'sellingPrice', 'isActive', 'isVisible']) &&
         data.keys().hasOnly([
-          'id', 'name', 'subtitle', 'description', 'fullDetails', 'category',
-          'catalogScope', 'productType', 'thumbnailUrl',
+          'id', 'slug', 'name', 'subtitle', 'description', 'fullDetails', 'category',
+          'catalogScope', 'productType', 'status', 'version', 'uploadStatus', 'storageProvider', 'digitalFileSha256',
+          'googleDriveUrl', 'googleDriveFileId', 'hasGoogleDriveDelivery',
+          'thumbnailUrl',
           'originalPrice', 'sellingPrice', 'discountPercentage', 'discountAmount',
           'features', 'whatYouWillLearn', 'chapters', 'whoShouldBuy', 'faq',
           'previewSampleText', 'previewFileUrl', 'previewFileName',
@@ -306,11 +308,20 @@ service cloud.firestore {
           'displayOrder', 'isDeleted', 'createdAt', 'updatedAt'
         ]) &&
         data.id is string && data.id == productId && data.id.size() <= 128 &&
+        (!('slug' in data) || (data.slug is string && data.slug.size() <= 128)) &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 200 &&
         (!('subtitle' in data) || (data.subtitle is string && data.subtitle.size() <= 240)) &&
         data.category is string && data.category.size() >= 1 && data.category.size() <= 100 &&
         (!('catalogScope' in data) || (data.catalogScope is string && data.catalogScope in ['career_kit', 'store'])) &&
-        (!('productType' in data) || (data.productType is string && data.productType in ['ebook', 'guide', 'prep_kit', 'bundle', 'template', 'course_material'])) &&
+        (!('productType' in data) || (data.productType is string && data.productType in ['ebook', 'pdf', 'notes', 'template', 'guide', 'prep_kit', 'bundle', 'course_material', 'other'])) &&
+        (!('status' in data) || (data.status is string && data.status in ['draft', 'published', 'unpublished'])) &&
+        (!('version' in data) || (data.version is string && data.version.size() <= 24)) &&
+        (!('uploadStatus' in data) || (data.uploadStatus is string && data.uploadStatus in ['none', 'uploading', 'ready', 'failed'])) &&
+        (!('storageProvider' in data) || (data.storageProvider is string && data.storageProvider.size() <= 64)) &&
+        (!('digitalFileSha256' in data) || (data.digitalFileSha256 is string && data.digitalFileSha256.size() <= 128)) &&
+        (!('googleDriveUrl' in data) || (data.googleDriveUrl is string && data.googleDriveUrl.size() <= 2048 && (data.googleDriveUrl == '' || data.googleDriveUrl.matches('^https://(drive|docs)\\.google\\.com/.*')))) &&
+        (!('googleDriveFileId' in data) || (data.googleDriveFileId is string && data.googleDriveFileId.size() <= 128)) &&
+        (!('hasGoogleDriveDelivery' in data) || data.hasGoogleDriveDelivery is bool) &&
         data.originalPrice is number && data.originalPrice >= 0 &&
         data.sellingPrice is number && data.sellingPrice >= 0 && data.sellingPrice <= data.originalPrice &&
         data.isActive is bool &&
@@ -390,6 +401,7 @@ service cloud.firestore {
           'userId', 'userName', 'userEmail', 'productId', 'productName',
           'productCategory', 'accessDuration',
           'catalogScopeSnapshot', 'productThumbnailSnapshot', 'digitalFileIdSnapshot', 'digitalFileNameSnapshot', 'digitalFormatSnapshot',
+          'googleDriveUrlSnapshot', 'googleDriveFileIdSnapshot', 'drivePermissionId', 'driveGrantStatus', 'driveGrantedEmail', 'driveGrantedAt', 'driveRevokedAt', 'driveGrantError',
           'originalPrice', 'sellingPriceAtPurchase',
           'offerId', 'couponCode', 'offerTitle', 'offerDiscount', 'finalAmount',
           'currency', 'status', 'accessStatus', 'failureReason',
@@ -413,6 +425,14 @@ service cloud.firestore {
         (!('digitalFileIdSnapshot' in data) || (data.digitalFileIdSnapshot is string && data.digitalFileIdSnapshot.size() <= 128)) &&
         (!('digitalFileNameSnapshot' in data) || (data.digitalFileNameSnapshot is string && data.digitalFileNameSnapshot.size() <= 255)) &&
         (!('digitalFormatSnapshot' in data) || (data.digitalFormatSnapshot is string && data.digitalFormatSnapshot.size() <= 100)) &&
+        (!('googleDriveUrlSnapshot' in data) || (data.googleDriveUrlSnapshot is string && data.googleDriveUrlSnapshot.size() <= 2048)) &&
+        (!('googleDriveFileIdSnapshot' in data) || (data.googleDriveFileIdSnapshot is string && data.googleDriveFileIdSnapshot.size() <= 128)) &&
+        (!('drivePermissionId' in data) || (data.drivePermissionId is string && data.drivePermissionId.size() <= 128)) &&
+        (!('driveGrantStatus' in data) || (data.driveGrantStatus is string && data.driveGrantStatus in ['not_required', 'pending_config', 'granted', 'revoked', 'failed'])) &&
+        (!('driveGrantedEmail' in data) || (data.driveGrantedEmail is string && data.driveGrantedEmail.size() <= 254)) &&
+        (!('driveGrantedAt' in data) || (data.driveGrantedAt is string && data.driveGrantedAt.size() <= 64)) &&
+        (!('driveRevokedAt' in data) || (data.driveRevokedAt is string && data.driveRevokedAt.size() <= 64)) &&
+        (!('driveGrantError' in data) || (data.driveGrantError is string && data.driveGrantError.size() <= 500)) &&
         (!('offerDiscount' in data) || (data.offerDiscount is number && data.offerDiscount >= 0)) &&
         (!('paymentGateway' in data) || (data.paymentGateway is string && data.paymentGateway in ['cashfree', 'admin_grant', 'none'])) &&
         (!('transactionId' in data) || (data.transactionId is string && data.transactionId.size() <= 128)) &&
