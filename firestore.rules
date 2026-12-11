@@ -303,6 +303,7 @@ service cloud.firestore {
           'digitalFileId', 'digitalFileName', 'digitalFileSizeBytes', 'digitalFormat', 'pageCount',
           'ratingAverage', 'reviewCount',
           'accessDuration', 'currency', 'isActive', 'isVisible',
+          'active', 'visibleToStudents', 'published',
           'isFeatured', 'isBestSeller', 'isNewArrival', 'isPopular', 'isRecommended',
           'badgeLabel', 'limitedTimeOffer', 'offerStartDate', 'offerExpiryDate',
           'displayOrder', 'isDeleted', 'createdAt', 'updatedAt'
@@ -326,6 +327,9 @@ service cloud.firestore {
         data.sellingPrice is number && data.sellingPrice >= 0 && data.sellingPrice <= data.originalPrice &&
         data.isActive is bool &&
         data.isVisible is bool &&
+        (!('active' in data) || data.active is bool) &&
+        (!('visibleToStudents' in data) || data.visibleToStudents is bool) &&
+        (!('published' in data) || data.published is bool) &&
         (!('discountPercentage' in data) || (data.discountPercentage is number && data.discountPercentage >= 0 && data.discountPercentage <= 100)) &&
         (!('discountAmount' in data) || (data.discountAmount is number && data.discountAmount >= 0)) &&
         (!('displayOrder' in data) || (data.displayOrder is number && data.displayOrder >= 0)) &&

@@ -50,6 +50,11 @@ import {
   parseGoogleDriveProductUrl,
   sanitizeProductSlug,
 } from './src/utils/googleDriveUtils.ts';
+import {
+  normalizeProductVisibilityFlags,
+  resolveProductBooleanFlags,
+  validateProductCoverImageUrl,
+} from './src/utils/pricingUtils.ts';
 
 dotenv.config();
 
@@ -541,7 +546,7 @@ interface ServerPaidProduct {
   fullDetails: string;
   category: string;
   catalogScope?: 'career_kit' | 'store';
-  productType?: 'ebook' | 'guide' | 'prep_kit' | 'bundle' | 'template' | 'course_material';
+  productType?: 'ebook' | 'pdf' | 'notes' | 'template' | 'guide' | 'prep_kit' | 'bundle' | 'course_material' | 'other';
   status?: 'draft' | 'published' | 'unpublished';
   version?: string;
   googleDriveUrl?: string;
@@ -571,6 +576,9 @@ interface ServerPaidProduct {
   currency: string;
   isActive: boolean;
   isVisible: boolean;
+  active?: boolean;
+  visibleToStudents?: boolean;
+  published?: boolean;
   isFeatured: boolean;
   isBestSeller?: boolean;
   isNewArrival?: boolean;
@@ -674,8 +682,12 @@ const DEFAULT_SERVER_PAID_PRODUCT: ServerPaidProduct = {
   ],
   accessDuration: 'Lifetime',
   currency: 'INR',
+  status: 'published',
+  published: true,
   isActive: true,
+  active: true,
   isVisible: true,
+  visibleToStudents: true,
   isFeatured: true,
   isPopular: true,
   isRecommended: true,
@@ -824,14 +836,60 @@ async function verifyFirebaseAuthRequest(req: express.Request): Promise<Verified
   }
 }
 
+const delegatedAdminCache = new Map<string, { isAdmin: boolean; expiresAt: number }>();
+
+async function isServerAuthorizedAdminForRequest(
+  req: express.Request,
+  authUser: VerifiedRequestUser | null
+): Promise<boolean> {
+  if (!authUser) return false;
+  if (isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
+    return true;
+  }
+  const cached = delegatedAdminCache.get(authUser.uid);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.isAdmin;
+  }
+  const authHeader = req.headers.authorization || '';
+  const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (!idToken) return false;
+  try {
+    const projectId = process.env.VITE_FIREBASE_PROJECT_ID || 'virintern-a327c';
+    const resp = await fetch(
+      `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+        projectId
+      )}/databases/(default)/documents/adminUsers/${encodeURIComponent(authUser.uid)}`,
+      { headers: { Authorization: `Bearer ${idToken}` } }
+    );
+    if (!resp.ok) {
+      delegatedAdminCache.set(authUser.uid, { isAdmin: false, expiresAt: Date.now() + 30_000 });
+      return false;
+    }
+    const docData: any = await resp.json();
+    const fields = docData?.fields || {};
+    const activeBool = fields.active?.booleanValue;
+    const statusStr = fields.status?.stringValue;
+    const isAdmin =
+      (activeBool === true || statusStr === 'active') &&
+      activeBool !== false &&
+      !['inactive', 'suspended', 'revoked'].includes(String(statusStr || ''));
+    delegatedAdminCache.set(authUser.uid, { isAdmin, expiresAt: Date.now() + 60_000 });
+    return isAdmin;
+  } catch {
+    return false;
+  }
+}
+
 function roundMoneyServer(val: number): number {
   if (!Number.isFinite(val)) return 0;
   return Math.max(0, Math.round(val * 100) / 100);
 }
 
 function isProductActiveForPurchaseServer(p: ServerPaidProduct, nowMs = Date.now()): boolean {
-  if (!p || p.isDeleted || !p.isActive || !p.isVisible) return false;
-  if (p.status === 'draft' || p.status === 'unpublished') return false;
+  if (!p || p.isDeleted) return false;
+  if (p.published === false) return false;
+  const resolved = resolveProductBooleanFlags(p as any);
+  if (!resolved.active || !resolved.visibleToStudents || resolved.status !== 'published') return false;
   if (p.originalPrice < 0 || p.sellingPrice < 0 || p.sellingPrice > p.originalPrice) return false;
   if (p.limitedTimeOffer || p.offerStartDate || p.offerExpiryDate) {
     const startMs = p.offerStartDate ? Date.parse(p.offerStartDate) : NaN;
@@ -4580,19 +4638,20 @@ function sanitizeProductForCaller(p: ServerPaidProduct, isAdminCaller: boolean):
       (p.googleDriveUrl && extractGoogleDriveFileId(p.googleDriveUrl).fileId)
   );
   const slug = p.slug || sanitizeProductSlug(p.id, p.name);
+  const normalizedFlags = normalizeProductVisibilityFlags(p as any);
   if (isAdminCaller) {
     return {
-      ...p,
+      ...normalizedFlags,
       slug,
       hasGoogleDriveDelivery,
-    };
+    } as ServerPaidProduct;
   }
-  const { googleDriveUrl: _hiddenUrl, googleDriveFileId: _hiddenId, ...publicSafe } = p;
+  const { googleDriveUrl: _hiddenUrl, googleDriveFileId: _hiddenId, ...publicSafe } = normalizedFlags;
   return {
     ...publicSafe,
     slug,
     hasGoogleDriveDelivery,
-  };
+  } as ServerPaidProduct;
 }
 
 function sanitizePurchaseForClient(
@@ -4705,7 +4764,7 @@ app.get('/api/paid-products', async (req, res) => {
     let isAdminCaller = false;
     if (includeAll) {
       const authUser = await verifyFirebaseAuthRequest(req);
-      isAdminCaller = Boolean(authUser && isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified));
+      isAdminCaller = await isServerAuthorizedAdminForRequest(req, authUser);
     }
     let list = Array.from(paidProductsStore.values())
       .filter((p) => !p.isDeleted)
@@ -4726,7 +4785,7 @@ app.get('/api/paid-products', async (req, res) => {
 app.post('/api/paid-products', async (req, res) => {
   try {
     const authUser = await verifyFirebaseAuthRequest(req);
-    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
+    if (!(await isServerAuthorizedAdminForRequest(req, authUser)) || !authUser) {
       return res.status(403).json({ error: 'Authorized administrator access required.' });
     }
     const data = req.body as Partial<ServerPaidProduct>;
@@ -4760,17 +4819,20 @@ app.post('/api/paid-products', async (req, res) => {
         ? data.catalogScope
         : existing?.catalogScope;
 
-    const requestedStatus: 'draft' | 'published' | 'unpublished' =
-      data.status === 'draft' || data.status === 'published' || data.status === 'unpublished'
-        ? data.status
-        : data.isActive === false
-        ? 'draft'
-        : data.isVisible === false
-        ? 'unpublished'
-        : 'published';
+    const isDeleted = Boolean(data.isDeleted);
+    const resolvedVisibility = isDeleted
+      ? {
+          status: 'draft' as const,
+          published: false,
+          active: false,
+          visibleToStudents: false,
+        }
+      : resolveProductBooleanFlags(data as any);
 
-    const resolvedIsActive = requestedStatus !== 'draft' && data.isActive !== false;
-    const resolvedIsVisible = requestedStatus === 'published' && data.isVisible !== false;
+    const requestedStatus = resolvedVisibility.status;
+    const resolvedIsActive = resolvedVisibility.active;
+    const resolvedIsVisible = resolvedVisibility.visibleToStudents;
+    const resolvedPublished = resolvedVisibility.published;
 
     let resolvedDriveUrl = existing?.googleDriveUrl;
     let resolvedDriveFileId = existing?.googleDriveFileId;
@@ -4800,6 +4862,15 @@ app.post('/api/paid-products', async (req, res) => {
       });
     }
 
+    let resolvedThumbnailUrl = existing?.thumbnailUrl || '';
+    if (data.thumbnailUrl !== undefined) {
+      const parsedCover = validateProductCoverImageUrl(String(data.thumbnailUrl || ''));
+      if (parsedCover.ok === false) {
+        return res.status(400).json({ error: parsedCover.error });
+      }
+      resolvedThumbnailUrl = parsedCover.normalizedUrl;
+    }
+
     const reviewStats = getReviewSummaryForProduct(String(data.id).trim());
     const resolvedSlug =
       sanitizeProductSlug(data.slug, data.name || existing?.name) ||
@@ -4817,11 +4888,12 @@ app.post('/api/paid-products', async (req, res) => {
       catalogScope,
       productType: data.productType || existing?.productType,
       status: requestedStatus,
+      published: resolvedPublished,
       version: data.version ? String(data.version).trim().slice(0, 24) : existing?.version,
       googleDriveUrl: resolvedDriveUrl,
       googleDriveFileId: resolvedDriveFileId,
       hasGoogleDriveDelivery: Boolean(resolvedDriveFileId || resolvedDriveUrl),
-      thumbnailUrl: data.thumbnailUrl ? String(data.thumbnailUrl).trim() : '',
+      thumbnailUrl: resolvedThumbnailUrl,
       originalPrice: roundMoneyServer(orig),
       sellingPrice: roundMoneyServer(sell),
       discountPercentage,
@@ -4846,7 +4918,9 @@ app.post('/api/paid-products', async (req, res) => {
       accessDuration: String(data.accessDuration || 'Lifetime').trim(),
       currency: String(data.currency || 'INR').toUpperCase().trim(),
       isActive: resolvedIsActive,
+      active: resolvedIsActive,
       isVisible: resolvedIsVisible,
+      visibleToStudents: resolvedIsVisible,
       isFeatured: Boolean(data.isFeatured),
       isBestSeller: Boolean(data.isBestSeller),
       isNewArrival: Boolean(data.isNewArrival),
@@ -4857,7 +4931,7 @@ app.post('/api/paid-products', async (req, res) => {
       offerStartDate: data.offerStartDate || '',
       offerExpiryDate: data.offerExpiryDate || '',
       displayOrder: Number.isFinite(Number(data.displayOrder)) ? Number(data.displayOrder) : (existing?.displayOrder ?? paidProductsStore.size + 1),
-      isDeleted: Boolean(data.isDeleted),
+      isDeleted,
       createdAt: existing?.createdAt || data.createdAt || now,
       updatedAt: now,
     };
@@ -4883,7 +4957,7 @@ app.post('/api/paid-products', async (req, res) => {
 app.delete('/api/paid-products/:id', async (req, res) => {
   try {
     const authUser = await verifyFirebaseAuthRequest(req);
-    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
+    if (!(await isServerAuthorizedAdminForRequest(req, authUser)) || !authUser) {
       return res.status(403).json({ error: 'Authorized administrator access required.' });
     }
     const id = String(req.params.id);
@@ -4891,8 +4965,12 @@ app.delete('/api/paid-products/:id', async (req, res) => {
     if (!existing) return res.status(404).json({ error: 'Product not found' });
     const now = new Date().toISOString();
     existing.isDeleted = true;
+    existing.status = 'draft';
+    existing.published = false;
     existing.isActive = false;
+    existing.active = false;
     existing.isVisible = false;
+    existing.visibleToStudents = false;
     existing.updatedAt = now;
     paidProductsStore.set(id, existing);
     saveJsonFile('paid_products.json', Object.fromEntries(paidProductsStore));

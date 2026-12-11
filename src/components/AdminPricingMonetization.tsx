@@ -25,6 +25,7 @@ import {
   BookOpen,
   ExternalLink,
   Link2,
+  Image as ImageIcon,
 } from 'lucide-react';
 import {
   DigitalProductFormat,
@@ -48,7 +49,10 @@ import {
   getOfferStatus,
   isProductAvailableForPurchase,
   isStoreProduct,
+  normalizeProductVisibilityFlags,
+  resolveProductBooleanFlags,
   validateOfferDraft,
+  validateProductCoverImageUrl,
   validateProductDraft,
 } from '../utils/pricingUtils';
 import {
@@ -59,6 +63,7 @@ import {
 import { exportToCsv } from '../utils/adminUtils';
 import { useAuth } from '../contexts/AuthContext';
 import { AnimatedCounter, VIRINTERN_EASE } from './MotionPrimitives';
+import { StoreProductCover } from './StoreProductCover';
 
 type MonetizationSection = 'analytics' | 'products' | 'offers' | 'purchases';
 
@@ -129,7 +134,10 @@ const emptyProductDraft = (
   accessDuration: 'Lifetime',
   currency: 'INR',
   isActive: scope !== 'store',
+  active: scope !== 'store',
   isVisible: scope !== 'store',
+  visibleToStudents: scope !== 'store',
+  published: scope !== 'store',
   isFeatured: false,
   isBestSeller: false,
   isNewArrival: scope === 'store',
@@ -202,6 +210,9 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
   const [newFaqQuestion, setNewFaqQuestion] = useState('');
   const [newFaqAnswer, setNewFaqAnswer] = useState('');
   const [fixedDiscountInput, setFixedDiscountInput] = useState<number>(0);
+  const [coverImageInput, setCoverImageInput] = useState('');
+  const [coverImageError, setCoverImageError] = useState<string | null>(null);
+  const [coverPreviewState, setCoverPreviewState] = useState<'idle' | 'loaded' | 'error'>('idle');
 
   // Quick price editor modal
   const [quickPriceTarget, setQuickPriceTarget] = useState<PaidProduct | null>(null);
@@ -323,6 +334,9 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
     setFixedDiscountInput(Math.max(0, draft.originalPrice - draft.sellingPrice));
     setIsNewProduct(true);
     setSlugTouched(false);
+    setCoverImageInput('');
+    setCoverImageError(null);
+    setCoverPreviewState('idle');
     setEditingProduct(draft);
     resetEditorSubInputs();
   };
@@ -330,10 +344,12 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
   const openEditProduct = (prod: PaidProduct) => {
     setIsNewProduct(false);
     setSlugTouched(Boolean(prod.slug));
-    const currentStatus = deriveProductStatus(prod);
+    const normalizedProd = normalizeProductVisibilityFlags(prod);
+    setCoverImageInput(prod.thumbnailUrl || '');
+    setCoverImageError(null);
+    setCoverPreviewState('idle');
     setEditingProduct({
-      ...prod,
-      status: currentStatus,
+      ...normalizedProd,
       slug: prod.slug || sanitizeProductSlug(prod.id, prod.name),
       catalogScope: prod.catalogScope || (isStoreProduct(prod) ? 'store' : 'career_kit'),
       features: [...(prod.features || [])],
@@ -346,16 +362,50 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
     resetEditorSubInputs();
   };
 
+  const handleApplyCoverImage = () => {
+    if (!editingProduct) return;
+    const parsed = validateProductCoverImageUrl(coverImageInput);
+    if (parsed.ok === false) {
+      setCoverImageError(parsed.error);
+      return;
+    }
+    setCoverImageError(null);
+    setCoverPreviewState('idle');
+    setCoverImageInput(parsed.normalizedUrl);
+    setEditingProduct({
+      ...editingProduct,
+      thumbnailUrl: parsed.normalizedUrl,
+    });
+  };
+
+  const handleRemoveCoverImage = () => {
+    if (!editingProduct) return;
+    setCoverImageInput('');
+    setCoverImageError(null);
+    setCoverPreviewState('idle');
+    setEditingProduct({
+      ...editingProduct,
+      thumbnailUrl: '',
+    });
+  };
+
   const saveProductWithStatus = async (overrideStatus?: 'draft' | 'published' | 'unpublished') => {
     if (!editingProduct) return;
+    const parsedCover = validateProductCoverImageUrl(coverImageInput);
+    if (parsedCover.ok === false) {
+      setCoverImageError(parsedCover.error);
+      showNotice('error', parsedCover.error);
+      return;
+    }
     const targetSlug = sanitizeProductSlug(editingProduct.slug, editingProduct.name);
     const finalId =
       editingProduct.id.trim() ||
       targetSlug ||
       `prod-${Date.now()}`;
 
-    const nextStatus = overrideStatus || deriveProductStatus(editingProduct);
-    const statusFlags = applyProductStatusFlags(nextStatus);
+    const visibilityFlags = overrideStatus
+      ? applyProductStatusFlags(overrideStatus)
+      : normalizeProductVisibilityFlags(editingProduct);
     const parsedDrive = editingProduct.googleDriveUrl?.trim()
       ? parseGoogleDriveProductUrl(editingProduct.googleDriveUrl)
       : null;
@@ -364,9 +414,13 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
       ...editingProduct,
       id: finalId,
       slug: targetSlug || finalId,
-      status: statusFlags.status,
-      isActive: statusFlags.isActive,
-      isVisible: statusFlags.isVisible,
+      thumbnailUrl: parsedCover.normalizedUrl,
+      status: visibilityFlags.status,
+      published: visibilityFlags.published,
+      isActive: visibilityFlags.isActive,
+      active: visibilityFlags.active,
+      isVisible: visibilityFlags.isVisible,
+      visibleToStudents: visibilityFlags.visibleToStudents,
       googleDriveUrl: editingProduct.googleDriveUrl?.trim() || '',
       googleDriveFileId: parsedDrive && parsedDrive.ok ? parsedDrive.fileId : '',
       hasGoogleDriveDelivery: Boolean(parsedDrive && parsedDrive.ok),
@@ -482,10 +536,18 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
   ) => {
     setBusyId(prod.id);
     try {
-      await dataService.savePaidProduct({
-        ...prod,
-        [field]: !prod[field],
-      });
+      const nextVal = !prod[field];
+      const nextDraft: PaidProduct =
+        field === 'isActive'
+          ? normalizeProductVisibilityFlags({ ...prod, isActive: nextVal, active: nextVal })
+          : field === 'isVisible'
+          ? normalizeProductVisibilityFlags({
+              ...prod,
+              isVisible: nextVal,
+              visibleToStudents: nextVal,
+            })
+          : { ...prod, [field]: nextVal };
+      await dataService.savePaidProduct(nextDraft);
     } catch (err: any) {
       showNotice('error', err?.message || 'Could not update product status.');
     } finally {
@@ -1111,17 +1173,7 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                       >
                         <div className="flex flex-col md:flex-row md:items-start justify-between gap-4">
                           <div className="flex items-start gap-3">
-                            {prod.thumbnailUrl ? (
-                              <img
-                                src={prod.thumbnailUrl}
-                                alt={prod.name}
-                                className="w-14 h-14 rounded-lg object-cover border border-[#E0DFDC] shrink-0"
-                              />
-                            ) : (
-                              <div className="w-14 h-14 rounded-lg bg-[#EEF3F8] border border-[#E0DFDC] flex items-center justify-center text-[#0A66C2] font-bold text-sm shrink-0">
-                                {prod.name.slice(0, 2).toUpperCase()}
-                              </div>
-                            )}
+                            <StoreProductCover product={prod} size="sm" disableHoverZoom />
                             <div>
                               <div className="flex flex-wrap items-center gap-2">
                                 <span className="text-[11px] font-mono text-[#666666] tabular-nums">
@@ -1833,6 +1885,7 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                 <input
                   type="text"
                   required
+                  maxLength={200}
                   value={editingProduct.name}
                   onChange={(e) => {
                     const nextName = e.target.value;
@@ -1850,6 +1903,7 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                 <label className="block font-semibold text-[#191919] mb-1">Subtitle (Shown on Store & PDP)</label>
                 <input
                   type="text"
+                  maxLength={240}
                   value={editingProduct.subtitle || ''}
                   onChange={(e) => setEditingProduct({ ...editingProduct, subtitle: e.target.value })}
                   placeholder="e.g., 25 production case studies, architecture diagrams & trade-off templates"
@@ -1861,6 +1915,7 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                 <input
                   type="text"
                   required
+                  maxLength={1000}
                   value={editingProduct.description}
                   onChange={(e) =>
                     setEditingProduct({ ...editingProduct, description: e.target.value })
@@ -1872,6 +1927,7 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                 <label className="block font-semibold text-[#191919] mb-1">Full Description & Overview</label>
                 <textarea
                   rows={3}
+                  maxLength={10000}
                   value={editingProduct.fullDetails}
                   onChange={(e) =>
                     setEditingProduct({ ...editingProduct, fullDetails: e.target.value })
@@ -1923,7 +1979,109 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
               </div>
             </div>
 
-            {/* Google Drive Digital Product Delivery + Cover Art */}
+            {/* Dedicated Product Cover Image Section */}
+            <div className="rounded-xl border border-[#E0DFDC] bg-slate-50/70 p-4 space-y-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="font-bold text-[#191919] flex items-center gap-1.5">
+                    <ImageIcon className="w-4 h-4 text-[#0A66C2]" />
+                    Product Cover Image
+                  </p>
+                  <p className="text-[11px] text-slate-600 mt-0.5">
+                    Paste a direct HTTPS/HTTP image URL (JPG, PNG, or WEBP). Shown across Store catalog cards, featured sections, product details, and admin listings.
+                  </p>
+                </div>
+                {editingProduct.thumbnailUrl ? (
+                  <span className="text-[11px] font-semibold text-[#057642]">
+                    {coverPreviewState === 'error' ? 'Fallback active (URL failed to load)' : 'Custom cover active'}
+                  </span>
+                ) : (
+                  <span className="text-[11px] font-medium text-slate-500">
+                    Using Store fallback cover
+                  </span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-4 items-start">
+                <div className="sm:col-span-5 space-y-1.5">
+                  <StoreProductCover
+                    product={editingProduct}
+                    thumbnailOverride={editingProduct.thumbnailUrl || ''}
+                    size="md"
+                    disableHoverZoom
+                    onImageLoadChange={setCoverPreviewState}
+                  />
+                  <p className="text-[11px] text-slate-500">
+                    {!editingProduct.thumbnailUrl
+                      ? 'Automatic Store fallback cover shown when no URL is set.'
+                      : coverPreviewState === 'error'
+                      ? 'Could not load image from this URL — ensure it is publicly accessible. Fallback cover will be displayed.'
+                      : coverPreviewState === 'loaded'
+                      ? 'Cover preview loaded cleanly (4:3 responsive frame).'
+                      : 'Loading cover preview...'}
+                  </p>
+                </div>
+
+                <div className="sm:col-span-7 space-y-2.5">
+                  <div className="space-y-1.5">
+                    <label htmlFor="product-cover-image-url" className="block font-semibold text-[#191919]">
+                      Cover Image URL
+                    </label>
+                    <input
+                      id="product-cover-image-url"
+                      type="url"
+                      maxLength={2048}
+                      value={coverImageInput}
+                      onChange={(e) => {
+                        setCoverImageInput(e.target.value);
+                        if (coverImageError) setCoverImageError(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleApplyCoverImage();
+                        }
+                      }}
+                      placeholder="https://example.com/covers/ebook-cover.jpg"
+                      className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC] bg-white font-mono text-[11px]"
+                    />
+                    {coverImageError && (
+                      <p className="text-[11px] text-red-700 font-semibold flex items-center gap-1">
+                        <XCircle className="w-3.5 h-3.5 shrink-0" />
+                        {coverImageError}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleApplyCoverImage}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0A66C2] hover:bg-[#004182] text-white text-[11px] font-semibold cursor-pointer"
+                    >
+                      <ImageIcon className="w-3.5 h-3.5" />
+                      {editingProduct.thumbnailUrl ? 'Update Image' : 'Add Image'}
+                    </button>
+                    {(editingProduct.thumbnailUrl || coverImageInput.trim()) && (
+                      <button
+                        type="button"
+                        onClick={handleRemoveCoverImage}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-red-200 bg-white hover:bg-red-50 text-red-700 text-[11px] font-semibold cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        Remove Image
+                      </button>
+                    )}
+                  </div>
+
+                  <p className="text-[11px] text-slate-500 leading-relaxed">
+                    Click <span className="font-semibold text-slate-700">{editingProduct.thumbnailUrl ? 'Update Image' : 'Add Image'}</span> to preview changes before saving. Existing cover images are preserved automatically when editing unless changed or removed.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {/* Google Drive Digital Product Delivery */}
             {(() => {
               const rawDrive = String(editingProduct.googleDriveUrl || '').trim();
               const parsedDrive = rawDrive ? parseGoogleDriveProductUrl(rawDrive) : null;
@@ -1932,7 +2090,7 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <p className="font-bold text-[#191919] flex items-center gap-1.5">
                       <Link2 className="w-4 h-4 text-[#0A66C2]" />
-                      Google Drive Download Delivery &amp; Cover Image
+                      Google Drive Download Delivery
                     </p>
                     {parsedDrive && parsedDrive.ok && (
                       <div className="flex items-center gap-2">
@@ -1999,43 +2157,19 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                     </p>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                    <div className="space-y-1.5">
-                      <label className="block font-semibold text-[#191919]">Product Cover Image URL</label>
-                      <input
-                        type="url"
-                        value={editingProduct.thumbnailUrl || ''}
-                        onChange={(e) =>
-                          setEditingProduct({ ...editingProduct, thumbnailUrl: e.target.value })
-                        }
-                        placeholder="https://..."
-                        className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC] bg-white"
-                      />
-                      {editingProduct.thumbnailUrl && (
-                        <div className="flex items-center gap-2 pt-1">
-                          <img
-                            src={editingProduct.thumbnailUrl}
-                            alt="Cover preview"
-                            className="w-12 h-14 rounded-lg object-cover border border-[#E0DFDC] bg-white"
-                          />
-                          <span className="text-[11px] text-slate-500">Live cover preview</span>
-                        </div>
-                      )}
-                    </div>
-                    <div>
-                      <label className="block font-semibold text-[#191919] mb-1">
-                        Sample Excerpt Text (Shown in Preview Modal)
-                      </label>
-                      <textarea
-                        rows={3}
-                        value={editingProduct.previewSampleText || ''}
-                        onChange={(e) =>
-                          setEditingProduct({ ...editingProduct, previewSampleText: e.target.value })
-                        }
-                        placeholder="Paste a free sample chapter or excerpt..."
-                        className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC] bg-white"
-                      />
-                    </div>
+                  <div>
+                    <label className="block font-semibold text-[#191919] mb-1">
+                      Sample Excerpt Text (Shown in Preview Modal)
+                    </label>
+                    <textarea
+                      rows={3}
+                      value={editingProduct.previewSampleText || ''}
+                      onChange={(e) =>
+                        setEditingProduct({ ...editingProduct, previewSampleText: e.target.value })
+                      }
+                      placeholder="Paste a free sample chapter or excerpt..."
+                      className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC] bg-white"
+                    />
                   </div>
                 </div>
               );
@@ -2180,6 +2314,7 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                 <label className="block font-semibold text-[#191919] mb-1">Badge Label</label>
                 <input
                   type="text"
+                  maxLength={64}
                   value={editingProduct.badgeLabel || ''}
                   onChange={(e) =>
                     setEditingProduct({ ...editingProduct, badgeLabel: e.target.value })
@@ -2202,18 +2337,46 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                   ['isRecommended', 'Recommended'],
                   ['limitedTimeOffer', 'Limited-Time Offer'],
                 ] as const
-              ).map(([key, label]) => (
-                <label key={key} className="inline-flex items-center gap-1.5 font-medium cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(editingProduct[key])}
-                    onChange={(e) =>
-                      setEditingProduct({ ...editingProduct, [key]: e.target.checked })
-                    }
-                  />
-                  <span>{label}</span>
-                </label>
-              ))}
+              ).map(([key, label]) => {
+                const resolvedFlags = resolveProductBooleanFlags(editingProduct);
+                const isChecked =
+                  key === 'isActive'
+                    ? resolvedFlags.active
+                    : key === 'isVisible'
+                    ? resolvedFlags.visibleToStudents
+                    : Boolean(editingProduct[key]);
+                return (
+                  <label key={key} className="inline-flex items-center gap-1.5 font-medium cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={isChecked}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        if (key === 'isActive') {
+                          setEditingProduct(
+                            normalizeProductVisibilityFlags({
+                              ...editingProduct,
+                              isActive: checked,
+                              active: checked,
+                            })
+                          );
+                        } else if (key === 'isVisible') {
+                          setEditingProduct(
+                            normalizeProductVisibilityFlags({
+                              ...editingProduct,
+                              isVisible: checked,
+                              visibleToStudents: checked,
+                            })
+                          );
+                        } else {
+                          setEditingProduct({ ...editingProduct, [key]: checked });
+                        }
+                      }}
+                    />
+                    <span>{label}</span>
+                  </label>
+                );
+              })}
             </div>
 
             {/* Features list */}

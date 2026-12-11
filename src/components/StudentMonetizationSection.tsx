@@ -28,6 +28,7 @@ import {
   isProductAvailableForPurchase,
   isStoreProduct,
 } from '../utils/pricingUtils';
+import { StoreProductCover } from './StoreProductCover';
 
 declare global {
   interface Window {
@@ -89,7 +90,6 @@ export const StudentMonetizationSection: React.FC = () => {
   const [couponResults, setCouponResults] = useState<Record<string, CouponValidationResult>>({});
   const [customerPhone, setCustomerPhone] = useState('');
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
-  const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
   const [checkingOutId, setCheckingOutId] = useState<string | null>(null);
   const [verifyingOrderId, setVerifyingOrderId] = useState<string | null>(null);
   const [paymentResult, setPaymentResult] = useState<PaymentResultBanner | null>(null);
@@ -455,20 +455,7 @@ export const StudentMonetizationSection: React.FC = () => {
                   <div className="space-y-3">
                     <div className="flex items-start justify-between gap-3">
                       <div className="flex items-start gap-3">
-                        {product.thumbnailUrl && !brokenImages[product.id] ? (
-                          <img
-                            src={product.thumbnailUrl}
-                            alt={product.name}
-                            onError={() =>
-                              setBrokenImages((prev) => ({ ...prev, [product.id]: true }))
-                            }
-                            className="w-14 h-14 rounded-xl object-cover border border-slate-200 shrink-0"
-                          />
-                        ) : (
-                          <div className="w-14 h-14 rounded-xl bg-[#EEF3F8] border border-blue-200/70 flex items-center justify-center text-[#0A66C2] font-bold text-base shrink-0">
-                            {product.name.slice(0, 2).toUpperCase()}
-                          </div>
-                        )}
+                        <StoreProductCover product={product} size="sm" disableHoverZoom />
                         <div>
                           <div className="flex flex-wrap items-center gap-1.5">
                             <span className="text-[11px] font-bold uppercase tracking-wide text-[#0A66C2]">

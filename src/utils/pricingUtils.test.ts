@@ -2,12 +2,18 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   applyOfferToProduct,
+  applyProductStatusFlags,
   computeDiscountPercentage,
   computeMonetizationAnalytics,
   computeSellingPriceFromFixedDiscount,
   computeSellingPriceFromPercent,
+  deriveProductStatus,
   isProductAvailableForPurchase,
+  isStoreProduct,
+  normalizeProductVisibilityFlags,
+  resolveProductBooleanFlags,
   validateOfferDraft,
+  validateProductCoverImageUrl,
   validateProductDraft,
 } from './pricingUtils';
 import { OfferCoupon, PaidProduct, PurchaseRecord } from '../types';
@@ -49,12 +55,74 @@ describe('Dynamic Pricing, Offers & Analytics Engine', () => {
       validateProductDraft({ ...baseProduct, originalPrice: 100, sellingPrice: 150 }) || '',
       /exceed original/i
     );
+    assert.match(
+      validateProductDraft({ ...baseProduct, name: 'x'.repeat(201) }) || '',
+      /200 characters/i
+    );
+  });
+
+  it('persists Active and Visible to Students checkboxes without reverting stale draft status and syncs canonical fields', () => {
+    // Regression test: new Store draft starts with status: 'draft', isActive: false, isVisible: false.
+    // Checking "Active" and "Visible to Students" must promote status -> 'published' and persist all 6 synced fields.
+    const storeDraftAfterCheckboxes: PaidProduct = {
+      ...baseProduct,
+      id: 'ds-playbook',
+      slug: 'ds-playbook',
+      name: 'Data Structures Ebook',
+      category: 'Interview Preparation',
+      catalogScope: 'store',
+      productType: 'ebook',
+      status: 'draft',
+      googleDriveUrl: 'https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz123456/view',
+      googleDriveFileId: '1AbCdEfGhIjKlMnOpQrStUvWxYz123456',
+      isActive: true,
+      isVisible: true,
+    };
+
+    const normalized = normalizeProductVisibilityFlags(storeDraftAfterCheckboxes);
+    assert.equal(normalized.status, 'published');
+    assert.equal(normalized.published, true);
+    assert.equal(normalized.isActive, true);
+    assert.equal(normalized.active, true);
+    assert.equal(normalized.isVisible, true);
+    assert.equal(normalized.visibleToStudents, true);
+    assert.equal(deriveProductStatus(normalized), 'published');
+    assert.equal(isStoreProduct(normalized), true);
+    assert.equal(isProductAvailableForPurchase(normalized, NOW), true);
+
+    // Editing a product saved with canonical active/visibleToStudents/published flags preserves checked state
+    const canonicalOnlyDoc: Partial<PaidProduct> = {
+      ...storeDraftAfterCheckboxes,
+      isActive: undefined,
+      isVisible: undefined,
+      status: undefined,
+      active: true,
+      visibleToStudents: true,
+      published: true,
+    };
+    const resolved = resolveProductBooleanFlags(canonicalOnlyDoc);
+    assert.equal(resolved.active, true);
+    assert.equal(resolved.visibleToStudents, true);
+    assert.equal(resolved.published, true);
+    assert.equal(resolved.status, 'published');
+
+    // Explicit draft/unpublished resets all synced booleans cleanly
+    const drafted = applyProductStatusFlags('draft');
+    assert.deepEqual(drafted, {
+      status: 'draft',
+      published: false,
+      isActive: false,
+      active: false,
+      isVisible: false,
+      visibleToStudents: false,
+    });
   });
 
   it('blocks inactive, hidden, deleted, or expired products from availability', () => {
     assert.equal(isProductAvailableForPurchase(baseProduct, NOW), true);
     assert.equal(isProductAvailableForPurchase({ ...baseProduct, isActive: false }, NOW), false);
     assert.equal(isProductAvailableForPurchase({ ...baseProduct, isVisible: false }, NOW), false);
+    assert.equal(isProductAvailableForPurchase({ ...baseProduct, published: false }, NOW), false);
     assert.equal(isProductAvailableForPurchase({ ...baseProduct, isDeleted: true }, NOW), false);
     assert.equal(
       isProductAvailableForPurchase(
@@ -164,5 +232,36 @@ describe('Dynamic Pricing, Offers & Analytics Engine', () => {
     assert.equal(analytics.successfulPurchases, 1);
     assert.equal(analytics.pendingPurchases, 1);
     assert.equal(purchases[0].sellingPriceAtPurchase, 99); // snapshot unaffected by baseProduct change to 250
+  });
+
+  it('validates product cover image URLs, blocks unsafe protocols, and accepts empty fallback', () => {
+    const emptyRes = validateProductCoverImageUrl('   ');
+    assert.equal(emptyRes.ok, true);
+    if (emptyRes.ok) assert.equal(emptyRes.normalizedUrl, '');
+
+    const validHttps = validateProductCoverImageUrl('  https://cdn.example.com/covers/system-design.png  ');
+    assert.equal(validHttps.ok, true);
+    if (validHttps.ok) {
+      assert.equal(validHttps.normalizedUrl, 'https://cdn.example.com/covers/system-design.png');
+    }
+
+    const unsafeJs = validateProductCoverImageUrl('javascript:alert(1)');
+    assert.equal(unsafeJs.ok, false);
+
+    const malformed = validateProductCoverImageUrl('not-a-valid-url');
+    assert.equal(malformed.ok, false);
+
+    const tooLong = validateProductCoverImageUrl(`https://cdn.example.com/${'a'.repeat(2050)}.png`);
+    assert.equal(tooLong.ok, false);
+
+    assert.match(
+      validateProductDraft({ ...baseProduct, thumbnailUrl: 'javascript:alert(1)' }) || '',
+      /https:\/\//i
+    );
+    assert.equal(
+      validateProductDraft({ ...baseProduct, thumbnailUrl: 'https://cdn.example.com/cover.webp' }),
+      null
+    );
+    assert.equal(validateProductDraft({ ...baseProduct, thumbnailUrl: '' }), null);
   });
 });

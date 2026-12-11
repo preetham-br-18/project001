@@ -797,8 +797,12 @@ describe('VirIntern Production Firestore Security Rules', () => {
         pageCount: 180,
         accessDuration: 'Lifetime',
         currency: 'INR',
+        status: 'published',
+        published: true,
         isActive: true,
+        active: true,
         isVisible: true,
+        visibleToStudents: true,
         isFeatured: true,
         isBestSeller: true,
         isNewArrival: false,
@@ -806,6 +810,13 @@ describe('VirIntern Production Firestore Security Rules', () => {
         isDeleted: false,
         createdAt: NOW_ISO,
         updatedAt: NOW_ISO,
+      })
+    );
+
+    // Non-boolean active / published values rejected by rules
+    await assertFails(
+      updateDoc(doc(admDb, 'paidProducts', 'store_ebook_interview_1'), {
+        active: 'true',
       })
     );
 

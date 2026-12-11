@@ -879,14 +879,22 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
                       onClick={() => handleOpenProductDetails(spotlightProduct)}
                       className="cursor-pointer p-4 rounded-2xl bg-white/10 hover:bg-white/[0.14] border border-white/15 backdrop-blur-md transition-colors flex flex-wrap sm:flex-nowrap items-center justify-between gap-4"
                     >
-                      <div className="min-w-0 space-y-1">
-                        <div className="flex items-center gap-2 text-[11px] font-bold uppercase tracking-wider text-sky-300">
-                          <Sparkles className="w-3.5 h-3.5" />
-                          <span>Spotlight Edition · {spotlightProduct.category}</span>
+                      <div className="flex items-center gap-3.5 min-w-0">
+                        <StoreProductCover
+                          product={spotlightProduct}
+                          size="sm"
+                          disableHoverZoom
+                          className="border-white/25"
+                        />
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex items-center gap-2 text-[11px] font-bold uppercase tracking-wider text-sky-300">
+                            <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                            <span>Spotlight Edition · {spotlightProduct.category}</span>
+                          </div>
+                          <p className="text-sm font-extrabold text-white truncate">
+                            {spotlightProduct.name}
+                          </p>
                         </div>
-                        <p className="text-sm font-extrabold text-white truncate">
-                          {spotlightProduct.name}
-                        </p>
                       </div>
                       <div className="flex items-center gap-3 shrink-0 tabular-nums">
                         <div className="text-right">
@@ -1668,28 +1676,40 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
 
             {/* Category Filter Strip */}
             <div className="flex items-center gap-2 overflow-x-auto pb-1">
-              {['All', ...STORE_CATEGORY_SECTIONS].map((cat) => {
-                const count =
-                  cat === 'All'
-                    ? activeStoreProducts.length
-                    : activeStoreProducts.filter((p) => p.category === cat).length;
-                if (cat !== 'All' && count === 0) return null;
-                const active = activeCategory === cat;
-                return (
-                  <button
-                    key={cat}
-                    type="button"
-                    onClick={() => setActiveCategory(cat)}
-                    className={`min-h-[38px] px-3.5 py-2 rounded-xl text-xs font-bold whitespace-nowrap transition-colors cursor-pointer tabular-nums ${
-                      active
-                        ? 'bg-slate-900 text-white'
-                        : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-50'
-                    }`}
-                  >
-                    {cat} ({count})
-                  </button>
+              {(() => {
+                const customStoreCats = Array.from(
+                  new Set(
+                    activeStoreProducts
+                      .map((p) => p.category)
+                      .filter(
+                        (cat) =>
+                          cat && !(STORE_CATEGORY_SECTIONS as readonly string[]).includes(cat)
+                      )
+                  )
                 );
-              })}
+                return ['All', ...STORE_CATEGORY_SECTIONS, ...customStoreCats].map((cat) => {
+                  const count =
+                    cat === 'All'
+                      ? activeStoreProducts.length
+                      : activeStoreProducts.filter((p) => p.category === cat).length;
+                  if (cat !== 'All' && count === 0) return null;
+                  const active = activeCategory === cat;
+                  return (
+                    <button
+                      key={cat}
+                      type="button"
+                      onClick={() => setActiveCategory(cat)}
+                      className={`min-h-[38px] px-3.5 py-2 rounded-xl text-xs font-bold whitespace-nowrap transition-colors cursor-pointer tabular-nums ${
+                        active
+                          ? 'bg-slate-900 text-white'
+                          : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-50'
+                      }`}
+                    >
+                      {cat} ({count})
+                    </button>
+                  );
+                });
+              })()}
             </div>
 
             {dynamicSections.length === 0 ? (

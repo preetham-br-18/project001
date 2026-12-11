@@ -816,6 +816,9 @@ export interface PaidProduct {
   currency: string;
   isActive: boolean;
   isVisible: boolean;
+  active?: boolean;
+  visibleToStudents?: boolean;
+  published?: boolean;
   isFeatured: boolean;
   isBestSeller?: boolean;
   isNewArrival?: boolean;

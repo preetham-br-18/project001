@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { BookOpen, Sparkles, Layers, Cpu, Briefcase, Award } from 'lucide-react';
 import { PaidProduct } from '../types';
 
@@ -10,6 +10,8 @@ interface StoreProductCoverProps {
   thumbnailOverride?: string;
   size?: 'sm' | 'md' | 'lg';
   className?: string;
+  disableHoverZoom?: boolean;
+  onImageLoadChange?: (state: 'idle' | 'loaded' | 'error') => void;
 }
 
 const CATEGORY_THEMES: Record<
@@ -57,6 +59,13 @@ const CATEGORY_THEMES: Record<
     border: 'border-blue-400/30',
     Icon: Briefcase,
   },
+  'Career Kit': {
+    gradient: 'from-slate-950 via-blue-950 to-slate-900',
+    spine: 'bg-[#0A66C2]',
+    accentText: 'text-sky-300',
+    border: 'border-blue-400/30',
+    Icon: Award,
+  },
 };
 
 export const StoreProductCover: React.FC<StoreProductCoverProps> = ({
@@ -64,9 +73,17 @@ export const StoreProductCover: React.FC<StoreProductCoverProps> = ({
   thumbnailOverride,
   size = 'md',
   className = '',
+  disableHoverZoom = false,
+  onImageLoadChange,
 }) => {
   const [imageFailed, setImageFailed] = useState(false);
   const src = (thumbnailOverride ?? product.thumbnailUrl ?? '').trim();
+
+  useEffect(() => {
+    setImageFailed(false);
+    onImageLoadChange?.('idle');
+  }, [src]);
+
   const showImage = Boolean(src) && !imageFailed;
   const theme =
     CATEGORY_THEMES[product.category] || CATEGORY_THEMES['Interview Preparation'];
@@ -74,24 +91,31 @@ export const StoreProductCover: React.FC<StoreProductCoverProps> = ({
 
   const sizeClasses =
     size === 'sm'
-      ? 'w-16 h-20 rounded-lg'
+      ? 'w-16 aspect-[4/5] rounded-lg shrink-0'
       : size === 'lg'
-      ? 'w-full aspect-[4/3] sm:aspect-[5/4] rounded-2xl'
-      : 'w-full aspect-[16/11] rounded-xl';
+      ? 'w-full aspect-[4/3] sm:aspect-[16/11] rounded-2xl'
+      : 'w-full aspect-[4/3] rounded-xl';
 
   if (showImage) {
     return (
       <div
-        className={`relative overflow-hidden bg-slate-950 border border-slate-200/80 shadow-sm group ${sizeClasses} ${className}`}
+        className={`relative overflow-hidden bg-slate-100 border border-slate-200/80 shadow-sm group ${sizeClasses} ${className}`}
       >
         <img
           src={src}
-          alt={product.name}
+          alt={product.name || 'Product cover image'}
           loading="lazy"
-          onError={() => setImageFailed(true)}
-          className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
+          referrerPolicy="no-referrer"
+          onLoad={() => onImageLoadChange?.('loaded')}
+          onError={() => {
+            setImageFailed(true);
+            onImageLoadChange?.('error');
+          }}
+          className={`w-full h-full object-cover ${
+            disableHoverZoom ? '' : 'transition-transform duration-500 group-hover:scale-105'
+          }`}
         />
-        <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-slate-950/35 via-transparent to-white/5" />
+        <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-slate-950/25 via-transparent to-white/5" />
       </div>
     );
   }
@@ -99,7 +123,7 @@ export const StoreProductCover: React.FC<StoreProductCoverProps> = ({
   if (size === 'sm') {
     return (
       <div
-        className={`relative overflow-hidden bg-gradient-to-br ${theme.gradient} border ${theme.border} shadow-md flex items-center justify-center shrink-0 ${sizeClasses} ${className}`}
+        className={`relative overflow-hidden bg-gradient-to-br ${theme.gradient} border ${theme.border} shadow-md flex items-center justify-center ${sizeClasses} ${className}`}
       >
         <div className={`absolute left-0 top-0 bottom-0 w-1.5 ${theme.spine}`} />
         <BookOpen className={`w-6 h-6 ${theme.accentText}`} />

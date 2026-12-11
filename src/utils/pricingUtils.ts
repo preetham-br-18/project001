@@ -65,10 +65,101 @@ export function isDateRangeCurrentlyActive(
   return { active: true, scheduled: false, expired: false };
 }
 
+export interface CanonicalProductVisibilityFlags {
+  status: 'draft' | 'published' | 'unpublished';
+  published: boolean;
+  isActive: boolean;
+  active: boolean;
+  isVisible: boolean;
+  visibleToStudents: boolean;
+}
+
+export function resolveProductBooleanFlags(product?: Partial<PaidProduct> | null): {
+  active: boolean;
+  visibleToStudents: boolean;
+  published: boolean;
+  status: 'draft' | 'published' | 'unpublished';
+} {
+  if (!product) {
+    return {
+      active: false,
+      visibleToStudents: false,
+      published: false,
+      status: 'draft',
+    };
+  }
+
+  const hasIsActive = typeof product.isActive === 'boolean';
+  const hasActive = typeof product.active === 'boolean';
+  const hasIsVisible = typeof product.isVisible === 'boolean';
+  const hasVisibleToStudents = typeof product.visibleToStudents === 'boolean';
+  const hasExplicitStatus =
+    product.status === 'draft' || product.status === 'published' || product.status === 'unpublished';
+  const hasPublished = typeof product.published === 'boolean';
+
+  // Prefer explicit boolean checkboxes when present; fall back to status/published for legacy docs.
+  const active = hasIsActive
+    ? Boolean(product.isActive)
+    : hasActive
+    ? Boolean(product.active)
+    : hasPublished && product.published
+    ? true
+    : hasExplicitStatus
+    ? product.status !== 'draft'
+    : false;
+
+  const visibleToStudents = hasIsVisible
+    ? Boolean(product.isVisible)
+    : hasVisibleToStudents
+    ? Boolean(product.visibleToStudents)
+    : hasPublished && product.published
+    ? true
+    : hasExplicitStatus
+    ? product.status === 'published'
+    : false;
+
+  // Determine canonical publish status directly from boolean visibility when flags exist,
+  // preserving explicit 'published' when neither boolean contradicts it.
+  let status: 'draft' | 'published' | 'unpublished';
+  if (hasIsActive || hasActive || hasIsVisible || hasVisibleToStudents) {
+    if (active && visibleToStudents) {
+      status = 'published';
+    } else if (active) {
+      status = 'unpublished';
+    } else {
+      status = 'draft';
+    }
+  } else if (hasPublished) {
+    status = product.published ? 'published' : 'draft';
+  } else if (hasExplicitStatus) {
+    status = product.status as 'draft' | 'published' | 'unpublished';
+  } else {
+    status = 'draft';
+  }
+
+  const published = status === 'published' && active && visibleToStudents;
+
+  return { active, visibleToStudents, published, status };
+}
+
+export function normalizeProductVisibilityFlags<T extends Partial<PaidProduct>>(product: T): T & CanonicalProductVisibilityFlags {
+  const resolved = resolveProductBooleanFlags(product);
+  return {
+    ...product,
+    status: resolved.status,
+    published: resolved.published,
+    isActive: resolved.active,
+    active: resolved.active,
+    isVisible: resolved.visibleToStudents,
+    visibleToStudents: resolved.visibleToStudents,
+  };
+}
+
 export function isProductAvailableForPurchase(product: PaidProduct, nowMs = Date.now()): boolean {
   if (!product || product.isDeleted) return false;
-  if (product.status === 'draft' || product.status === 'unpublished') return false;
-  if (!product.isActive || !product.isVisible) return false;
+  const resolved = resolveProductBooleanFlags(product);
+  if (product.published === false) return false;
+  if (!resolved.active || !resolved.visibleToStudents || resolved.status !== 'published') return false;
   if (product.originalPrice < 0 || product.sellingPrice < 0) return false;
   if (product.sellingPrice > product.originalPrice) return false;
 
@@ -94,32 +185,47 @@ export function getOfferStatus(offer: OfferCoupon, nowMs = Date.now()): 'active'
 export function deriveProductStatus(
   product: Partial<PaidProduct>
 ): 'draft' | 'published' | 'unpublished' {
-  if (product.status === 'draft' || product.status === 'published' || product.status === 'unpublished') {
-    return product.status;
-  }
-  if (product.isActive && product.isVisible) return 'published';
-  if (product.isActive && !product.isVisible) return 'unpublished';
-  return 'draft';
+  return resolveProductBooleanFlags(product).status;
 }
 
-export function applyProductStatusFlags(status: 'draft' | 'published' | 'unpublished'): {
-  status: 'draft' | 'published' | 'unpublished';
-  isActive: boolean;
-  isVisible: boolean;
-} {
+export function applyProductStatusFlags(
+  status: 'draft' | 'published' | 'unpublished'
+): CanonicalProductVisibilityFlags {
   if (status === 'published') {
-    return { status: 'published', isActive: true, isVisible: true };
+    return {
+      status: 'published',
+      published: true,
+      isActive: true,
+      active: true,
+      isVisible: true,
+      visibleToStudents: true,
+    };
   }
   if (status === 'unpublished') {
-    return { status: 'unpublished', isActive: true, isVisible: false };
+    return {
+      status: 'unpublished',
+      published: false,
+      isActive: true,
+      active: true,
+      isVisible: false,
+      visibleToStudents: false,
+    };
   }
-  return { status: 'draft', isActive: false, isVisible: false };
+  return {
+    status: 'draft',
+    published: false,
+    isActive: false,
+    active: false,
+    isVisible: false,
+    visibleToStudents: false,
+  };
 }
 
 export interface ProductFieldValidationErrors {
   name?: string;
   category?: string;
   description?: string;
+  thumbnailUrl?: string;
   sellingPrice?: string;
   originalPrice?: string;
   discountPercentage?: string;
@@ -129,16 +235,64 @@ export interface ProductFieldValidationErrors {
   digitalFileId?: string;
 }
 
+export function validateProductCoverImageUrl(rawUrl?: string | null):
+  | { ok: true; normalizedUrl: string }
+  | { ok: false; error: string } {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) {
+    return { ok: true, normalizedUrl: '' };
+  }
+  if (trimmed.length > 2048) {
+    return { ok: false, error: 'Product cover image URL must be 2,048 characters or fewer.' };
+  }
+  if (/^\/api\/store\/assets\/public\/[a-zA-Z0-9_-]{4,100}$/.test(trimmed)) {
+    return { ok: true, normalizedUrl: trimmed };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: 'Enter a valid image URL starting with https:// or http://.' };
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return { ok: false, error: 'Only https:// or http:// image URLs are allowed.' };
+  }
+  if (!parsed.hostname || parsed.hostname.length < 3) {
+    return { ok: false, error: 'Enter a valid image host URL.' };
+  }
+  return { ok: true, normalizedUrl: trimmed };
+}
+
 export function validateProductDraftFields(product: Partial<PaidProduct>): ProductFieldValidationErrors {
   const errors: ProductFieldValidationErrors = {};
-  if (!product.name || !product.name.trim()) {
+  const trimmedName = (product.name || '').trim();
+  const trimmedCat = (product.category || '').trim();
+  const trimmedDesc = (product.description || '').trim();
+  const trimmedDetails = (product.fullDetails || '').trim();
+
+  if (!trimmedName) {
     errors.name = 'Product name is required.';
+  } else if (trimmedName.length > 200) {
+    errors.name = 'Product name must be 200 characters or fewer.';
   }
-  if (!product.category || !product.category.trim()) {
+  if (!trimmedCat) {
     errors.category = 'Product category is required.';
+  } else if (trimmedCat.length > 100) {
+    errors.category = 'Product category must be 100 characters or fewer.';
   }
-  if (!product.description || !product.description.trim()) {
+  if (!trimmedDesc) {
     errors.description = 'Short description is required.';
+  } else if (trimmedDesc.length > 1000) {
+    errors.description = 'Short description must be 1,000 characters or fewer.';
+  } else if (trimmedDetails.length > 10000) {
+    errors.description = 'Full overview description must be 10,000 characters or fewer.';
+  }
+
+  if (product.thumbnailUrl !== undefined && String(product.thumbnailUrl).trim()) {
+    const parsedCover = validateProductCoverImageUrl(product.thumbnailUrl);
+    if (parsedCover.ok === false) {
+      errors.thumbnailUrl = parsedCover.error;
+    }
   }
 
   const sellRaw = product.sellingPrice;
@@ -203,6 +357,7 @@ export function validateProductDraft(product: Partial<PaidProduct>): string | nu
     errors.name ||
     errors.category ||
     errors.description ||
+    errors.thumbnailUrl ||
     errors.originalPrice ||
     errors.sellingPrice ||
     errors.discountPercentage ||
