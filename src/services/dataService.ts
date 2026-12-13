@@ -62,6 +62,7 @@ import {
   isProductAvailableForPurchase,
   normalizeProductVisibilityFlags,
   roundMoney,
+  sanitizePaidProductForFirestore,
   validateOfferDraft,
   validateProductCoverImageUrl,
   validateProductDraft
@@ -119,7 +120,7 @@ export const DEFAULT_SETTINGS: SystemSettings = {
   crossStudentBalancing: true
 };
 import { db, auth, checkFirestoreServiceAvailability, canQueryFirestoreWithAuth } from '../firebase/firebase';
-import { ADMIN_UID, firebaseConfig, isAuthorizedAdmin } from '../firebase/config';
+import { ADMIN_UID, firebaseConfig, isAuthorizedAdmin, isBootstrapAdminEmail } from '../firebase/config';
 import {
   collection,
   doc,
@@ -284,18 +285,27 @@ function safeDoc(collectionName: string, ...segments: (string | undefined | null
   return doc(db, collectionName, ...(segments as string[]));
 }
 
-// Remove undefined fields so Firestore does not throw unsupported field value or serialization errors
+// Remove undefined, null, and non-finite numbers so Firestore rules type checks and serialization never fail
 function cleanFirestoreData<T extends Record<string, any>>(obj: T): Partial<T> {
   if (!obj || typeof obj !== 'object') return obj;
+  if (Array.isArray(obj)) {
+    return obj
+      .filter((item) => item !== undefined && item !== null && !(typeof item === 'number' && !Number.isFinite(item)))
+      .map((item) =>
+        item && typeof item === 'object' && !(item instanceof Date) ? cleanFirestoreData(item) : item
+      ) as any;
+  }
   const clean: any = {};
   for (const key of Object.keys(obj)) {
     const val = obj[key];
-    if (val !== undefined) {
-      if (val && typeof val === 'object' && !Array.isArray(val) && !(val instanceof Date)) {
-        clean[key] = cleanFirestoreData(val);
-      } else {
-        clean[key] = val;
-      }
+    if (val === undefined || val === null) continue;
+    if (typeof val === 'number' && !Number.isFinite(val)) continue;
+    if (Array.isArray(val)) {
+      clean[key] = cleanFirestoreData(val as any);
+    } else if (val && typeof val === 'object' && !(val instanceof Date)) {
+      clean[key] = cleanFirestoreData(val);
+    } else {
+      clean[key] = val;
     }
   }
   return clean;
@@ -1506,9 +1516,91 @@ class DataService {
   private memoryStore = new Map<string, any>();
   private verifiedAdminUids = new Set<string>();
 
-  private isCallerAdmin(uid?: string | null, email?: string | null): boolean {
-    if (isAuthorizedAdmin(uid, email)) return true;
+  public setVerifiedAdminUid(uid?: string | null, verified = true): void {
+    const cleanUid = typeof uid === 'string' ? uid.trim() : '';
+    if (!cleanUid) return;
+    if (verified) {
+      this.verifiedAdminUids.add(cleanUid);
+    } else {
+      this.verifiedAdminUids.delete(cleanUid);
+    }
+  }
+
+  private isCallerAdmin(
+    uid?: string | null,
+    email?: string | null,
+    emailVerified?: boolean | null
+  ): boolean {
+    const effectiveVerified =
+      emailVerified !== undefined && emailVerified !== null
+        ? Boolean(emailVerified)
+        : Boolean(auth?.currentUser?.uid && uid === auth.currentUser.uid && auth.currentUser.emailVerified);
+    if (isAuthorizedAdmin(uid, email, effectiveVerified)) return true;
     return Boolean(uid && this.verifiedAdminUids.has(uid));
+  }
+
+  private logFirestorePermissionDiagnostic(
+    operationType: OperationType,
+    path: string,
+    err: unknown
+  ): string {
+    const current = auth?.currentUser;
+    const uid = current?.uid || null;
+    const email = current?.email || null;
+    const emailVerified = current?.emailVerified ?? null;
+    const errInfo = {
+      projectId: firebaseConfig.projectId,
+      error: err instanceof Error ? err.message : String(err),
+      operationType,
+      path,
+      authInfo: {
+        userId: uid,
+        email,
+        emailVerified,
+        isAnonymous: current?.isAnonymous ?? null,
+        tenantId: current?.tenantId ?? null,
+        allowlistedInSession: Boolean(uid && this.verifiedAdminUids.has(uid)),
+        providerInfo:
+          current?.providerData?.map((provider) => ({
+            providerId: provider.providerId,
+            email: provider.email,
+          })) || [],
+      },
+    };
+    console.error('Firestore Error: ', JSON.stringify(errInfo));
+    if (email && isBootstrapAdminEmail(email) && emailVerified === false && !this.verifiedAdminUids.has(uid || '')) {
+      return `Permission denied: Admin email "${email}" is not verified in Firebase Auth (email_verified=false) and UID "${uid}" is not in adminUsers on project "${firebaseConfig.projectId}". Please verify your email or sign in with Google.`;
+    }
+    return `Permission denied: Admin authorization required in Firestore rules to manage products (project: ${firebaseConfig.projectId}, uid: ${uid || 'unauthenticated'}, emailVerified: ${String(emailVerified)}). Ensure firestore.rules is published on ${firebaseConfig.projectId} and your UID is authorized in adminUsers.`;
+  }
+
+  private async refreshAdminAuthAndBackfillBootstrap(): Promise<void> {
+    const current = auth?.currentUser;
+    if (!current) return;
+    await current.getIdToken(true).catch(() => {});
+    const isBootstrap = isAuthorizedAdmin(current.uid, current.email, Boolean(current.emailVerified));
+    if (isBootstrap) {
+      const now = new Date().toISOString();
+      const bootstrapRecord: AdminUserRecord = {
+        uid: current.uid,
+        email: current.email || 'preethamirl@gmail.com',
+        name: current.displayName || 'VirIntern Administrator',
+        role: 'super_admin',
+        status: 'active',
+        active: true,
+        permissions: FULL_ADMIN_PERMISSIONS,
+        grantedBy: current.uid,
+        createdAt: now,
+        updatedAt: now,
+      };
+      await withTimeout(
+        setDoc(doc(db, 'adminUsers', current.uid), cleanFirestoreData(bootstrapRecord), { merge: true }),
+        4000
+      ).catch(() => {});
+      this.setVerifiedAdminUid(current.uid, true);
+    } else {
+      await this.getAdminUserRecordWithStatus(current.uid).catch(() => {});
+    }
   }
 
   public clearSession(): void {
@@ -5260,11 +5352,12 @@ class DataService {
       (snap) => {
         if (disposed) return;
         if (!snap.exists()) {
+          this.verifiedAdminUids.delete(uid);
           callback(null);
           return;
         }
         const data = snap.data() as AdminUserRecord;
-        callback({
+        const normalizedRecord: AdminUserRecord = {
           ...data,
           uid: data.uid || snap.id,
           active: data.active === true || data.status === 'active',
@@ -5273,7 +5366,13 @@ class DataService {
             Array.isArray(data.permissions) && data.permissions.length > 0
               ? data.permissions
               : FULL_ADMIN_PERMISSIONS,
-        });
+        };
+        if (isActiveAdminRecord(normalizedRecord)) {
+          this.verifiedAdminUids.add(normalizedRecord.uid);
+        } else {
+          this.verifiedAdminUids.delete(normalizedRecord.uid);
+        }
+        callback(normalizedRecord);
       },
       () => {
         if (!disposed) callback(null);
@@ -5700,7 +5799,8 @@ class DataService {
     try {
       if (await canQueryFirestoreWithAuth()) {
         const adminCaller =
-          forceAdmin || isAuthorizedAdmin(auth?.currentUser?.uid, auth?.currentUser?.email);
+          forceAdmin ||
+          this.isCallerAdmin(auth?.currentUser?.uid, auth?.currentUser?.email, auth?.currentUser?.emailVerified);
         const fsQuery = adminCaller
           ? collection(db, 'companies')
           : auth?.currentUser?.uid
@@ -6245,7 +6345,8 @@ class DataService {
     });
 
     const adminCaller =
-      forceAdmin || isAuthorizedAdmin(auth?.currentUser?.uid, auth?.currentUser?.email);
+      forceAdmin ||
+      this.isCallerAdmin(auth?.currentUser?.uid, auth?.currentUser?.email, auth?.currentUser?.emailVerified);
     const currentUid = auth?.currentUser?.uid || '';
     const sharedKey = adminCaller
       ? 'companies_all_admin'
@@ -6255,7 +6356,8 @@ class DataService {
       sharedKey,
       () => {
         const isAdminNow =
-          forceAdmin || isAuthorizedAdmin(auth?.currentUser?.uid, auth?.currentUser?.email);
+          forceAdmin ||
+          this.isCallerAdmin(auth?.currentUser?.uid, auth?.currentUser?.email, auth?.currentUser?.emailVerified);
         if (isAdminNow) return collection(db, 'companies');
         if (auth?.currentUser?.uid) {
           return query(collection(db, 'companies'), where('userId', '==', auth.currentUser.uid));
@@ -6563,7 +6665,8 @@ class DataService {
     try {
       if (await canQueryFirestoreWithAuth()) {
         const adminCaller =
-          forceAdmin || isAuthorizedAdmin(auth?.currentUser?.uid, auth?.currentUser?.email);
+          forceAdmin ||
+          this.isCallerAdmin(auth?.currentUser?.uid, auth?.currentUser?.email, auth?.currentUser?.emailVerified);
         const fsQuery = approvedOnly
           ? query(collection(db, 'opportunities'), where('approvalStatus', '==', 'approved'))
           : companyId
@@ -6631,7 +6734,11 @@ class DataService {
       throw new Error('You must be signed in to submit a job opportunity.');
     }
 
-    const adminCaller = isAuthorizedAdmin(auth?.currentUser?.uid, auth?.currentUser?.email);
+    const adminCaller = this.isCallerAdmin(
+      auth?.currentUser?.uid,
+      auth?.currentUser?.email,
+      auth?.currentUser?.emailVerified
+    );
     const targetCompanyId = String(adminCaller ? data.companyId || uid : uid).trim();
     const title = String(data.title || '').trim().slice(0, 200);
     const description = String(data.description || '').trim().slice(0, 5000);
@@ -7243,7 +7350,8 @@ class DataService {
         : () => {};
 
     const adminCaller =
-      forceAdmin || isAuthorizedAdmin(auth?.currentUser?.uid, auth?.currentUser?.email);
+      forceAdmin ||
+      this.isCallerAdmin(auth?.currentUser?.uid, auth?.currentUser?.email, auth?.currentUser?.emailVerified);
     const sharedKey = approvedOnly
       ? 'opportunities_approved'
       : companyId
@@ -7256,7 +7364,8 @@ class DataService {
       sharedKey,
       () => {
         const isAdminNow =
-          forceAdmin || isAuthorizedAdmin(auth?.currentUser?.uid, auth?.currentUser?.email);
+          forceAdmin ||
+          this.isCallerAdmin(auth?.currentUser?.uid, auth?.currentUser?.email, auth?.currentUser?.emailVerified);
         if (approvedOnly) {
           return query(collection(db, 'opportunities'), where('approvalStatus', '==', 'approved'));
         }
@@ -7399,7 +7508,9 @@ class DataService {
     onFirestoreError?: (err: Error) => void;
   }): Promise<JobApplication[]> {
     const { studentId, companyId, opportunityId, forceAdmin = false, onFirestoreError } = options || {};
-    const adminCaller = forceAdmin || isAuthorizedAdmin(auth?.currentUser?.uid, auth?.currentUser?.email);
+    const adminCaller =
+      forceAdmin ||
+      this.isCallerAdmin(auth?.currentUser?.uid, auth?.currentUser?.email, auth?.currentUser?.emailVerified);
     const cacheKey = studentId
       ? `apps_student_${studentId}`
       : companyId
@@ -7493,7 +7604,9 @@ class DataService {
   ): () => void {
     this.ensureLiveEvents();
     const { studentId, companyId, opportunityId, forceAdmin = false, onError } = options || {};
-    const adminCaller = forceAdmin || isAuthorizedAdmin(auth?.currentUser?.uid, auth?.currentUser?.email);
+    const adminCaller =
+      forceAdmin ||
+      this.isCallerAdmin(auth?.currentUser?.uid, auth?.currentUser?.email, auth?.currentUser?.emailVerified);
     const cacheKey = studentId
       ? `apps_student_${studentId}`
       : companyId
@@ -8117,17 +8230,20 @@ class DataService {
       }
     } catch {}
 
-    let isAdminViewer = includeAll && this.isCallerAdmin(auth?.currentUser?.uid, auth?.currentUser?.email);
+    let isAdminViewer =
+      includeAll &&
+      this.isCallerAdmin(auth?.currentUser?.uid, auth?.currentUser?.email, auth?.currentUser?.emailVerified);
 
     try {
       const ready = await canQueryFirestoreWithAuth();
       if (ready) {
         const uid = auth.currentUser?.uid;
         const email = auth.currentUser?.email;
-        if (includeAll && uid && !this.isCallerAdmin(uid, email)) {
+        const emailVerified = auth.currentUser?.emailVerified;
+        if (includeAll && uid && !this.isCallerAdmin(uid, email, emailVerified)) {
           await this.getAdminUserRecordWithStatus(uid).catch(() => {});
         }
-        const adminCaller = includeAll && this.isCallerAdmin(uid, email);
+        const adminCaller = includeAll && this.isCallerAdmin(uid, email, emailVerified);
         isAdminViewer = adminCaller;
 
         const q = adminCaller
@@ -8179,7 +8295,8 @@ class DataService {
     includeAll = false
   ): () => void {
     const checkIsAdmin = () =>
-      includeAll && this.isCallerAdmin(auth?.currentUser?.uid, auth?.currentUser?.email);
+      includeAll &&
+      this.isCallerAdmin(auth?.currentUser?.uid, auth?.currentUser?.email, auth?.currentUser?.emailVerified);
 
     const filterList = (list: PaidProduct[]) => {
       const normalized = (list || []).map((p) => normalizeProductVisibilityFlags(p));
@@ -8208,64 +8325,82 @@ class DataService {
     });
 
     let reconciledEmptySnapshot = false;
-    const adminCaller = checkIsAdmin();
-    const unsubFs = this.subscribeSharedFirestore(
-      adminCaller ? 'paid_products_all' : 'paid_products_public',
-      () =>
-        adminCaller
-          ? collection(db, 'paidProducts')
-          : query(
-              collection(db, 'paidProducts'),
-              where('isActive', '==', true),
-              where('isVisible', '==', true)
-            ),
-      (snap) => {
+    let unsubFs: (() => void) | null = null;
+
+    const attachFirestoreSubscription = async () => {
+      try {
+        const ready = await canQueryFirestoreWithAuth();
+        if (disposed || !ready) return;
+        const uid = auth?.currentUser?.uid;
+        const email = auth?.currentUser?.email;
+        const emailVerified = auth?.currentUser?.emailVerified;
+        if (includeAll && uid && !this.isCallerAdmin(uid, email, emailVerified)) {
+          await this.getAdminUserRecordWithStatus(uid).catch(() => {});
+        }
         if (disposed) return;
-        const fsItems: PaidProduct[] = [];
-        snap.forEach((d: any) => fsItems.push(normalizeProductVisibilityFlags(d.data() as PaidProduct)));
-        if (fsItems.length === 0 && !adminCaller) {
-          if (!reconciledEmptySnapshot) {
-            reconciledEmptySnapshot = true;
-            this.getPaidProducts(includeAll)
-              .then((list) => {
-                if (!disposed) callback(list);
-              })
-              .catch(() => {});
+
+        const adminCaller = checkIsAdmin();
+        unsubFs = this.subscribeSharedFirestore(
+          adminCaller ? 'paid_products_all' : 'paid_products_public',
+          () =>
+            adminCaller
+              ? collection(db, 'paidProducts')
+              : query(
+                  collection(db, 'paidProducts'),
+                  where('isActive', '==', true),
+                  where('isVisible', '==', true)
+                ),
+          (snap) => {
+            if (disposed) return;
+            const fsItems: PaidProduct[] = [];
+            snap.forEach((d: any) => fsItems.push(normalizeProductVisibilityFlags(d.data() as PaidProduct)));
+            if (fsItems.length === 0 && !adminCaller) {
+              if (!reconciledEmptySnapshot) {
+                reconciledEmptySnapshot = true;
+                this.getPaidProducts(includeAll)
+                  .then((list) => {
+                    if (!disposed) callback(list);
+                  })
+                  .catch(() => {});
+              }
+              return;
+            }
+            reconciledEmptySnapshot = false;
+            const existing = this.getLocal<PaidProduct[]>('paid_products', []);
+            const map = new Map<string, PaidProduct>();
+            if (adminCaller) {
+              existing.forEach((p) => {
+                const norm = normalizeProductVisibilityFlags(p);
+                const normTs = Date.parse(norm.updatedAt || '') || 0;
+                const fsMatch = fsItems.find((f) => f.id === norm.id);
+                if (fsMatch || Date.now() - normTs < 15000) {
+                  map.set(norm.id, norm);
+                }
+              });
+            } else {
+              existing.forEach((p) => {
+                const norm = normalizeProductVisibilityFlags(p);
+                if (!isProductAvailableForPurchase(norm) && !norm.isDeleted) {
+                  map.set(norm.id, norm);
+                }
+              });
+            }
+            fsItems.forEach((p) => map.set(p.id, normalizeProductVisibilityFlags(p)));
+            const merged = Array.from(map.values()).filter((p) => !p.isDeleted);
+            this.setLocal('paid_products', merged);
+            callback(filterList(merged));
           }
-          return;
-        }
-        reconciledEmptySnapshot = false;
-        const existing = this.getLocal<PaidProduct[]>('paid_products', []);
-        const map = new Map<string, PaidProduct>();
-        if (adminCaller) {
-          existing.forEach((p) => {
-            const norm = normalizeProductVisibilityFlags(p);
-            const normTs = Date.parse(norm.updatedAt || '') || 0;
-            const fsMatch = fsItems.find((f) => f.id === norm.id);
-            if (fsMatch || Date.now() - normTs < 15000) {
-              map.set(norm.id, norm);
-            }
-          });
-        } else {
-          existing.forEach((p) => {
-            const norm = normalizeProductVisibilityFlags(p);
-            if (!isProductAvailableForPurchase(norm) && !norm.isDeleted) {
-              map.set(norm.id, norm);
-            }
-          });
-        }
-        fsItems.forEach((p) => map.set(p.id, normalizeProductVisibilityFlags(p)));
-        const merged = Array.from(map.values()).filter((p) => !p.isDeleted);
-        this.setLocal('paid_products', merged);
-        callback(filterList(merged));
-      }
-    );
+        );
+      } catch {}
+    };
+
+    void attachFirestoreSubscription();
 
     return () => {
       disposed = true;
       unsubLocal();
       unsubRefresh();
-      unsubFs();
+      if (unsubFs) unsubFs();
     };
   }
 
@@ -8301,8 +8436,8 @@ class DataService {
     const now = new Date().toISOString();
     const orig = roundMoney(Number(product.originalPrice));
     const sell = roundMoney(Number(product.sellingPrice));
-    const cleanList = (arr?: string[]) =>
-      Array.isArray(arr) ? arr.map((item) => item.trim()).filter(Boolean) : undefined;
+    const cleanList = (arr?: string[], maxItems = 40) =>
+      Array.isArray(arr) ? arr.map((item) => item.trim()).filter(Boolean).slice(0, maxItems) : undefined;
 
     const visibilityFlags = product.isDeleted
       ? applyProductStatusFlags('draft')
@@ -8316,7 +8451,7 @@ class DataService {
     if (parsedCover.ok === false) {
       throw new Error(parsedCover.error);
     }
-    const cleanId = (product.id.trim().replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase() || `prod-${Date.now()}`).slice(0, 128);
+    const cleanId = (product.id.trim().replace(/[^a-zA-Z0-9_-]/g, '-') || `prod-${Date.now()}`).slice(0, 128);
     const resolvedSlug = (sanitizeProductSlug(product.slug, product.name) || cleanId).slice(0, 128);
 
     const existingList = this.getLocal<PaidProduct[]>('paid_products', [this.getDefaultSeedProduct()]);
@@ -8331,11 +8466,11 @@ class DataService {
       ...product,
       id: cleanId,
       slug: resolvedSlug,
-      name: product.name.trim(),
-      subtitle: product.subtitle?.trim() || undefined,
-      description: product.description.trim(),
-      fullDetails: (product.fullDetails || product.description).trim(),
-      category: product.category.trim(),
+      name: product.name.trim().slice(0, 200),
+      subtitle: product.subtitle?.trim().slice(0, 240) || undefined,
+      description: product.description.trim().slice(0, 1000),
+      fullDetails: (product.fullDetails || product.description).trim().slice(0, 10000),
+      category: product.category.trim().slice(0, 100),
       thumbnailUrl: parsedCover.normalizedUrl,
       status: visibilityFlags.status,
       published: visibilityFlags.published,
@@ -8343,7 +8478,7 @@ class DataService {
       active: visibilityFlags.active,
       isVisible: visibilityFlags.isVisible,
       visibleToStudents: visibilityFlags.visibleToStudents,
-      version: product.version?.trim() || undefined,
+      version: product.version?.trim().slice(0, 24) || undefined,
       googleDriveUrl: parsedDrive && parsedDrive.ok ? parsedDrive.normalizedUrl : undefined,
       googleDriveFileId: parsedDrive && parsedDrive.ok ? parsedDrive.fileId : undefined,
       hasGoogleDriveDelivery: Boolean(parsedDrive && parsedDrive.ok),
@@ -8351,10 +8486,10 @@ class DataService {
       sellingPrice: sell,
       discountPercentage: computeDiscountPercentage(orig, sell),
       discountAmount: roundMoney(Math.max(0, orig - sell)),
-      features: Array.isArray(product.features) ? product.features.map((f) => f.trim()).filter(Boolean) : [],
-      whatYouWillLearn: cleanList(product.whatYouWillLearn),
-      chapters: cleanList(product.chapters),
-      whoShouldBuy: cleanList(product.whoShouldBuy),
+      features: Array.isArray(product.features) ? product.features.map((f) => f.trim()).filter(Boolean).slice(0, 40) : [],
+      whatYouWillLearn: cleanList(product.whatYouWillLearn, 40),
+      chapters: cleanList(product.chapters, 80),
+      whoShouldBuy: cleanList(product.whoShouldBuy, 40),
       faq: Array.isArray(product.faq)
         ? product.faq
             .map((item) => ({
@@ -8362,23 +8497,106 @@ class DataService {
               answer: (item.answer || '').trim(),
             }))
             .filter((item) => item.question && item.answer)
+            .slice(0, 30)
         : undefined,
-      previewSampleText: product.previewSampleText?.trim() || undefined,
-      previewFileUrl: product.previewFileUrl?.trim() || undefined,
-      previewFileName: product.previewFileName?.trim() || undefined,
-      digitalFileId: product.digitalFileId?.trim() || undefined,
-      digitalFileName: product.digitalFileName?.trim() || undefined,
-      digitalFormat: product.digitalFormat?.trim() || undefined,
-      accessDuration: (product.accessDuration || 'Lifetime').trim(),
-      currency: (product.currency || 'INR').toUpperCase().trim(),
+      previewSampleText: product.previewSampleText?.trim().slice(0, 12000) || undefined,
+      previewFileUrl: product.previewFileUrl?.trim().slice(0, 2048) || undefined,
+      previewFileName: product.previewFileName?.trim().slice(0, 255) || undefined,
+      digitalFileId: product.digitalFileId?.trim().slice(0, 128) || undefined,
+      digitalFileName: product.digitalFileName?.trim().slice(0, 255) || undefined,
+      digitalFormat: product.digitalFormat?.trim().slice(0, 100) || undefined,
+      pageCount:
+        product.pageCount !== undefined && Number.isFinite(Number(product.pageCount))
+          ? Math.max(0, Math.min(50000, Math.round(Number(product.pageCount))))
+          : undefined,
+      ratingAverage:
+        product.ratingAverage !== undefined && Number.isFinite(Number(product.ratingAverage))
+          ? Math.max(0, Math.min(5, Number(product.ratingAverage)))
+          : undefined,
+      reviewCount:
+        product.reviewCount !== undefined && Number.isFinite(Number(product.reviewCount))
+          ? Math.max(0, Math.round(Number(product.reviewCount)))
+          : undefined,
+      badgeLabel: product.badgeLabel?.trim().slice(0, 64) || undefined,
+      offerStartDate: product.offerStartDate?.trim().slice(0, 64) || undefined,
+      offerExpiryDate: product.offerExpiryDate?.trim().slice(0, 64) || undefined,
+      accessDuration: (product.accessDuration || 'Lifetime').trim().slice(0, 100),
+      currency: (product.currency || 'INR').toUpperCase().trim().slice(0, 12),
       displayOrder: resolvedDisplayOrder,
       isDeleted: Boolean(product.isDeleted),
-      createdAt: product.createdAt || now,
-      updatedAt: now,
+      createdAt: (product.createdAt || now).slice(0, 64),
+      updatedAt: now.slice(0, 64),
     };
 
+    const firestorePayload = sanitizePaidProductForFirestore(normalized);
     let firestoreSaved = false;
     let serverSaved = false;
+
+    const writeProductToFirestore = async () => {
+      await withTimeout(setDoc(doc(db, 'paidProducts', normalized.id), firestorePayload), 6000);
+    };
+
+    if (await canQueryFirestoreWithAuth()) {
+      try {
+        await writeProductToFirestore();
+        firestoreSaved = true;
+      } catch (err) {
+        let finalErr = err;
+        let classified = classifyFirestoreError(err);
+
+        if (classified.code === 'permission-denied') {
+          await this.refreshAdminAuthAndBackfillBootstrap();
+          try {
+            await writeProductToFirestore();
+            firestoreSaved = true;
+          } catch (retryErr) {
+            finalErr = retryErr;
+            classified = classifyFirestoreError(retryErr);
+          }
+        }
+
+        if (!firestoreSaved) {
+          if (classified.code === 'permission-denied') {
+            const msg = this.logFirestorePermissionDiagnostic(
+              existingIdx >= 0 ? OperationType.UPDATE : OperationType.CREATE,
+              `paidProducts/${normalized.id}`,
+              finalErr
+            );
+            throw new Error(msg);
+          }
+          if (
+            classified.code === 'invalid-argument' ||
+            classified.code === 'unauthenticated' ||
+            classified.code === 'failed-precondition'
+          ) {
+            throw new Error(`Firestore save failed (${classified.code}): ${classified.message}`);
+          }
+        }
+      }
+    }
+
+    if (firestoreSaved) {
+      const actorUid = auth?.currentUser?.uid;
+      if (actorUid) {
+        const logId = `audit_prod_${Date.now()}`;
+        await withTimeout(
+          setDoc(
+            doc(db, 'auditLogs', logId),
+            cleanFirestoreData({
+              id: logId,
+              adminId: actorUid,
+              adminEmail: auth?.currentUser?.email || '',
+              action: existingIdx >= 0 ? 'UPDATE_PAID_PRODUCT' : 'CREATE_PAID_PRODUCT',
+              targetType: 'PRICING',
+              targetId: normalized.id,
+              reason: `${normalized.name} (${normalized.currency} ${normalized.sellingPrice}/${normalized.originalPrice})`,
+              timestamp: now,
+            })
+          ),
+          4000
+        ).catch(() => {});
+      }
+    }
 
     try {
       const headers = await this.getAuthHeaders();
@@ -8389,51 +8607,13 @@ class DataService {
       });
       if (!res.ok) {
         const d = await res.json().catch(() => ({}));
-        if (d?.error) throw new Error(d.error);
+        if (!firestoreSaved && d?.error) throw new Error(d.error);
       } else {
         serverSaved = true;
       }
     } catch (e: any) {
-      if (e?.message && !String(e.message).includes('Failed to fetch')) {
+      if (!firestoreSaved && e?.message && !String(e.message).includes('Failed to fetch')) {
         throw e;
-      }
-    }
-
-    try {
-      if (await canQueryFirestoreWithAuth()) {
-        await withTimeout(setDoc(doc(db, 'paidProducts', normalized.id), cleanFirestoreData(normalized)), 6000);
-        firestoreSaved = true;
-        const actorUid = auth.currentUser?.uid;
-        if (actorUid) {
-          const logId = `audit_prod_${Date.now()}`;
-          await withTimeout(
-            setDoc(
-              doc(db, 'auditLogs', logId),
-              cleanFirestoreData({
-                id: logId,
-                adminId: actorUid,
-                adminEmail: auth.currentUser?.email || '',
-                action: existingIdx >= 0 ? 'UPDATE_PAID_PRODUCT' : 'CREATE_PAID_PRODUCT',
-                targetType: 'PRICING',
-                targetId: normalized.id,
-                reason: `${normalized.name} (${normalized.currency} ${normalized.sellingPrice}/${normalized.originalPrice})`,
-                timestamp: now,
-              })
-            ),
-            4000
-          ).catch(() => {});
-        }
-      }
-    } catch (err) {
-      const classified = classifyFirestoreError(err);
-      if (classified.code === 'permission-denied') {
-        throw new Error('Permission denied: Admin authorization required in Firestore rules to manage products.');
-      }
-      if (classified.code === 'invalid-argument' || classified.code === 'unauthenticated' || classified.code === 'failed-precondition') {
-        throw new Error(`Firestore save failed (${classified.code}): ${classified.message}`);
-      }
-      if (!serverSaved) {
-        throw new Error(`Could not save product to Firestore or backend (${classified.message}).`);
       }
     }
 
@@ -8466,9 +8646,29 @@ class DataService {
   }
 
   public async deletePaidProduct(id: string): Promise<void> {
+    const cleanId = String(id || '').trim();
+    if (!cleanId) throw new Error('Product ID is required.');
+
     const all = this.getLocal<PaidProduct[]>('paid_products', []);
-    const target = all.find((p) => p.id === id);
+    let target = all.find((p) => p.id === cleanId);
     const now = new Date().toISOString();
+    const canFs = await canQueryFirestoreWithAuth();
+
+    if (!target && canFs) {
+      try {
+        const snap = await withTimeout(getDoc(doc(db, 'paidProducts', cleanId)), 4500);
+        if (snap.exists()) {
+          target = snap.data() as PaidProduct;
+        }
+      } catch (err) {
+        const classified = classifyFirestoreError(err);
+        if (classified.code === 'permission-denied') {
+          const msg = this.logFirestorePermissionDiagnostic(OperationType.GET, `paidProducts/${cleanId}`, err);
+          throw new Error(msg);
+        }
+      }
+    }
+
     const deletedRecord: PaidProduct | null = target
       ? {
           ...target,
@@ -8483,19 +8683,95 @@ class DataService {
         }
       : null;
 
+    let firestoreDeleted = false;
+    if (canFs) {
+      const executeDeleteInFirestore = async () => {
+        if (deletedRecord) {
+          const payload = sanitizePaidProductForFirestore(deletedRecord);
+          await withTimeout(setDoc(doc(db, 'paidProducts', cleanId), payload), 5000);
+        } else {
+          await withTimeout(deleteDoc(doc(db, 'paidProducts', cleanId)), 5000);
+        }
+      };
+
+      try {
+        await executeDeleteInFirestore();
+        firestoreDeleted = true;
+      } catch (err) {
+        let finalErr = err;
+        let classified = classifyFirestoreError(err);
+        if (classified.code === 'permission-denied') {
+          await this.refreshAdminAuthAndBackfillBootstrap();
+          try {
+            await executeDeleteInFirestore();
+            firestoreDeleted = true;
+          } catch (retryErr) {
+            finalErr = retryErr;
+            classified = classifyFirestoreError(retryErr);
+          }
+        }
+        if (!firestoreDeleted) {
+          if (classified.code === 'permission-denied') {
+            const msg = this.logFirestorePermissionDiagnostic(
+              deletedRecord ? OperationType.UPDATE : OperationType.DELETE,
+              `paidProducts/${cleanId}`,
+              finalErr
+            );
+            throw new Error(msg);
+          }
+          if (classified.code === 'invalid-argument' || classified.code === 'unauthenticated') {
+            throw new Error(`Firestore delete failed (${classified.code}): ${classified.message}`);
+          }
+        }
+      }
+    }
+
+    if (firestoreDeleted && auth?.currentUser?.uid) {
+      const logId = `audit_del_prod_${Date.now()}`;
+      await withTimeout(
+        setDoc(
+          doc(db, 'auditLogs', logId),
+          cleanFirestoreData({
+            id: logId,
+            adminId: auth.currentUser.uid,
+            adminEmail: auth.currentUser.email || '',
+            action: 'SOFT_DELETE_PAID_PRODUCT',
+            targetType: 'PRICING',
+            targetId: cleanId,
+            reason: deletedRecord ? `Soft deleted ${deletedRecord.name}` : `Deleted product ${cleanId}`,
+            timestamp: now,
+          })
+        ),
+        4000
+      ).catch(() => {});
+    }
+
     try {
       const headers = await this.getAuthHeaders();
-      await fetch(`/api/paid-products/${encodeURIComponent(id)}`, { method: 'DELETE', headers });
-    } catch {}
-
-    try {
-      if ((await canQueryFirestoreWithAuth()) && deletedRecord) {
-        await withTimeout(setDoc(doc(db, 'paidProducts', id), cleanFirestoreData(deletedRecord)), 5000);
+      const res = await fetch(`/api/paid-products/${encodeURIComponent(cleanId)}`, {
+        method: 'DELETE',
+        headers,
+      });
+      if (!res.ok && !firestoreDeleted) {
+        const d = await res.json().catch(() => ({}));
+        if (res.status === 403) {
+          throw new Error(d?.error || 'Authorized administrator access required to delete product.');
+        }
       }
-    } catch {}
+    } catch (e: any) {
+      if (!firestoreDeleted && e?.message && !String(e.message).includes('Failed to fetch')) {
+        throw e;
+      }
+    }
 
     if (deletedRecord) {
-      const nextAll = all.map((p) => (p.id === id ? deletedRecord : p));
+      const nextAll = all.some((p) => p.id === cleanId)
+        ? all.map((p) => (p.id === cleanId ? deletedRecord : p))
+        : [...all, deletedRecord];
+      this.setLocal('paid_products', nextAll);
+      this.emit('paid_products', nextAll);
+    } else if (firestoreDeleted) {
+      const nextAll = all.filter((p) => p.id !== cleanId);
       this.setLocal('paid_products', nextAll);
       this.emit('paid_products', nextAll);
     }
@@ -8518,7 +8794,13 @@ class DataService {
 
     try {
       if (await canQueryFirestoreWithAuth()) {
-        const adminCaller = includeAll && isAuthorizedAdmin(auth.currentUser?.uid, auth.currentUser?.email);
+        const uid = auth.currentUser?.uid;
+        const email = auth.currentUser?.email;
+        const emailVerified = auth.currentUser?.emailVerified;
+        if (includeAll && uid && !this.isCallerAdmin(uid, email, emailVerified)) {
+          await this.getAdminUserRecordWithStatus(uid).catch(() => {});
+        }
+        const adminCaller = includeAll && this.isCallerAdmin(uid, email, emailVerified);
         const q = adminCaller
           ? collection(db, 'offers')
           : query(collection(db, 'offers'), where('isActive', '==', true));
@@ -8559,7 +8841,8 @@ class DataService {
     });
 
     const adminCaller =
-      includeAll && isAuthorizedAdmin(auth?.currentUser?.uid, auth?.currentUser?.email);
+      includeAll &&
+      this.isCallerAdmin(auth?.currentUser?.uid, auth?.currentUser?.email, auth?.currentUser?.emailVerified);
     const unsubFs = this.subscribeSharedFirestore(
       adminCaller ? 'offers_all' : 'offers_active',
       () =>
@@ -8607,12 +8890,30 @@ class DataService {
       updatedAt: now,
     };
 
-    const all = this.getLocal<OfferCoupon[]>('offers_list', []);
-    const idx = all.findIndex((o) => o.id === normalized.id);
-    if (idx >= 0) all[idx] = normalized;
-    else all.unshift(normalized);
-    this.setLocal('offers_list', all);
-    this.emit('offers_list', all);
+    let firestoreSaved = false;
+    if (await canQueryFirestoreWithAuth()) {
+      try {
+        await withTimeout(setDoc(doc(db, 'offers', normalized.id), cleanFirestoreData(normalized)), 6000);
+        firestoreSaved = true;
+      } catch (err) {
+        let finalErr = err;
+        let classified = classifyFirestoreError(err);
+        if (classified.code === 'permission-denied') {
+          await this.refreshAdminAuthAndBackfillBootstrap();
+          try {
+            await withTimeout(setDoc(doc(db, 'offers', normalized.id), cleanFirestoreData(normalized)), 6000);
+            firestoreSaved = true;
+          } catch (retryErr) {
+            finalErr = retryErr;
+            classified = classifyFirestoreError(retryErr);
+          }
+        }
+        if (!firestoreSaved && classified.code === 'permission-denied') {
+          const msg = this.logFirestorePermissionDiagnostic(OperationType.WRITE, `offers/${normalized.id}`, finalErr);
+          throw new Error(msg);
+        }
+      }
+    }
 
     try {
       const headers = await this.getAuthHeaders();
@@ -8623,24 +8924,20 @@ class DataService {
       });
       if (!res.ok) {
         const d = await res.json().catch(() => ({}));
-        if (d?.error) throw new Error(d.error);
+        if (!firestoreSaved && d?.error) throw new Error(d.error);
       }
     } catch (e: any) {
-      if (e?.message && !String(e.message).includes('Failed to fetch')) {
+      if (!firestoreSaved && e?.message && !String(e.message).includes('Failed to fetch')) {
         throw e;
       }
     }
 
-    try {
-      if (await canQueryFirestoreWithAuth()) {
-        await withTimeout(setDoc(doc(db, 'offers', normalized.id), cleanFirestoreData(normalized)), 6000);
-      }
-    } catch (err) {
-      const classified = classifyFirestoreError(err);
-      if (classified.code === 'permission-denied') {
-        throw new Error('Permission denied: Admin authorization required in Firestore rules to edit offers.');
-      }
-    }
+    const all = this.getLocal<OfferCoupon[]>('offers_list', []);
+    const idx = all.findIndex((o) => o.id === normalized.id);
+    if (idx >= 0) all[idx] = normalized;
+    else all.unshift(normalized);
+    this.setLocal('offers_list', all);
+    this.emit('offers_list', all);
 
     return normalized;
   }
@@ -8648,12 +8945,38 @@ class DataService {
   public async deleteOffer(id: string): Promise<void> {
     const all = this.getLocal<OfferCoupon[]>('offers_list', []);
     const target = all.find((o) => o.id === id);
-    if (target) {
-      target.isDeleted = true;
-      target.isActive = false;
-      target.updatedAt = new Date().toISOString();
-      this.setLocal('offers_list', all);
-      this.emit('offers_list', all);
+    const updatedTarget = target
+      ? {
+          ...target,
+          isDeleted: true,
+          isActive: false,
+          updatedAt: new Date().toISOString(),
+        }
+      : null;
+
+    let firestoreDeleted = false;
+    if ((await canQueryFirestoreWithAuth()) && updatedTarget) {
+      try {
+        await withTimeout(setDoc(doc(db, 'offers', id), cleanFirestoreData(updatedTarget)), 5000);
+        firestoreDeleted = true;
+      } catch (err) {
+        let finalErr = err;
+        let classified = classifyFirestoreError(err);
+        if (classified.code === 'permission-denied') {
+          await this.refreshAdminAuthAndBackfillBootstrap();
+          try {
+            await withTimeout(setDoc(doc(db, 'offers', id), cleanFirestoreData(updatedTarget)), 5000);
+            firestoreDeleted = true;
+          } catch (retryErr) {
+            finalErr = retryErr;
+            classified = classifyFirestoreError(retryErr);
+          }
+        }
+        if (!firestoreDeleted && classified.code === 'permission-denied') {
+          const msg = this.logFirestorePermissionDiagnostic(OperationType.UPDATE, `offers/${id}`, finalErr);
+          throw new Error(msg);
+        }
+      }
     }
 
     try {
@@ -8661,11 +8984,11 @@ class DataService {
       await fetch(`/api/offers/${encodeURIComponent(id)}`, { method: 'DELETE', headers });
     } catch {}
 
-    try {
-      if ((await canQueryFirestoreWithAuth()) && target) {
-        await withTimeout(setDoc(doc(db, 'offers', id), cleanFirestoreData(target)), 5000);
-      }
-    } catch {}
+    if (updatedTarget) {
+      const nextAll = all.map((o) => (o.id === id ? updatedTarget : o));
+      this.setLocal('offers_list', nextAll);
+      this.emit('offers_list', nextAll);
+    }
   }
 
   public async validateCoupon(product: PaidProduct, couponCode: string): Promise<CouponValidationResult> {
@@ -8714,7 +9037,9 @@ class DataService {
 
     try {
       if (await canQueryFirestoreWithAuth()) {
-        const adminCaller = scope === 'all' && isAuthorizedAdmin(auth.currentUser?.uid, auth.currentUser?.email);
+        const adminCaller =
+          scope === 'all' &&
+          this.isCallerAdmin(auth.currentUser?.uid, auth.currentUser?.email, auth.currentUser?.emailVerified);
         const q = adminCaller
           ? collection(db, 'purchases')
           : query(collection(db, 'purchases'), where('userId', '==', uid || auth.currentUser?.uid || ''));
@@ -8787,7 +9112,8 @@ class DataService {
     });
 
     const adminCaller =
-      scope === 'all' && isAuthorizedAdmin(auth?.currentUser?.uid, auth?.currentUser?.email);
+      scope === 'all' &&
+      this.isCallerAdmin(auth?.currentUser?.uid, auth?.currentUser?.email, auth?.currentUser?.emailVerified);
     const targetUid = uid || auth?.currentUser?.uid || '';
     const unsubFs = this.subscribeSharedFirestore(
       adminCaller ? 'purchases_all' : `purchases_user:${targetUid}`,

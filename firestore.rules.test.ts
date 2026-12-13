@@ -820,6 +820,111 @@ describe('VirIntern Production Firestore Security Rules', () => {
       })
     );
 
+    // Delegated /adminUsers allowlist admin can create, read draft, update, publish, unpublish, soft-delete, and hard-delete paidProducts
+    const opsDb = allowlistAdminDb();
+    await assertSucceeds(
+      setDoc(doc(opsDb, 'paidProducts', 'store_draft_guide_1'), {
+        id: 'store_draft_guide_1',
+        slug: 'draft-guide-1',
+        name: 'Cloud Architecture Notes',
+        description: 'Draft handbook for cloud engineers.',
+        fullDetails: 'Full cloud architecture handbook.',
+        category: 'Programming and Technical Skills',
+        catalogScope: 'store',
+        productType: 'ebook',
+        originalPrice: 599,
+        sellingPrice: 249,
+        discountPercentage: 58,
+        discountAmount: 350,
+        status: 'draft',
+        published: false,
+        isActive: false,
+        active: false,
+        isVisible: false,
+        visibleToStudents: false,
+        googleDriveUrl: 'https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUvWx/view',
+        googleDriveFileId: '1AbCdEfGhIjKlMnOpQrStUvWx',
+        hasGoogleDriveDelivery: true,
+        isDeleted: false,
+        createdAt: NOW_ISO,
+        updatedAt: NOW_ISO,
+      })
+    );
+
+    // Admin can read drafts; students and unauthenticated users cannot
+    await assertSucceeds(getDoc(doc(opsDb, 'paidProducts', 'store_draft_guide_1')));
+    await assertFails(getDoc(doc(aDb, 'paidProducts', 'store_draft_guide_1')));
+    await assertFails(getDoc(doc(unauthDb(), 'paidProducts', 'store_draft_guide_1')));
+
+    // Publish -> visible to authenticated students
+    await assertSucceeds(
+      updateDoc(doc(opsDb, 'paidProducts', 'store_draft_guide_1'), {
+        status: 'published',
+        published: true,
+        isActive: true,
+        active: true,
+        isVisible: true,
+        visibleToStudents: true,
+        updatedAt: NOW_ISO,
+      })
+    );
+    await assertSucceeds(getDoc(doc(aDb, 'paidProducts', 'store_draft_guide_1')));
+
+    // Unpublish -> denied for students again
+    await assertSucceeds(
+      updateDoc(doc(opsDb, 'paidProducts', 'store_draft_guide_1'), {
+        status: 'unpublished',
+        published: false,
+        isActive: true,
+        active: true,
+        isVisible: false,
+        visibleToStudents: false,
+        updatedAt: NOW_ISO,
+      })
+    );
+    await assertFails(getDoc(doc(aDb, 'paidProducts', 'store_draft_guide_1')));
+
+    // Student, unauthenticated user, and unverified-email spoofer cannot create, update, or delete paidProducts
+    await assertFails(deleteDoc(doc(aDb, 'paidProducts', 'store_draft_guide_1')));
+    await assertFails(
+      setDoc(doc(spooferDb(), 'paidProducts', 'store_spoofed_1'), {
+        id: 'store_spoofed_1',
+        name: 'Spoofed Product',
+        category: 'Career Kit',
+        originalPrice: 100,
+        sellingPrice: 10,
+        isActive: true,
+        isVisible: true,
+      })
+    );
+    await assertFails(
+      setDoc(doc(unauthDb(), 'paidProducts', 'store_unauth_1'), {
+        id: 'store_unauth_1',
+        name: 'Unauth Product',
+        category: 'Career Kit',
+        originalPrice: 100,
+        sellingPrice: 10,
+        isActive: true,
+        isVisible: true,
+      })
+    );
+
+    // Admin soft-delete and hard-delete succeed
+    await assertSucceeds(
+      updateDoc(doc(opsDb, 'paidProducts', 'store_draft_guide_1'), {
+        isDeleted: true,
+        status: 'draft',
+        published: false,
+        isActive: false,
+        active: false,
+        isVisible: false,
+        visibleToStudents: false,
+        updatedAt: NOW_ISO,
+      })
+    );
+    await assertFails(getDoc(doc(aDb, 'paidProducts', 'store_draft_guide_1')));
+    await assertSucceeds(deleteDoc(doc(opsDb, 'paidProducts', 'store_draft_guide_1')));
+
     // Student cannot forge verified product reviews directly in Firestore
     await assertFails(
       setDoc(doc(aDb, 'productReviews', 'rev_forged_1'), {

@@ -130,12 +130,13 @@ export function parseGoogleDriveProductUrl(
 
   const accessUrl = buildGoogleDriveAccessUrl(fileId, { isFolder, originalUrl: trimmed });
   const previewUrl = buildGoogleDrivePreviewUrl(fileId, { isFolder, originalUrl: trimmed });
+  const canonicalUrl = `https://${parsed.hostname.toLowerCase()}${parsed.pathname}${parsed.search}`;
 
   return {
     ok: true,
     fileId,
     isFolder,
-    normalizedUrl: trimmed,
+    normalizedUrl: canonicalUrl,
     accessUrl,
     previewUrl,
   };

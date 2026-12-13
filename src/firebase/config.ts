@@ -8,12 +8,16 @@ interface AppletFirebaseConfig {
   firestoreDatabaseId?: string;
 }
 
-const appletConfigModules = import.meta.glob<{ default: AppletFirebaseConfig }>(
-  '/firebase-applet-config.json',
-  { eager: true }
-);
+const appletConfigModules: Record<string, { default?: AppletFirebaseConfig }> =
+  typeof (import.meta as any).glob === 'function'
+    ? (import.meta as any).glob('/firebase-applet-config.json', { eager: true })
+    : {};
 const appletConfig: AppletFirebaseConfig =
   appletConfigModules['/firebase-applet-config.json']?.default || {};
+
+const envSource: Record<string, string | undefined> =
+  ((import.meta as any)?.env as Record<string, string | undefined>) ||
+  (typeof process !== 'undefined' ? process.env : {});
 
 export const EXPECTED_FIREBASE_PROJECT_ID = 'virintern-a327c';
 
@@ -30,7 +34,7 @@ const MISTYPED_ENV_API_KEY = 'AIzaSyCCXAqn57Z7ZXIWkQi5Dh4sCCqQE6V7CLCM';
 
 const cleanConfigValue = (val?: string): string => (val || '').replace(/\s+/g, '').trim();
 
-const envProjectId = cleanConfigValue(import.meta.env.VITE_FIREBASE_PROJECT_ID);
+const envProjectId = cleanConfigValue(envSource.VITE_FIREBASE_PROJECT_ID);
 const appletProjectId = cleanConfigValue(appletConfig.projectId);
 const hasProjectMismatch = Boolean(envProjectId && envProjectId !== EXPECTED_FIREBASE_PROJECT_ID);
 
@@ -40,17 +44,17 @@ if (hasProjectMismatch && typeof console !== 'undefined') {
   );
 }
 
-const rawEnvApiKey = cleanConfigValue(import.meta.env.VITE_FIREBASE_API_KEY);
+const rawEnvApiKey = cleanConfigValue(envSource.VITE_FIREBASE_API_KEY);
 const resolvedApiKey =
   !hasProjectMismatch && rawEnvApiKey && rawEnvApiKey !== MISTYPED_ENV_API_KEY
     ? rawEnvApiKey
     : (appletProjectId === EXPECTED_FIREBASE_PROJECT_ID && cleanConfigValue(appletConfig.apiKey)) ||
       VERIFIED_A327C_CONFIG.apiKey;
 
-const envAuthDomain = cleanConfigValue(import.meta.env.VITE_FIREBASE_AUTH_DOMAIN);
-const envSenderId = cleanConfigValue(import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID);
-const envAppId = cleanConfigValue(import.meta.env.VITE_FIREBASE_APP_ID);
-const envMeasurementId = cleanConfigValue(import.meta.env.VITE_FIREBASE_MEASUREMENT_ID);
+const envAuthDomain = cleanConfigValue(envSource.VITE_FIREBASE_AUTH_DOMAIN);
+const envSenderId = cleanConfigValue(envSource.VITE_FIREBASE_MESSAGING_SENDER_ID);
+const envAppId = cleanConfigValue(envSource.VITE_FIREBASE_APP_ID);
+const envMeasurementId = cleanConfigValue(envSource.VITE_FIREBASE_MEASUREMENT_ID);
 
 export const firebaseConfig = {
   apiKey: resolvedApiKey,
@@ -78,7 +82,7 @@ export const firebaseConfig = {
 };
 
 export const firestoreDatabaseId =
-  cleanConfigValue(import.meta.env.VITE_FIREBASE_DATABASE_ID) ||
+  cleanConfigValue(envSource.VITE_FIREBASE_DATABASE_ID) ||
   cleanConfigValue(appletConfig.firestoreDatabaseId) ||
   undefined;
 
@@ -90,10 +94,10 @@ export const isFirebaseConfigured = Boolean(
 );
 
 export const YOUTUBE_CONFIG = {
-  apiKey: cleanConfigValue(import.meta.env.VITE_YOUTUBE_API_KEY),
-  clientId: cleanConfigValue(import.meta.env.VITE_YOUTUBE_CLIENT_ID),
+  apiKey: cleanConfigValue(envSource.VITE_YOUTUBE_API_KEY),
+  clientId: cleanConfigValue(envSource.VITE_YOUTUBE_CLIENT_ID),
   channelId:
-    cleanConfigValue(import.meta.env.VITE_YOUTUBE_CHANNEL_ID) || 'UCsh6bRKoIQs0IO-o9EcOsmw',
+    cleanConfigValue(envSource.VITE_YOUTUBE_CHANNEL_ID) || 'UCsh6bRKoIQs0IO-o9EcOsmw',
   channelHandle: '@virintern',
   channelName: 'VirIntern',
   channelUrl: 'https://youtube.com/@virintern?sub_confirmation=1',
@@ -109,14 +113,21 @@ export const ADMIN_UID = 'fEzJGHdgeASWWwE86wkUqhJ2Vs92';
 export const SECONDARY_ADMIN_UID = '5zMyE0jJrHM55OVfCYCShOOS1hx1';
 export const ADMIN_UIDS = [ADMIN_UID, SECONDARY_ADMIN_UID] as const;
 
-export const isAuthorizedAdmin = (uid?: string | null, email?: string | null): boolean => {
-  // Authorized admin UIDs or any designated admin email
+export const isBootstrapAdminEmail = (email?: string | null): boolean => {
+  if (!email) return false;
+  const clean = email.toLowerCase().trim();
+  return ADMIN_EMAILS.some(e => e.toLowerCase() === clean);
+};
+
+export const isAuthorizedAdmin = (
+  uid?: string | null,
+  email?: string | null,
+  emailVerified = true
+): boolean => {
+  // Authorized admin UIDs or verified designated admin emails (matches firestore.rules isAdmin())
   if (uid && ADMIN_UIDS.includes(uid as (typeof ADMIN_UIDS)[number])) return true;
-  if (email) {
-    const clean = email.toLowerCase().trim();
-    if (ADMIN_EMAILS.some(e => e.toLowerCase() === clean)) {
-      return true;
-    }
+  if (email && emailVerified && isBootstrapAdminEmail(email)) {
+    return true;
   }
   return false;
 };

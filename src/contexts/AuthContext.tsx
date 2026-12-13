@@ -15,6 +15,7 @@ import { auth, googleProvider } from '../firebase/firebase';
 import {
   firebaseConfig,
   isAuthorizedAdmin,
+  isBootstrapAdminEmail,
   isFirebaseConfigured,
 } from '../firebase/config';
 import {
@@ -158,30 +159,43 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           });
         }
 
-        const isBootstrapAdmin = isAuthorizedAdmin(uid, email);
+        const emailVerified = Boolean(fbUser.emailVerified);
+        const isBootstrapAdmin = isAuthorizedAdmin(uid, email, emailVerified);
         const isAllowlistAdmin = isActiveAdminRecord(adminDoc);
+        const matchesBootstrapEmail = isBootstrapAdminEmail(email);
         const isExplicitlyDisabledAdmin = Boolean(
           adminDoc && !isAllowlistAdmin && !isBootstrapAdmin
+        );
+        const isUnverifiedAdminEmail = Boolean(
+          matchesBootstrapEmail && !isBootstrapAdmin && !isAllowlistAdmin
         );
         const profileClaimedAdmin =
           existing?.role === 'admin' && !isBootstrapAdmin && !isAllowlistAdmin;
 
-        if (isExplicitlyDisabledAdmin || profileClaimedAdmin) {
+        if (isExplicitlyDisabledAdmin || isUnverifiedAdminEmail || profileClaimedAdmin) {
           const denialCode =
             adminLookup.errorCode ||
-            (isExplicitlyDisabledAdmin ? 'admin-inactive' : 'admin-record-missing');
+            (isExplicitlyDisabledAdmin
+              ? 'admin-inactive'
+              : isUnverifiedAdminEmail
+              ? 'admin-email-unverified'
+              : 'admin-record-missing');
           console.error('[AUTH] Admin/student verification completed (admin access denied)', {
             operation: 'verifyAdminRole',
             code: denialCode,
             uid,
+            emailVerified,
           });
 
           const denialMessage = isExplicitlyDisabledAdmin
             ? 'Administrator access denied: your admin account is currently inactive or suspended. Please contact a super administrator.'
+            : isUnverifiedAdminEmail
+            ? `Administrator access requires a verified email address in Firebase Auth (email_verified=true) or an active adminUsers/${uid} record. Sign in with Google or verify ${email} before accessing the Admin Portal.`
             : adminLookup.errorCode === 'permission-denied'
             ? 'Administrator verification failed due to Firestore permissions (permission-denied). Please ensure Firestore rules are deployed for adminUsers.'
             : 'Administrator authorization failed: no active admin record was found in adminUsers for this account.';
 
+          dataService.setVerifiedAdminUid(uid, false);
           if (auth) {
             await signOut(auth).catch(() => {});
           }
@@ -197,6 +211,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
 
         const adminCheck = isBootstrapAdmin || isAllowlistAdmin;
+        dataService.setVerifiedAdminUid(uid, adminCheck);
         const fallbackNonAdminRole: UserRole =
           mergedOverrides?.role && mergedOverrides.role !== 'admin'
             ? mergedOverrides.role
@@ -297,7 +312,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             updatedAt: new Date().toISOString(),
           };
           effectiveAdminDoc = bootstrapAdminRecord;
-          void dataService.saveAdminUserRecord(bootstrapAdminRecord).catch(() => {});
+          void dataService.saveAdminUserRecord(bootstrapAdminRecord).catch((err) => {
+            console.warn('[AUTH] Unable to backfill bootstrap adminUsers record', {
+              uid,
+              email,
+              message: err instanceof Error ? err.message : String(err),
+            });
+          });
         }
 
         if (mountedRef.current) {
@@ -394,10 +415,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             if (!isActive) return;
             latestAdminDoc = freshAdmin;
             setAdminRecord(freshAdmin);
+            const verifiedAdmin =
+              isAuthorizedAdmin(fbUser.uid, fbUser.email, Boolean(fbUser.emailVerified)) ||
+              isActiveAdminRecord(freshAdmin);
+            dataService.setVerifiedAdminUid(fbUser.uid, verifiedAdmin);
             setUser((prev) => {
               if (!prev || prev.uid !== fbUser.uid) return prev;
-              const verifiedAdmin =
-                isAuthorizedAdmin(prev.uid, prev.email) || isActiveAdminRecord(freshAdmin);
               const nextRole: UserRole = verifiedAdmin
                 ? 'admin'
                 : prev.role === 'company'
@@ -415,7 +438,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           unsubProfile = dataService.subscribeUserProfile(fbUser.uid, (fresh) => {
             if (!isActive || !fresh) return;
             const verifiedAdmin =
-              isAuthorizedAdmin(fresh.uid, fresh.email) || isActiveAdminRecord(latestAdminDoc);
+              isAuthorizedAdmin(fresh.uid, fresh.email, Boolean(fbUser.emailVerified)) ||
+              isActiveAdminRecord(latestAdminDoc);
             const safeRole: UserRole = verifiedAdmin
               ? 'admin'
               : fresh.role === 'company'
@@ -672,8 +696,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setAdminRecord(adminLookup.record);
     if (profileLookup.user) {
       const verifiedAdmin =
-        isAuthorizedAdmin(profileLookup.user.uid, profileLookup.user.email) ||
-        isActiveAdminRecord(adminLookup.record);
+        isAuthorizedAdmin(
+          profileLookup.user.uid,
+          profileLookup.user.email,
+          Boolean(firebaseUser?.emailVerified)
+        ) || isActiveAdminRecord(adminLookup.record);
+      dataService.setVerifiedAdminUid(targetUid, verifiedAdmin);
       persistSessionUser({
         ...profileLookup.user,
         role: verifiedAdmin
@@ -692,12 +720,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const isAdmin = Boolean(
     user &&
       firebaseUser &&
-      (isAuthorizedAdmin(user.uid, user.email) || isActiveAdminRecord(adminRecord))
+      (isAuthorizedAdmin(user.uid, user.email, Boolean(firebaseUser.emailVerified)) ||
+        isActiveAdminRecord(adminRecord))
   );
 
   const hasAdminPermission = (permission: AdminPermission): boolean => {
     if (!isAdmin) return false;
-    if (isAuthorizedAdmin(user?.uid, user?.email)) return true;
+    if (isAuthorizedAdmin(user?.uid, user?.email, Boolean(firebaseUser?.emailVerified))) return true;
     const perms = adminRecord?.permissions;
     if (!perms || perms.length === 0) return true;
     return perms.includes(permission) || FULL_ADMIN_PERMISSIONS.every((p) => perms.includes(p));

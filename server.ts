@@ -785,7 +785,29 @@ const ADMIN_UID = 'fEzJGHdgeASWWwE86wkUqhJ2Vs92';
 const ADMIN_UIDS = [ADMIN_UID, '5zMyE0jJrHM55OVfCYCShOOS1hx1'];
 const DEFAULT_ADMIN_EMAIL = 'preethamirl@gmail.com';
 const ADMIN_EMAILS = ['preethamirl@gmail.com', 'preethu1845@gmail.com'];
-const FIREBASE_WEB_API_KEY = process.env.VITE_FIREBASE_API_KEY || 'AIzaSyCCXAqn57Z7XIWkQi5Dh4sCCqQE6V7CLCM';
+const EXPECTED_FIREBASE_PROJECT_ID = 'virintern-a327c';
+const VERIFIED_FIREBASE_WEB_API_KEY = 'AIzaSyCCXAqn57Z7XIWkQi5Dh4sCCqQE6V7CLCM';
+const MISTYPED_ENV_API_KEY = 'AIzaSyCCXAqn57Z7ZXIWkQi5Dh4sCCqQE6V7CLCM';
+
+const rawEnvProjectId = (process.env.VITE_FIREBASE_PROJECT_ID || '').replace(/\s+/g, '').trim();
+const hasServerProjectMismatch = Boolean(
+  rawEnvProjectId && rawEnvProjectId !== EXPECTED_FIREBASE_PROJECT_ID
+);
+if (hasServerProjectMismatch) {
+  console.error(
+    `[FIREBASE] Ignoring mismatched VITE_FIREBASE_PROJECT_ID="${rawEnvProjectId}" on backend. Enforcing "${EXPECTED_FIREBASE_PROJECT_ID}".`
+  );
+}
+
+const rawServerEnvApiKey = (process.env.VITE_FIREBASE_API_KEY || '').replace(/\s+/g, '').trim();
+const FIREBASE_WEB_API_KEY =
+  !hasServerProjectMismatch && rawServerEnvApiKey && rawServerEnvApiKey !== MISTYPED_ENV_API_KEY
+    ? rawServerEnvApiKey
+    : VERIFIED_FIREBASE_WEB_API_KEY;
+
+const FIRESTORE_PROJECT_ID = EXPECTED_FIREBASE_PROJECT_ID;
+const FIRESTORE_DATABASE_ID =
+  (process.env.VITE_FIREBASE_DATABASE_ID || '(default)').trim() || '(default)';
 
 function isServerAuthorizedAdmin(uid?: string | null, email?: string | null, emailVerified = true): boolean {
   if (uid && ADMIN_UIDS.includes(uid)) return true;
@@ -861,11 +883,12 @@ async function isServerAuthorizedAdminForRequest(
   const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
   if (!idToken) return false;
   try {
-    const projectId = process.env.VITE_FIREBASE_PROJECT_ID || 'virintern-a327c';
     const resp = await fetch(
       `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
-        projectId
-      )}/databases/(default)/documents/adminUsers/${encodeURIComponent(authUser.uid)}`,
+        FIRESTORE_PROJECT_ID
+      )}/databases/${encodeURIComponent(
+        FIRESTORE_DATABASE_ID
+      )}/documents/adminUsers/${encodeURIComponent(authUser.uid)}`,
       { headers: { Authorization: `Bearer ${idToken}` } }
     );
     if (!resp.ok) {
@@ -886,11 +909,6 @@ async function isServerAuthorizedAdminForRequest(
     return false;
   }
 }
-
-const FIRESTORE_PROJECT_ID =
-  (process.env.VITE_FIREBASE_PROJECT_ID || 'virintern-a327c').trim() || 'virintern-a327c';
-const FIRESTORE_DATABASE_ID =
-  (process.env.VITE_FIREBASE_DATABASE_ID || '(default)').trim() || '(default)';
 
 function extractBearerToken(req: express.Request): string | null {
   const authHeader = req.headers.authorization || '';

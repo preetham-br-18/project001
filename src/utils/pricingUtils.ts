@@ -233,6 +233,7 @@ export interface ProductFieldValidationErrors {
   version?: string;
   googleDriveUrl?: string;
   digitalFileId?: string;
+  contentBounds?: string;
 }
 
 export function validateProductCoverImageUrl(rawUrl?: string | null):
@@ -348,6 +349,24 @@ export function validateProductDraftFields(product: Partial<PaidProduct>): Produ
     }
   }
 
+  if (product.badgeLabel && product.badgeLabel.trim().length > 64) {
+    errors.contentBounds = 'Badge label must be 64 characters or fewer.';
+  } else if (product.previewSampleText && product.previewSampleText.trim().length > 12000) {
+    errors.contentBounds = 'Sample excerpt text must be 12,000 characters or fewer.';
+  } else if (product.pageCount !== undefined && (!Number.isFinite(Number(product.pageCount)) || Number(product.pageCount) < 0 || Number(product.pageCount) > 50000)) {
+    errors.contentBounds = 'Page count must be between 0 and 50,000.';
+  } else if (Array.isArray(product.features) && product.features.filter((f) => f && f.trim()).length > 40) {
+    errors.contentBounds = 'Products support up to 40 key benefit items.';
+  } else if (Array.isArray(product.whatYouWillLearn) && product.whatYouWillLearn.filter((f) => f && f.trim()).length > 40) {
+    errors.contentBounds = 'Products support up to 40 learning outcomes.';
+  } else if (Array.isArray(product.chapters) && product.chapters.filter((f) => f && f.trim()).length > 80) {
+    errors.contentBounds = 'Products support up to 80 chapter items.';
+  } else if (Array.isArray(product.whoShouldBuy) && product.whoShouldBuy.filter((f) => f && f.trim()).length > 40) {
+    errors.contentBounds = 'Products support up to 40 target audience items.';
+  } else if (Array.isArray(product.faq) && product.faq.filter((f) => f?.question?.trim() && f?.answer?.trim()).length > 30) {
+    errors.contentBounds = 'Products support up to 30 FAQ items.';
+  }
+
   return errors;
 }
 
@@ -364,8 +383,42 @@ export function validateProductDraft(product: Partial<PaidProduct>): string | nu
     errors.version ||
     errors.offerDates ||
     errors.googleDriveUrl ||
-    errors.digitalFileId;
+    errors.digitalFileId ||
+    errors.contentBounds;
   return firstError || null;
+}
+
+export const ALLOWED_PAID_PRODUCT_FIRESTORE_KEYS = [
+  'id', 'slug', 'name', 'subtitle', 'description', 'fullDetails', 'category',
+  'catalogScope', 'productType', 'status', 'version', 'uploadStatus', 'storageProvider', 'digitalFileSha256',
+  'googleDriveUrl', 'googleDriveFileId', 'hasGoogleDriveDelivery',
+  'thumbnailUrl',
+  'originalPrice', 'sellingPrice', 'discountPercentage', 'discountAmount',
+  'features', 'whatYouWillLearn', 'chapters', 'whoShouldBuy', 'faq',
+  'previewSampleText', 'previewFileUrl', 'previewFileName',
+  'digitalFileId', 'digitalFileName', 'digitalFileSizeBytes', 'digitalFormat', 'pageCount',
+  'ratingAverage', 'reviewCount',
+  'accessDuration', 'currency', 'isActive', 'isVisible',
+  'active', 'visibleToStudents', 'published',
+  'isFeatured', 'isBestSeller', 'isNewArrival', 'isPopular', 'isRecommended',
+  'badgeLabel', 'limitedTimeOffer', 'offerStartDate', 'offerExpiryDate',
+  'displayOrder', 'isDeleted', 'createdAt', 'updatedAt',
+] as const;
+
+/**
+ * Produces a clean Firestore payload containing only keys permitted by
+ * firestore.rules `isValidPaidProduct` and omitting undefined, null, or NaN values.
+ */
+export function sanitizePaidProductForFirestore(product: PaidProduct): Record<string, any> {
+  const payload: Record<string, any> = {};
+  const source = product as unknown as Record<string, any>;
+  for (const key of ALLOWED_PAID_PRODUCT_FIRESTORE_KEYS) {
+    const val = source[key];
+    if (val === undefined || val === null) continue;
+    if (typeof val === 'number' && !Number.isFinite(val)) continue;
+    payload[key] = val;
+  }
+  return payload;
 }
 
 export function validateOfferDraft(offer: Partial<OfferCoupon>): string | null {
