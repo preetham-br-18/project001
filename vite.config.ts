@@ -11,6 +11,14 @@ export default defineConfig(() => {
         '@': path.resolve('.'),
       },
     },
+    optimizeDeps: {
+      include: [
+        'three',
+        'three/examples/jsm/environments/RoomEnvironment.js',
+        'lucide-react',
+        'framer-motion',
+      ],
+    },
     server: {
       host: '0.0.0.0',
       port: 3000,

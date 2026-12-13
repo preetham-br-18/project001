@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   Clock,
@@ -50,7 +50,9 @@ import {
   VIRINTERN_EASE,
 } from './MotionPrimitives';
 
-const LazySection3DShowcase = lazy(() => import('./3d/Section3DShowcase'));
+import { LazyBoundary, lazyWithRetry } from './ResilientLazy';
+
+const LazySection3DShowcase = lazyWithRetry(() => import('./3d/Section3DShowcase'));
 
 interface StudentDashboardProps {
   onNavigateDomains?: () => void;
@@ -819,10 +821,17 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
             )}
           </div>
           <div className="lg:col-span-6">
-            <Suspense
+            <LazyBoundary
               fallback={
                 <div className="h-[220px] rounded-2xl vi-navy-glass border border-sky-400/20 flex items-center justify-center text-xs text-sky-200">
                   Loading 3D credential preview...
+                </div>
+              }
+              errorFallback={
+                <div className="h-[220px] sm:h-[240px] rounded-2xl vi-navy-glass border border-sky-400/20 flex flex-col items-center justify-center text-center p-6">
+                  <Award className="w-8 h-8 text-sky-400 mb-2" />
+                  <p className="text-sm font-bold text-white">{user.name}</p>
+                  <p className="text-xs text-sky-200 mt-1">{internship.domainName} · Verified Credential Ready</p>
                 </div>
               }
             >
@@ -836,7 +845,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                   certId: 'VERIFIED-100',
                 }}
               />
-            </Suspense>
+            </LazyBoundary>
           </div>
         </div>
       )}

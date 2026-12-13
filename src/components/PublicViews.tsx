@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion, useScroll, useMotionValueEvent } from 'framer-motion';
 import {
   Search,
@@ -44,9 +44,34 @@ import {
   VIRINTERN_EASE,
 } from './MotionPrimitives';
 import type { ShowcaseSceneKind } from './3d/Section3DShowcase';
+import { LazyBoundary, lazyWithRetry } from './ResilientLazy';
 
-const Hero3DScene = lazy(() => import('./Hero3DScene'));
-const Section3DShowcase = lazy(() => import('./3d/Section3DShowcase'));
+const Hero3DScene = lazyWithRetry(() => import('./Hero3DScene'));
+const Section3DShowcase = lazyWithRetry(() => import('./3d/Section3DShowcase'));
+
+const HeroStaticFallback: React.FC = () => (
+  <div className="relative w-full h-[340px] sm:h-[400px] lg:h-[460px] flex items-center justify-center rounded-2xl border border-sky-400/20 vi-navy-glass p-8 overflow-hidden">
+    <div className="relative flex flex-col items-center gap-4 text-center max-w-xs">
+      <div className="w-24 h-24 rounded-3xl bg-gradient-to-br from-[#0A66C2] to-[#06B6D4] shadow-xl flex items-center justify-center text-white">
+        <Layers className="w-11 h-11" />
+      </div>
+      <div className="space-y-1.5">
+        <p className="text-sm font-bold text-white">AI Neural Skill &amp; Talent Engine</p>
+        <p className="text-xs text-slate-300 leading-relaxed">
+          5-milestone structured virtual internships evaluated with AI rubrics, verifiable credentials, and partner hiring.
+        </p>
+      </div>
+      <div className="flex items-center gap-4 text-[11px] font-semibold text-sky-300">
+        <span className="inline-flex items-center gap-1">
+          <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" /> Rubric Verified
+        </span>
+        <span className="inline-flex items-center gap-1">
+          <Award className="w-3.5 h-3.5 text-sky-400" /> Public IDs
+        </span>
+      </div>
+    </div>
+  </div>
+);
 
 interface PlatformChapter {
   id: Exclude<ShowcaseSceneKind, 'certificate'>;
@@ -241,13 +266,14 @@ export const LandingView: React.FC<{
             transition={{ duration: 0.55, delay: 0.08, ease: VIRINTERN_EASE }}
             className="lg:col-span-6 space-y-2.5"
           >
-            <Suspense
+            <LazyBoundary
               fallback={
                 <div className="w-full h-[340px] sm:h-[400px] lg:h-[460px] rounded-2xl border border-sky-400/20 vi-navy-glass" />
               }
+              errorFallback={<HeroStaticFallback />}
             >
               <Hero3DScene scrollProgressRef={heroScrollProgressRef} />
-            </Suspense>
+            </LazyBoundary>
             <div className="flex items-center justify-between text-[11px] text-slate-400 px-1">
               <span className="inline-flex items-center gap-1.5">
                 <Rotate3d className="w-3.5 h-3.5 text-sky-400" />
@@ -304,9 +330,18 @@ export const LandingView: React.FC<{
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
           {/* Left Column: Sticky 3D Viewport on Desktop, Top on Mobile */}
           <div className="lg:col-span-6 lg:sticky lg:top-24 space-y-3">
-            <Suspense
+            <LazyBoundary
               fallback={
                 <div className="w-full h-[320px] sm:h-[380px] lg:h-[430px] rounded-2xl vi-navy-stage border border-sky-400/20" />
+              }
+              errorFallback={
+                <div className="w-full h-[320px] sm:h-[380px] lg:h-[430px] rounded-2xl vi-navy-stage border border-sky-400/20 flex flex-col items-center justify-center text-center p-6">
+                  <div className="w-14 h-14 rounded-2xl bg-sky-500/15 border border-sky-400/30 flex items-center justify-center text-sky-300 mb-3">
+                    {activeChapterMeta.icon}
+                  </div>
+                  <p className="text-sm font-bold text-white">{activeChapterMeta.title}</p>
+                  <p className="text-xs text-slate-300 mt-1 max-w-xs">{activeChapterMeta.description}</p>
+                </div>
               }
             >
               <Section3DShowcase
@@ -315,7 +350,7 @@ export const LandingView: React.FC<{
                 ariaLabel={`Interactive 3D scene for ${activeChapterMeta.label}`}
                 className="h-[320px] sm:h-[380px] lg:h-[430px]"
               />
-            </Suspense>
+            </LazyBoundary>
 
             {/* Interactive Controls synced cleanly below the canvas (no backdrop-blur over WebGL) */}
             <div className="vi-card rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
@@ -444,9 +479,20 @@ export const LandingView: React.FC<{
           </RevealSection>
 
           <RevealSection delay={0.08} className="lg:col-span-7">
-            <Suspense
+            <LazyBoundary
               fallback={
                 <div className="w-full h-[320px] sm:h-[380px] rounded-2xl vi-navy-glass border border-sky-400/20" />
+              }
+              errorFallback={
+                <div className="w-full h-[320px] sm:h-[380px] lg:h-[410px] rounded-2xl vi-navy-glass border border-sky-400/20 flex flex-col items-center justify-center text-center p-6">
+                  <div className="w-16 h-16 rounded-2xl bg-sky-500/10 border border-sky-400/25 flex items-center justify-center mb-3">
+                    <Award className="w-9 h-9 text-sky-400" />
+                  </div>
+                  <p className="text-sm font-bold text-white">Publicly Verifiable Credentials</p>
+                  <p className="text-xs text-slate-300 mt-1 max-w-xs">
+                    Unique certificate IDs backed by completed milestone deliverables.
+                  </p>
+                </div>
               }
             >
               <Section3DShowcase
@@ -454,7 +500,7 @@ export const LandingView: React.FC<{
                 ariaLabel="Interactive 3D VirIntern Optical-Glass Certificate Showcase"
                 className="h-[320px] sm:h-[380px] lg:h-[410px]"
               />
-            </Suspense>
+            </LazyBoundary>
           </RevealSection>
         </div>
       </section>
@@ -1012,7 +1058,7 @@ export const CertificateVerifyView: React.FC = () => {
               </div>
 
               {result.authenticityVerified && result.documentType !== 'offer_letter' && (
-                <Suspense fallback={null}>
+                <LazyBoundary fallback={null}>
                   <Section3DShowcase
                     kind="certificate"
                     ariaLabel={`3D Preview of verified credential for ${result.studentName}`}
@@ -1023,7 +1069,7 @@ export const CertificateVerifyView: React.FC = () => {
                       certId: result.documentId,
                     }}
                   />
-                </Suspense>
+                </LazyBoundary>
               )}
             </motion.div>
           )}

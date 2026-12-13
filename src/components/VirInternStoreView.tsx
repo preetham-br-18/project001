@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -75,7 +75,9 @@ function resolvePurchaseDriveUrl(purchase: PurchaseRecord): string | null {
 import { StoreProductCover } from './StoreProductCover';
 import { RevealSection, StaggerGrid, StaggerItem, TiltCard3D } from './MotionPrimitives';
 
-const LazyStoreHero3DScene = lazy(() => import('./3d/StoreHero3DScene'));
+import { LazyBoundary, lazyWithRetry } from './ResilientLazy';
+
+const LazyStoreHero3DScene = lazyWithRetry(() => import('./3d/StoreHero3DScene'));
 
 const PENDING_STORE_ORDER_KEY = 'virintern_pending_store_order';
 
@@ -1000,15 +1002,26 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
 
               {/* 3D Rotating Hardcover Ebooks Showcase */}
               <div className="lg:col-span-6 h-[320px] sm:h-[390px] rounded-3xl bg-white/[0.04] border border-white/10 backdrop-blur-sm overflow-hidden">
-                <Suspense
+                <LazyBoundary
                   fallback={
                     <div className="w-full h-full flex items-center justify-center text-xs text-sky-200 font-semibold">
                       Loading 3D Digital Showcase...
                     </div>
                   }
+                  errorFallback={
+                    <div className="w-full h-full flex flex-col items-center justify-center text-center p-6">
+                      <div className="w-16 h-16 rounded-2xl bg-sky-500/15 border border-sky-400/30 flex items-center justify-center text-sky-300 mb-3">
+                        <BookOpen className="w-8 h-8" />
+                      </div>
+                      <p className="text-sm font-bold text-white">VirIntern Official Digital Store</p>
+                      <p className="text-xs text-sky-200/80 mt-1 max-w-xs">
+                        Instant Google Drive ebook &amp; interview kit delivery after verified Cashfree checkout.
+                      </p>
+                    </div>
+                  }
                 >
                   <LazyStoreHero3DScene featuredBooks={hero3DBooks} />
-                </Suspense>
+                </LazyBoundary>
               </div>
             </div>
           </div>

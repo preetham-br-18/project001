@@ -5,6 +5,7 @@ import '../index.css';
 import App from './App';
 import { AuthProvider } from './contexts/AuthContext';
 import { ToastProvider } from './components/ToastProvider';
+import { AppErrorBoundary } from './components/ResilientLazy';
 import { dataService } from './services/dataService';
 
 dataService.initializeDatabase().catch((err) => {
@@ -13,12 +14,14 @@ dataService.initializeDatabase().catch((err) => {
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    <MotionConfig reducedMotion="user">
-      <ToastProvider>
-        <AuthProvider>
-          <App />
-        </AuthProvider>
-      </ToastProvider>
-    </MotionConfig>
+    <AppErrorBoundary>
+      <MotionConfig reducedMotion="user">
+        <ToastProvider>
+          <AuthProvider>
+            <App />
+          </AuthProvider>
+        </ToastProvider>
+      </MotionConfig>
+    </AppErrorBoundary>
   </React.StrictMode>
 );
