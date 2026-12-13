@@ -14,8 +14,9 @@ import {
   Building2,
   Laptop,
   Rotate3d,
+  ShoppingBag,
 } from 'lucide-react';
-import { DomainItem, PublicVerifiedDocument } from '../types';
+import { DomainItem, PaidProduct, PublicVerifiedDocument } from '../types';
 import { dataService } from '../services/dataService';
 import { useAuth } from '../contexts/AuthContext';
 import { DynamicIcon } from './IconHelper';
@@ -25,6 +26,14 @@ import { DomainEmblemArt } from './DomainDocumentArtwork';
 import { normalizeAndValidateExternalUrl } from '../utils/urlValidation';
 import { UserAvatar } from './UserAvatar';
 import { useToast } from './ToastProvider';
+import { StoreProductCover } from './StoreProductCover';
+import {
+  computeDiscountPercentage,
+  formatCurrency,
+  isProductAvailableForPurchase,
+  isStoreProduct,
+} from '../utils/pricingUtils';
+import { resolveStoreProductSlug } from '../utils/storeRouting';
 import {
   AnimatedCounter,
   MagneticButton,
@@ -106,8 +115,11 @@ export const LandingView: React.FC<{
   onOpenAuth: (mode?: 'login' | 'register') => void;
   onExploreDomains: () => void;
   onVerifyId: () => void;
-}> = ({ onOpenAuth, onExploreDomains, onVerifyId }) => {
+  onOpenStore?: () => void;
+  onOpenStoreProduct?: (productSlug: string) => void;
+}> = ({ onOpenAuth, onExploreDomains, onVerifyId, onOpenStore, onOpenStoreProduct }) => {
   const [domains, setDomains] = useState<DomainItem[]>([]);
+  const [storeProducts, setStoreProducts] = useState<PaidProduct[]>([]);
   const [activeChapter, setActiveChapter] =
     useState<Exclude<ShowcaseSceneKind, 'certificate'>>('internship');
   const [skillTier, setSkillTier] = useState<number>(0);
@@ -127,6 +139,13 @@ export const LandingView: React.FC<{
 
   useEffect(() => {
     dataService.getDomains().then(setDomains);
+    const unsubStore = dataService.subscribePaidProducts((list) => {
+      const publicStoreItems = (list || [])
+        .filter((p) => isProductAvailableForPurchase(p) && isStoreProduct(p))
+        .sort((a, b) => (a.displayOrder ?? 999) - (b.displayOrder ?? 999));
+      setStoreProducts(publicStoreItems);
+    }, false);
+    return () => unsubStore();
   }, []);
 
   // Scroll-linked sticky chapter synchronization on desktop
@@ -571,6 +590,117 @@ export const LandingView: React.FC<{
             </StaggerItem>
           ))}
         </StaggerGrid>
+      </section>
+
+      {/* OFFICIAL VIRINTERN DIGITAL STORE SHOWCASE */}
+      <section className="max-w-7xl mx-auto px-4 sm:px-6 space-y-6">
+        <RevealSection className="flex flex-wrap items-end justify-between gap-3">
+          <div className="space-y-1">
+            <p className="text-xs font-bold uppercase tracking-wider text-[#0A66C2]">
+              Official Digital Store
+            </p>
+            <h2 className="text-2xl font-extrabold text-slate-900 tracking-tight">
+              VirIntern Career Playbooks &amp; Interview Ebooks
+            </h2>
+            <p className="text-sm text-slate-600">
+              Curated study kits and technical handbooks with instant Google Drive delivery after verified Cashfree payment
+            </p>
+          </div>
+          {onOpenStore && (
+            <button
+              type="button"
+              onClick={onOpenStore}
+              className="text-sm font-semibold text-[#0A66C2] hover:underline cursor-pointer whitespace-nowrap"
+            >
+              Visit Official Store →
+            </button>
+          )}
+        </RevealSection>
+
+        {storeProducts.length > 0 ? (
+          <StaggerGrid className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
+            {storeProducts.slice(0, 3).map((prod) => {
+              const slug = resolveStoreProductSlug(prod);
+              const discountPct = computeDiscountPercentage(prod.originalPrice, prod.sellingPrice);
+              return (
+                <StaggerItem key={prod.id} className="h-full">
+                  <TiltCard3D
+                    onClick={() => (onOpenStoreProduct ? onOpenStoreProduct(slug) : onOpenStore?.())}
+                    className="h-full bg-white rounded-2xl border border-slate-200/90 shadow-xs hover:shadow-lg transition-shadow flex flex-col overflow-hidden cursor-pointer"
+                  >
+                    <div className="p-3 pb-0">
+                      <StoreProductCover product={prod} size="md" />
+                    </div>
+                    <div className="p-5 flex-1 flex flex-col justify-between gap-4">
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-slate-500">
+                          <span className="font-bold uppercase tracking-wider text-[#0A66C2] truncate">
+                            {prod.category}
+                          </span>
+                          {prod.digitalFormat && (
+                            <span className="truncate">{prod.digitalFormat}</span>
+                          )}
+                        </div>
+                        <h3 className="text-base font-extrabold text-slate-900 leading-snug line-clamp-2">
+                          {prod.name}
+                        </h3>
+                        <p className="text-xs text-slate-600 leading-relaxed line-clamp-2">
+                          {prod.subtitle || prod.description}
+                        </p>
+                      </div>
+
+                      <div className="pt-3.5 border-t border-slate-100 flex items-center justify-between gap-3">
+                        <div className="flex items-baseline gap-2 tabular-nums">
+                          <span className="text-lg font-extrabold text-slate-900">
+                            {formatCurrency(prod.sellingPrice, prod.currency)}
+                          </span>
+                          {prod.originalPrice > prod.sellingPrice && (
+                            <span className="text-xs text-slate-400 line-through">
+                              {formatCurrency(prod.originalPrice, prod.currency)}
+                            </span>
+                          )}
+                          {discountPct > 0 && (
+                            <span className="text-[11px] font-bold text-emerald-700">
+                              {Math.round(discountPct)}% OFF
+                            </span>
+                          )}
+                        </div>
+                        <span className="text-xs font-bold text-[#0A66C2] whitespace-nowrap">
+                          View Edition →
+                        </span>
+                      </div>
+                    </div>
+                  </TiltCard3D>
+                </StaggerItem>
+              );
+            })}
+          </StaggerGrid>
+        ) : (
+          <div className="vi-card rounded-2xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="flex items-center gap-3.5">
+              <div className="w-11 h-11 rounded-xl bg-blue-50 border border-blue-200/70 text-[#0A66C2] flex items-center justify-center shrink-0">
+                <ShoppingBag className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-base font-bold text-slate-900">
+                  Explore VirIntern Digital Publications
+                </h3>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  Interview preparation guides, system design playbooks, and verified study kits hosted directly inside VirIntern.
+                </p>
+              </div>
+            </div>
+            {onOpenStore && (
+              <button
+                type="button"
+                onClick={onOpenStore}
+                className="px-5 py-2.5 rounded-xl bg-[#0A66C2] hover:bg-[#004182] text-white text-xs font-bold transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                Open VirIntern Store
+              </button>
+            )}
+          </div>
+        )}
       </section>
 
       {/* BOTTOM CONVERSION BANNER */}

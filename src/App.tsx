@@ -21,25 +21,85 @@ import {
 import { DomainItem, UserProfile } from './types';
 import { dataService } from './services/dataService';
 import { ScrollProgressBar, VIRINTERN_EASE } from './components/MotionPrimitives';
+import {
+  buildOfficialStorePath,
+  parseOfficialRoute,
+  StoreSectionMode,
+} from './utils/storeRouting';
 
 export default function App() {
   const { user, loading, isAdmin, authError, clearAuthError, refreshUser } = useAuth();
-  const initialParams =
-    typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
-  const initialVerifyParam = initialParams?.get('verify');
-  const initialTabParam = initialParams?.get('tab');
-  const [activeTab, setActiveTab] = useState<ActiveTab>(
-    initialVerifyParam || initialTabParam === 'verify'
-      ? 'verify'
-      : initialTabParam === 'store'
-      ? 'store'
-      : 'home'
+  const initialRoute =
+    typeof window !== 'undefined'
+      ? parseOfficialRoute(window.location.pathname, window.location.search)
+      : {
+          tab: 'home' as ActiveTab,
+          storeSection: 'catalog' as StoreSectionMode,
+          productSlug: null,
+          hasPaymentReturn: false,
+          verifyCredentialId: null,
+        };
+
+  const [activeTab, setActiveTab] = useState<ActiveTab>(initialRoute.tab);
+  const [storeInitialSection, setStoreInitialSection] = useState<StoreSectionMode>(
+    initialRoute.storeSection
   );
-  const [storeInitialSection, setStoreInitialSection] = useState<'catalog' | 'my-purchases'>('catalog');
+  const [storeProductSlug, setStoreProductSlug] = useState<string | null>(
+    initialRoute.productSlug
+  );
   const [opportunitiesInitialView, setOpportunitiesInitialView] = useState<'browse' | 'applications'>('browse');
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
   const prevUserUidRef = useRef<string | null>(null);
+
+  const syncOfficialUrl = (
+    tab: ActiveTab,
+    options?: { section?: StoreSectionMode; productSlug?: string | null; replace?: boolean }
+  ) => {
+    if (typeof window === 'undefined') return;
+    const currentParams = new URLSearchParams(window.location.search);
+    if (currentParams.get('payment_status') === 'verify' && tab === 'store') {
+      return;
+    }
+
+    let targetPath = '/';
+    if (tab === 'store') {
+      targetPath = buildOfficialStorePath({
+        section: options?.section ?? 'catalog',
+        productSlug: options?.productSlug ?? null,
+      });
+    } else if (tab === 'domains') {
+      targetPath = '/domains';
+    } else if (tab === 'leaderboard') {
+      targetPath = '/leaderboard';
+    } else if (tab === 'verify') {
+      const verifyId = currentParams.get('verify');
+      targetPath = verifyId ? `/verify?verify=${encodeURIComponent(verifyId)}` : '/verify';
+    }
+
+    const currentFull = `${window.location.pathname}${window.location.search}`;
+    if (currentFull === targetPath) return;
+
+    try {
+      if (options?.replace) {
+        window.history.replaceState({}, document.title, targetPath);
+      } else {
+        window.history.pushState({}, document.title, targetPath);
+      }
+    } catch {}
+  };
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handlePopState = () => {
+      const parsed = parseOfficialRoute(window.location.pathname, window.location.search);
+      setActiveTab(parsed.tab);
+      setStoreInitialSection(parsed.storeSection);
+      setStoreProductSlug(parsed.productSlug);
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
 
   useEffect(() => {
     if (typeof window !== 'undefined') {
@@ -48,33 +108,35 @@ export default function App() {
   }, [activeTab]);
 
   const navigateToDashboardForUser = (targetUser: UserProfile, adminFlag: boolean) => {
+    const parsed =
+      typeof window !== 'undefined'
+        ? parseOfficialRoute(window.location.pathname, window.location.search)
+        : initialRoute;
+
+    if (parsed.tab === 'verify') {
+      setActiveTab('verify');
+      return;
+    }
+
+    if (parsed.tab === 'store' || activeTab === 'store') {
+      setActiveTab('store');
+      if (parsed.hasPaymentReturn) {
+        setStoreInitialSection('my-purchases');
+      }
+      return;
+    }
+
     const params =
       typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
     const requestedTab = params?.get('tab');
-    const verifyParam = params?.get('verify');
-    const hasPaymentReturn = Boolean(
-      params?.get('order_id') && params?.get('payment_status') === 'verify'
-    );
     const destination: ActiveTab =
-      verifyParam || requestedTab === 'verify'
-        ? 'verify'
-        : requestedTab === 'store'
-        ? 'store'
-        : requestedTab === 'career' || hasPaymentReturn
+      requestedTab === 'career' || parsed.hasPaymentReturn
         ? 'career'
         : adminFlag || targetUser.role === 'admin'
         ? 'admin'
         : targetUser.role === 'company'
         ? 'company'
         : 'dashboard';
-    if (destination === 'store' && hasPaymentReturn) {
-      setStoreInitialSection('my-purchases');
-    }
-    console.info('[AUTH] Dashboard navigation started', {
-      uid: targetUser.uid,
-      destination,
-      role: targetUser.role,
-    });
     setActiveTab(destination);
   };
 
@@ -84,11 +146,13 @@ export default function App() {
       const justSignedIn = prevUserUidRef.current !== user.uid;
       prevUserUidRef.current = user.uid;
 
-      if (justSignedIn || activeTab === 'home') {
-        if (justSignedIn) setAuthModalOpen(false);
-        if (activeTab !== 'verify') {
+      if (justSignedIn) {
+        setAuthModalOpen(false);
+        if (activeTab !== 'verify' && activeTab !== 'store') {
           navigateToDashboardForUser(user, isAdmin);
         }
+      } else if (activeTab === 'home') {
+        navigateToDashboardForUser(user, isAdmin);
       } else if (activeTab === 'admin' && !isAdmin) {
         setActiveTab(user.role === 'company' ? 'company' : 'dashboard');
       }
@@ -103,6 +167,7 @@ export default function App() {
         activeTab === 'opportunities'
       ) {
         setActiveTab('home');
+        syncOfficialUrl('home', { replace: true });
       }
     }
   }, [user, isAdmin, loading, activeTab]);
@@ -110,6 +175,28 @@ export default function App() {
   const openAuth = (mode: 'login' | 'register' = 'login') => {
     setAuthMode(mode);
     setAuthModalOpen(true);
+  };
+
+  const openStoreRoute = (options?: {
+    section?: StoreSectionMode;
+    productSlug?: string | null;
+  }) => {
+    const nextSection = options?.section ?? 'catalog';
+    const nextSlug = options?.productSlug ?? null;
+    setStoreInitialSection(nextSection);
+    setStoreProductSlug(nextSlug);
+    setActiveTab('store');
+    syncOfficialUrl('store', { section: nextSection, productSlug: nextSlug });
+  };
+
+  const handleSelectTab = (tab: ActiveTab) => {
+    if (tab === 'store') {
+      openStoreRoute({ section: 'catalog', productSlug: null });
+      return;
+    }
+    setStoreProductSlug(null);
+    setActiveTab(tab);
+    syncOfficialUrl(tab);
   };
 
   const handleAuthSuccess = (profile?: UserProfile) => {
@@ -125,12 +212,12 @@ export default function App() {
       return;
     }
     if (!user.agreementAccepted) {
-      setActiveTab('dashboard');
+      handleSelectTab('dashboard');
       return;
     }
     await dataService.startInternship(user, domain);
     await refreshUser();
-    setActiveTab('dashboard');
+    handleSelectTab('dashboard');
   };
 
   return (
@@ -138,14 +225,8 @@ export default function App() {
       <ScrollProgressBar />
       <Navbar
         activeTab={activeTab}
-        onSelectTab={(tab) => {
-          if (tab === 'store') setStoreInitialSection('catalog');
-          setActiveTab(tab);
-        }}
-        onOpenStorePurchases={() => {
-          setStoreInitialSection('my-purchases');
-          setActiveTab('store');
-        }}
+        onSelectTab={handleSelectTab}
+        onOpenStorePurchases={() => openStoreRoute({ section: 'my-purchases', productSlug: null })}
         onOpenAuth={openAuth}
       />
 
@@ -183,8 +264,12 @@ export default function App() {
               {activeTab === 'home' && (
                 <LandingView
                   onOpenAuth={openAuth}
-                  onExploreDomains={() => setActiveTab('domains')}
-                  onVerifyId={() => setActiveTab('verify')}
+                  onExploreDomains={() => handleSelectTab('domains')}
+                  onVerifyId={() => handleSelectTab('verify')}
+                  onOpenStore={() => openStoreRoute({ section: 'catalog', productSlug: null })}
+                  onOpenStoreProduct={(productSlug) =>
+                    openStoreRoute({ section: 'catalog', productSlug })
+                  }
                 />
               )}
               {activeTab === 'domains' && (
@@ -194,15 +279,12 @@ export default function App() {
               {activeTab === 'verify' && <CertificateVerifyView />}
               {activeTab === 'dashboard' && user && (
                 <StudentDashboard
-                  onNavigateDomains={() => setActiveTab('domains')}
-                  onNavigateCareer={() => setActiveTab('career')}
-                  onNavigateStore={() => {
-                    setStoreInitialSection('catalog');
-                    setActiveTab('store');
-                  }}
+                  onNavigateDomains={() => handleSelectTab('domains')}
+                  onNavigateCareer={() => handleSelectTab('career')}
+                  onNavigateStore={() => openStoreRoute({ section: 'catalog', productSlug: null })}
                   onNavigateOpportunities={(view = 'browse') => {
                     setOpportunitiesInitialView(view);
-                    setActiveTab('opportunities');
+                    handleSelectTab('opportunities');
                   }}
                 />
               )}
@@ -210,6 +292,21 @@ export default function App() {
               {activeTab === 'store' && (
                 <VirInternStoreView
                   initialSection={storeInitialSection}
+                  requestedProductSlug={storeProductSlug}
+                  onProductRouteChange={(slug) => {
+                    setStoreProductSlug(slug);
+                    if (slug) {
+                      setStoreInitialSection('catalog');
+                      syncOfficialUrl('store', { section: 'catalog', productSlug: slug });
+                    } else {
+                      syncOfficialUrl('store', { section: storeInitialSection, productSlug: null });
+                    }
+                  }}
+                  onSectionRouteChange={(section) => {
+                    setStoreInitialSection(section);
+                    setStoreProductSlug(null);
+                    syncOfficialUrl('store', { section, productSlug: null });
+                  }}
                   onOpenAuth={openAuth}
                 />
               )}
@@ -237,31 +334,28 @@ export default function App() {
           <div className="flex items-center gap-5 font-medium">
             <button
               type="button"
-              onClick={() => setActiveTab('domains')}
+              onClick={() => handleSelectTab('domains')}
               className="hover:text-[#0A66C2] transition-colors cursor-pointer whitespace-nowrap"
             >
               Tracks
             </button>
             <button
               type="button"
-              onClick={() => setActiveTab('leaderboard')}
+              onClick={() => handleSelectTab('leaderboard')}
               className="hover:text-[#0A66C2] transition-colors cursor-pointer whitespace-nowrap"
             >
               Leaderboard
             </button>
             <button
               type="button"
-              onClick={() => {
-                setStoreInitialSection('catalog');
-                setActiveTab('store');
-              }}
+              onClick={() => openStoreRoute({ section: 'catalog', productSlug: null })}
               className="hover:text-[#0A66C2] transition-colors cursor-pointer whitespace-nowrap"
             >
               VirIntern Store
             </button>
             <button
               type="button"
-              onClick={() => setActiveTab('verify')}
+              onClick={() => handleSelectTab('verify')}
               className="hover:text-[#0A66C2] transition-colors cursor-pointer whitespace-nowrap"
             >
               Verify Certificate

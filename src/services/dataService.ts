@@ -70,6 +70,7 @@ import {
   parseGoogleDriveProductUrl,
   sanitizeProductSlug,
 } from '../utils/googleDriveUtils';
+import { findStoreProductBySlugOrId } from '../utils/storeRouting';
 import {
   buildDeterministicApplicationId,
   normalizeAndValidateExternalUrl,
@@ -8206,6 +8207,7 @@ class DataService {
       }).catch(() => {});
     });
 
+    let reconciledEmptySnapshot = false;
     const adminCaller = checkIsAdmin();
     const unsubFs = this.subscribeSharedFirestore(
       adminCaller ? 'paid_products_all' : 'paid_products_public',
@@ -8222,13 +8224,17 @@ class DataService {
         const fsItems: PaidProduct[] = [];
         snap.forEach((d: any) => fsItems.push(normalizeProductVisibilityFlags(d.data() as PaidProduct)));
         if (fsItems.length === 0 && !adminCaller) {
-          const existingNonPublic = this.getLocal<PaidProduct[]>('paid_products', []).filter(
-            (p) => !isProductAvailableForPurchase(p) && !p.isDeleted
-          );
-          this.setLocal('paid_products', existingNonPublic);
-          callback(filterList(existingNonPublic));
+          if (!reconciledEmptySnapshot) {
+            reconciledEmptySnapshot = true;
+            this.getPaidProducts(includeAll)
+              .then((list) => {
+                if (!disposed) callback(list);
+              })
+              .catch(() => {});
+          }
           return;
         }
+        reconciledEmptySnapshot = false;
         const existing = this.getLocal<PaidProduct[]>('paid_products', []);
         const map = new Map<string, PaidProduct>();
         if (adminCaller) {
@@ -8263,6 +8269,31 @@ class DataService {
     };
   }
 
+  public async getPaidProductBySlugOrId(slugOrId: string): Promise<PaidProduct | null> {
+    const cleanTarget = String(slugOrId || '').trim();
+    if (!cleanTarget) return null;
+
+    try {
+      const headers = await this.getAuthHeaders();
+      const res = await fetch(`/api/paid-products/${encodeURIComponent(cleanTarget)}`, {
+        headers,
+        cache: 'no-store',
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.product) {
+          const normalized = normalizeProductVisibilityFlags(data.product as PaidProduct);
+          if (!normalized.isDeleted && isProductAvailableForPurchase(normalized)) {
+            return normalized;
+          }
+        }
+      }
+    } catch {}
+
+    const allPublic = await this.getPaidProducts(false).catch(() => []);
+    return findStoreProductBySlugOrId(allPublic, cleanTarget);
+  }
+
   public async savePaidProduct(product: PaidProduct): Promise<PaidProduct> {
     const errMsg = validateProductDraft(product);
     if (errMsg) throw new Error(errMsg);
@@ -8287,6 +8318,14 @@ class DataService {
     }
     const cleanId = (product.id.trim().replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase() || `prod-${Date.now()}`).slice(0, 128);
     const resolvedSlug = (sanitizeProductSlug(product.slug, product.name) || cleanId).slice(0, 128);
+
+    const existingList = this.getLocal<PaidProduct[]>('paid_products', [this.getDefaultSeedProduct()]);
+    const existingIdx = existingList.findIndex((p) => p.id === cleanId);
+    const resolvedDisplayOrder = Number.isFinite(Number(product.displayOrder))
+      ? Math.max(0, Math.round(Number(product.displayOrder)))
+      : existingIdx >= 0
+      ? existingList[existingIdx].displayOrder ?? existingIdx + 1
+      : existingList.length + 1;
 
     const normalized: PaidProduct = {
       ...product,
@@ -8332,13 +8371,11 @@ class DataService {
       digitalFormat: product.digitalFormat?.trim() || undefined,
       accessDuration: (product.accessDuration || 'Lifetime').trim(),
       currency: (product.currency || 'INR').toUpperCase().trim(),
+      displayOrder: resolvedDisplayOrder,
       isDeleted: Boolean(product.isDeleted),
       createdAt: product.createdAt || now,
       updatedAt: now,
     };
-
-    const existingList = this.getLocal<PaidProduct[]>('paid_products', [this.getDefaultSeedProduct()]);
-    const existingIdx = existingList.findIndex((p) => p.id === normalized.id);
 
     let firestoreSaved = false;
     let serverSaved = false;
@@ -8633,9 +8670,10 @@ class DataService {
 
   public async validateCoupon(product: PaidProduct, couponCode: string): Promise<CouponValidationResult> {
     try {
+      const headers = await this.getAuthHeaders();
       const res = await fetch('/api/offers/validate', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({ productId: product.id, couponCode }),
       });
       if (res.ok) {

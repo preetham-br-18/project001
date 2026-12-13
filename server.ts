@@ -55,6 +55,13 @@ import {
   resolveProductBooleanFlags,
   validateProductCoverImageUrl,
 } from './src/utils/pricingUtils.ts';
+import {
+  type FirestoreRestDocument,
+  normalizeOfferFromFirestoreDoc,
+  normalizePaidProductFromFirestoreDoc,
+  normalizePurchaseFromFirestoreDoc,
+} from './src/utils/firestoreRest.ts';
+import { findStoreProductBySlugOrId } from './src/utils/storeRouting.ts';
 
 dotenv.config();
 
@@ -878,6 +885,333 @@ async function isServerAuthorizedAdminForRequest(
   } catch {
     return false;
   }
+}
+
+const FIRESTORE_PROJECT_ID =
+  (process.env.VITE_FIREBASE_PROJECT_ID || 'virintern-a327c').trim() || 'virintern-a327c';
+const FIRESTORE_DATABASE_ID =
+  (process.env.VITE_FIREBASE_DATABASE_ID || '(default)').trim() || '(default)';
+
+function extractBearerToken(req: express.Request): string | null {
+  const authHeader = req.headers.authorization || '';
+  if (!authHeader.startsWith('Bearer ')) return null;
+  const token = authHeader.slice(7).trim();
+  return token || null;
+}
+
+let cachedServiceAccountToken: { token: string; expiresAt: number } | null = null;
+
+function base64UrlEncode(input: string | Buffer): string {
+  return Buffer.from(input)
+    .toString('base64')
+    .replace(/=/g, '')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_');
+}
+
+async function getOptionalServiceAccountAccessToken(): Promise<string | null> {
+  if (cachedServiceAccountToken && cachedServiceAccountToken.expiresAt > Date.now() + 60_000) {
+    return cachedServiceAccountToken.token;
+  }
+  const rawJson =
+    process.env.FIREBASE_SERVICE_ACCOUNT_JSON || process.env.GOOGLE_SERVICE_ACCOUNT_JSON || '';
+  if (!rawJson.trim().startsWith('{')) return null;
+
+  try {
+    const parsed = JSON.parse(rawJson) as {
+      client_email?: string;
+      private_key?: string;
+      token_uri?: string;
+    };
+    if (!parsed.client_email || !parsed.private_key) return null;
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const header = base64UrlEncode(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+    const payload = base64UrlEncode(
+      JSON.stringify({
+        iss: parsed.client_email,
+        scope: 'https://www.googleapis.com/auth/datastore',
+        aud: parsed.token_uri || 'https://oauth2.googleapis.com/token',
+        exp: nowSec + 3600,
+        iat: nowSec,
+      })
+    );
+    const signingInput = `${header}.${payload}`;
+    const signer = crypto.createSign('RSA-SHA256');
+    signer.update(signingInput);
+    const signature = base64UrlEncode(signer.sign(parsed.private_key));
+    const assertion = `${signingInput}.${signature}`;
+
+    const tokenRes = await fetch(parsed.token_uri || 'https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+        assertion,
+      }).toString(),
+    });
+    if (!tokenRes.ok) return null;
+    const tokenData: any = await tokenRes.json().catch(() => ({}));
+    if (!tokenData?.access_token) return null;
+
+    const expiresInSec = Number(tokenData.expires_in || 3600);
+    cachedServiceAccountToken = {
+      token: String(tokenData.access_token),
+      expiresAt: Date.now() + Math.max(60, expiresInSec) * 1000,
+    };
+    return cachedServiceAccountToken.token;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveFirestoreRestAuth(
+  req?: express.Request
+): Promise<{ token: string; isServiceAccount: boolean } | null> {
+  const userToken = req ? extractBearerToken(req) : null;
+  if (userToken) {
+    return { token: userToken, isServiceAccount: false };
+  }
+  const saToken = await getOptionalServiceAccountAccessToken();
+  if (saToken) {
+    return { token: saToken, isServiceAccount: true };
+  }
+  return null;
+}
+
+function getFirestoreDocumentsBaseUrl(): string {
+  return `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+    FIRESTORE_PROJECT_ID
+  )}/databases/${encodeURIComponent(FIRESTORE_DATABASE_ID)}/documents`;
+}
+
+function parseTimestampMs(iso?: string): number {
+  const ts = Date.parse(iso || '');
+  return Number.isFinite(ts) ? ts : 0;
+}
+
+function mergePaidProductsIntoStore(items: ServerPaidProduct[]): boolean {
+  let changed = false;
+  for (const rawItem of items) {
+    if (!rawItem?.id) continue;
+    const existing = paidProductsStore.get(rawItem.id);
+    if (!existing || parseTimestampMs(rawItem.updatedAt) >= parseTimestampMs(existing.updatedAt)) {
+      paidProductsStore.set(rawItem.id, rawItem);
+      changed = true;
+    }
+  }
+  if (changed) {
+    saveJsonFile('paid_products.json', Object.fromEntries(paidProductsStore));
+  }
+  return changed;
+}
+
+async function runFirestoreStructuredQuery(
+  authToken: string,
+  structuredQuery: Record<string, any>
+): Promise<FirestoreRestDocument[]> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4500);
+  try {
+    const resp = await fetch(`${getFirestoreDocumentsBaseUrl()}:runQuery`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${authToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ structuredQuery }),
+      signal: controller.signal,
+    });
+    if (!resp.ok) return [];
+    const rows: any = await resp.json().catch(() => []);
+    if (!Array.isArray(rows)) return [];
+    return rows.map((row) => row?.document).filter(Boolean) as FirestoreRestDocument[];
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function syncPaidProductsFromFirestoreRest(
+  authToken: string,
+  allowUnfiltered: boolean
+): Promise<boolean> {
+  const structuredQuery = allowUnfiltered
+    ? { from: [{ collectionId: 'paidProducts' }], limit: 250 }
+    : {
+        from: [{ collectionId: 'paidProducts' }],
+        where: {
+          compositeFilter: {
+            op: 'AND',
+            filters: [
+              {
+                fieldFilter: {
+                  field: { fieldPath: 'isActive' },
+                  op: 'EQUAL',
+                  value: { booleanValue: true },
+                },
+              },
+              {
+                fieldFilter: {
+                  field: { fieldPath: 'isVisible' },
+                  op: 'EQUAL',
+                  value: { booleanValue: true },
+                },
+              },
+            ],
+          },
+        },
+        limit: 250,
+      };
+  const docs = await runFirestoreStructuredQuery(authToken, structuredQuery);
+  if (docs.length === 0) return false;
+  const parsed = docs
+    .map((d) => normalizePaidProductFromFirestoreDoc(d) as ServerPaidProduct | null)
+    .filter((p): p is ServerPaidProduct => Boolean(p));
+  return mergePaidProductsIntoStore(parsed);
+}
+
+async function fetchSingleFirestorePaidProduct(
+  slugOrId: string,
+  authToken: string,
+  allowUnfiltered: boolean
+): Promise<ServerPaidProduct | null> {
+  const cleanKey = String(slugOrId || '').trim();
+  if (!cleanKey) return null;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3500);
+  try {
+    if (/^[a-zA-Z0-9_-]{1,128}$/.test(cleanKey)) {
+      const resp = await fetch(
+        `${getFirestoreDocumentsBaseUrl()}/paidProducts/${encodeURIComponent(cleanKey)}`,
+        {
+          headers: { Authorization: `Bearer ${authToken}` },
+          signal: controller.signal,
+        }
+      );
+      if (resp.ok) {
+        const docData = (await resp.json().catch(() => null)) as FirestoreRestDocument | null;
+        if (docData) {
+          const product = normalizePaidProductFromFirestoreDoc(docData) as ServerPaidProduct | null;
+          if (product) {
+            mergePaidProductsIntoStore([product]);
+            return product;
+          }
+        }
+      }
+    }
+  } catch {
+    // Fallback to structured query sync below
+  } finally {
+    clearTimeout(timer);
+  }
+
+  await syncPaidProductsFromFirestoreRest(authToken, allowUnfiltered);
+  return findStoreProductBySlugOrId(
+    Array.from(paidProductsStore.values()) as any[],
+    cleanKey
+  ) as ServerPaidProduct | null;
+}
+
+async function syncOffersFromFirestoreRest(
+  authToken: string,
+  allowUnfiltered: boolean
+): Promise<boolean> {
+  const structuredQuery = allowUnfiltered
+    ? { from: [{ collectionId: 'offers' }], limit: 250 }
+    : {
+        from: [{ collectionId: 'offers' }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath: 'isActive' },
+            op: 'EQUAL',
+            value: { booleanValue: true },
+          },
+        },
+        limit: 250,
+      };
+  const docs = await runFirestoreStructuredQuery(authToken, structuredQuery);
+  if (docs.length === 0) return false;
+  let changed = false;
+  for (const doc of docs) {
+    const offer = normalizeOfferFromFirestoreDoc(doc) as ServerOfferCoupon | null;
+    if (!offer?.id) continue;
+    const existing = offersStore.get(offer.id);
+    if (!existing || parseTimestampMs(offer.updatedAt) >= parseTimestampMs(existing.updatedAt)) {
+      offersStore.set(offer.id, offer);
+      changed = true;
+    }
+  }
+  if (changed) {
+    saveJsonFile('offers.json', Object.fromEntries(offersStore));
+  }
+  return changed;
+}
+
+async function fetchFirestorePurchaseToStore(
+  params: { purchaseId?: string; orderId?: string },
+  authToken: string,
+  allowUnfiltered: boolean
+): Promise<ServerPurchaseRecord | null> {
+  const purchaseId = String(params.purchaseId || '').trim();
+  const orderId = String(params.orderId || '').trim();
+
+  if (purchaseId && /^[a-zA-Z0-9_-]{1,128}$/.test(purchaseId)) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3500);
+    try {
+      const resp = await fetch(
+        `${getFirestoreDocumentsBaseUrl()}/purchases/${encodeURIComponent(purchaseId)}`,
+        {
+          headers: { Authorization: `Bearer ${authToken}` },
+          signal: controller.signal,
+        }
+      );
+      if (resp.ok) {
+        const docData = (await resp.json().catch(() => null)) as FirestoreRestDocument | null;
+        if (docData) {
+          const parsed = normalizePurchaseFromFirestoreDoc(docData) as ServerPurchaseRecord | null;
+          if (parsed) {
+            const existing = purchasesStore.get(parsed.id);
+            if (!existing || parseTimestampMs(parsed.updatedAt) >= parseTimestampMs(existing.updatedAt)) {
+              purchasesStore.set(parsed.id, parsed);
+              saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
+            }
+            return purchasesStore.get(parsed.id) || parsed;
+          }
+        }
+      }
+    } catch {
+      // ignore
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  if (orderId && allowUnfiltered) {
+    const docs = await runFirestoreStructuredQuery(authToken, {
+      from: [{ collectionId: 'purchases' }],
+      where: {
+        fieldFilter: {
+          field: { fieldPath: 'orderId' },
+          op: 'EQUAL',
+          value: { stringValue: orderId },
+        },
+      },
+      limit: 5,
+    });
+    for (const doc of docs) {
+      const parsed = normalizePurchaseFromFirestoreDoc(doc) as ServerPurchaseRecord | null;
+      if (parsed) {
+        purchasesStore.set(parsed.id, parsed);
+        saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
+        return parsed;
+      }
+    }
+  }
+  return null;
 }
 
 function roundMoneyServer(val: number): number {
@@ -4761,10 +5095,16 @@ app.get('/api/payments/gateway-status', (_req, res) => {
 app.get('/api/paid-products', async (req, res) => {
   try {
     const includeAll = req.query.includeAll === 'true';
-    let isAdminCaller = false;
-    if (includeAll) {
-      const authUser = await verifyFirebaseAuthRequest(req);
-      isAdminCaller = await isServerAuthorizedAdminForRequest(req, authUser);
+    const authUser = await verifyFirebaseAuthRequest(req);
+    const isAdminCaller = Boolean(
+      includeAll && authUser && (await isServerAuthorizedAdminForRequest(req, authUser))
+    );
+    const fsAuth = await resolveFirestoreRestAuth(req);
+    if (fsAuth) {
+      await syncPaidProductsFromFirestoreRest(
+        fsAuth.token,
+        fsAuth.isServiceAccount || isAdminCaller
+      );
     }
     let list = Array.from(paidProductsStore.values())
       .filter((p) => !p.isDeleted)
@@ -4776,6 +5116,48 @@ app.get('/api/paid-products', async (req, res) => {
     return res.json({
       success: true,
       products: list.map((p) => sanitizeProductForCaller(p, isAdminCaller)),
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/paid-products/:slugOrId', async (req, res) => {
+  try {
+    const slugOrId = String(req.params.slugOrId || '').trim();
+    if (!slugOrId) {
+      return res.status(400).json({ error: 'Product slug or ID is required.' });
+    }
+    const authUser = await verifyFirebaseAuthRequest(req);
+    const isAdminCaller = Boolean(
+      authUser && (await isServerAuthorizedAdminForRequest(req, authUser))
+    );
+    let product = findStoreProductBySlugOrId(
+      Array.from(paidProductsStore.values()).filter((p) => !p.isDeleted) as any[],
+      slugOrId
+    ) as ServerPaidProduct | null;
+
+    if (!product) {
+      const fsAuth = await resolveFirestoreRestAuth(req);
+      if (fsAuth) {
+        product = await fetchSingleFirestorePaidProduct(
+          slugOrId,
+          fsAuth.token,
+          fsAuth.isServiceAccount || isAdminCaller
+        );
+      }
+    }
+
+    if (!product || product.isDeleted) {
+      return res.status(404).json({ error: 'Digital product not found.' });
+    }
+    if (!isAdminCaller && !isProductActiveForPurchaseServer(product)) {
+      return res.status(404).json({ error: 'Digital product is not currently available.' });
+    }
+    const enriched = enrichProductWithReviewStats(product);
+    return res.json({
+      success: true,
+      product: sanitizeProductForCaller(enriched, isAdminCaller),
     });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
@@ -4961,7 +5343,14 @@ app.delete('/api/paid-products/:id', async (req, res) => {
       return res.status(403).json({ error: 'Authorized administrator access required.' });
     }
     const id = String(req.params.id);
-    const existing = paidProductsStore.get(id);
+    let existing = paidProductsStore.get(id);
+    if (!existing) {
+      const fsAuth = await resolveFirestoreRestAuth(req);
+      if (fsAuth) {
+        existing =
+          (await fetchSingleFirestorePaidProduct(id, fsAuth.token, true)) || undefined;
+      }
+    }
     if (!existing) return res.status(404).json({ error: 'Product not found' });
     const now = new Date().toISOString();
     existing.isDeleted = true;
@@ -5079,8 +5468,29 @@ app.get('/api/store/purchases/:purchaseId/access', async (req, res) => {
       return res.status(401).json({ error: 'Authentication required to access purchased digital content.' });
     }
     const purchaseId = String(req.params.purchaseId || '').trim();
-    const purchase = purchasesStore.get(purchaseId);
-    const isAdminCaller = isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified);
+    const isAdminCaller = await isServerAuthorizedAdminForRequest(req, authUser);
+    let purchase = purchasesStore.get(purchaseId);
+    if (!purchase) {
+      const fsAuth = await resolveFirestoreRestAuth(req);
+      if (fsAuth) {
+        purchase =
+          (await fetchFirestorePurchaseToStore(
+            { purchaseId },
+            fsAuth.token,
+            fsAuth.isServiceAccount || isAdminCaller
+          )) || undefined;
+      }
+    }
+    if (purchase && !paidProductsStore.has(purchase.productId)) {
+      const fsAuth = await resolveFirestoreRestAuth(req);
+      if (fsAuth) {
+        await fetchSingleFirestorePaidProduct(
+          purchase.productId,
+          fsAuth.token,
+          fsAuth.isServiceAccount || isAdminCaller
+        );
+      }
+    }
     const check = canUserAccessPurchaseDeliverable(purchase, authUser.uid, isAdminCaller);
     if (!check.allowed || !purchase) {
       return res.status(purchase ? 403 : 404).json({ error: check.reason || 'Access denied.' });
@@ -5140,14 +5550,36 @@ app.get('/api/store/purchases/:purchaseId/download', async (req, res) => {
       return res.status(401).json({ error: 'Sign in required to download purchased digital files.' });
     }
     const purchaseId = String(req.params.purchaseId || '').trim();
-    const purchase = purchasesStore.get(purchaseId);
-    const isAdminCaller = isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified);
+    const isAdminCaller = await isServerAuthorizedAdminForRequest(req, authUser);
+    let purchase = purchasesStore.get(purchaseId);
+    if (!purchase) {
+      const fsAuth = await resolveFirestoreRestAuth(req);
+      if (fsAuth) {
+        purchase =
+          (await fetchFirestorePurchaseToStore(
+            { purchaseId },
+            fsAuth.token,
+            fsAuth.isServiceAccount || isAdminCaller
+          )) || undefined;
+      }
+    }
     const check = canUserAccessPurchaseDeliverable(purchase, authUser.uid, isAdminCaller);
     if (!check.allowed || !purchase) {
       return res.status(purchase ? 403 : 404).json({ error: check.reason || 'Unauthorized download.' });
     }
 
-    const product = paidProductsStore.get(purchase.productId);
+    let product = paidProductsStore.get(purchase.productId);
+    if (!product) {
+      const fsAuth = await resolveFirestoreRestAuth(req);
+      if (fsAuth) {
+        product =
+          (await fetchSingleFirestorePaidProduct(
+            purchase.productId,
+            fsAuth.token,
+            fsAuth.isServiceAccount || isAdminCaller
+          )) || undefined;
+      }
+    }
     const fileId = product?.digitalFileId || purchase.digitalFileIdSnapshot;
     const fileMeta = fileId && isValidAssetId(fileId) ? storeAssetsStore.get(fileId) : undefined;
 
@@ -5236,7 +5668,15 @@ app.post('/api/store/products/:productId/reviews', async (req, res) => {
       return res.status(401).json({ error: 'Authentication required to submit a verified review.' });
     }
     const productId = String(req.params.productId || '').trim();
-    const product = paidProductsStore.get(productId);
+    let product = paidProductsStore.get(productId);
+    if (!product) {
+      const fsAuth = await resolveFirestoreRestAuth(req);
+      if (fsAuth) {
+        product =
+          (await fetchSingleFirestorePaidProduct(productId, fsAuth.token, fsAuth.isServiceAccount)) ||
+          undefined;
+      }
+    }
     if (!product) {
       return res.status(404).json({ error: 'Product not found.' });
     }
@@ -5298,10 +5738,13 @@ app.post('/api/store/products/:productId/reviews', async (req, res) => {
 app.get('/api/offers', async (req, res) => {
   try {
     const includeAll = req.query.includeAll === 'true';
-    let isAdminCaller = false;
-    if (includeAll) {
-      const authUser = await verifyFirebaseAuthRequest(req);
-      isAdminCaller = Boolean(authUser && isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified));
+    const authUser = await verifyFirebaseAuthRequest(req);
+    const isAdminCaller = Boolean(
+      includeAll && authUser && (await isServerAuthorizedAdminForRequest(req, authUser))
+    );
+    const fsAuth = await resolveFirestoreRestAuth(req);
+    if (fsAuth) {
+      await syncOffersFromFirestoreRest(fsAuth.token, fsAuth.isServiceAccount || isAdminCaller);
     }
     let list = Array.from(offersStore.values()).filter((o) => !o.isDeleted);
     if (!isAdminCaller) {
@@ -5325,7 +5768,7 @@ app.get('/api/offers', async (req, res) => {
 app.post('/api/offers', async (req, res) => {
   try {
     const authUser = await verifyFirebaseAuthRequest(req);
-    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
+    if (!authUser || !(await isServerAuthorizedAdminForRequest(req, authUser))) {
       return res.status(403).json({ error: 'Authorized administrator access required.' });
     }
     const data = req.body as Partial<ServerOfferCoupon>;
@@ -5379,7 +5822,7 @@ app.post('/api/offers', async (req, res) => {
 app.delete('/api/offers/:id', async (req, res) => {
   try {
     const authUser = await verifyFirebaseAuthRequest(req);
-    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
+    if (!authUser || !(await isServerAuthorizedAdminForRequest(req, authUser))) {
       return res.status(403).json({ error: 'Authorized administrator access required.' });
     }
     const id = String(req.params.id);
@@ -5397,10 +5840,23 @@ app.delete('/api/offers/:id', async (req, res) => {
   }
 });
 
-app.post('/api/offers/validate', (req, res) => {
+app.post('/api/offers/validate', async (req, res) => {
   try {
     const { productId, couponCode } = req.body || {};
-    const product = paidProductsStore.get(String(productId || ''));
+    const requestedProductKey = String(productId || '').trim();
+    const fsAuth = await resolveFirestoreRestAuth(req);
+    let product = paidProductsStore.get(requestedProductKey);
+    if (!product && fsAuth && requestedProductKey) {
+      product =
+        (await fetchSingleFirestorePaidProduct(
+          requestedProductKey,
+          fsAuth.token,
+          fsAuth.isServiceAccount
+        )) || undefined;
+    }
+    if (fsAuth && couponCode) {
+      await syncOffersFromFirestoreRest(fsAuth.token, fsAuth.isServiceAccount);
+    }
     if (!product) {
       return res.status(404).json({ valid: false, reason: 'Selected product was not found.' });
     }
@@ -5417,7 +5873,7 @@ app.get('/api/purchases', async (req, res) => {
     if (!authUser) {
       return res.status(401).json({ error: 'Authentication required to view purchases.' });
     }
-    const isAdminCaller = isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified);
+    const isAdminCaller = await isServerAuthorizedAdminForRequest(req, authUser);
     let list = Array.from(purchasesStore.values());
     if (!isAdminCaller || req.query.scope !== 'all') {
       list = list.filter((p) => p.userId === authUser.uid);
@@ -5433,9 +5889,23 @@ app.post('/api/payments/cashfree/create-order', async (req, res) => {
   try {
     const authUser = await verifyFirebaseAuthRequest(req);
     const { productId, couponCode, userName, customerEmail, customerPhone, returnTab } = req.body || {};
-    const product = paidProductsStore.get(String(productId || ''));
+    const requestedProductKey = String(productId || '').trim();
+    const fsAuth = await resolveFirestoreRestAuth(req);
+    let product = paidProductsStore.get(requestedProductKey);
+    if (!product && fsAuth && requestedProductKey) {
+      const isAdminCaller = await isServerAuthorizedAdminForRequest(req, authUser);
+      product =
+        (await fetchSingleFirestorePaidProduct(
+          requestedProductKey,
+          fsAuth.token,
+          fsAuth.isServiceAccount || isAdminCaller
+        )) || undefined;
+    }
     if (!product) {
       return res.status(404).json({ error: 'Selected paid product was not found.' });
+    }
+    if (fsAuth && couponCode) {
+      await syncOffersFromFirestoreRest(fsAuth.token, fsAuth.isServiceAccount);
     }
     if (!isProductActiveForPurchaseServer(product)) {
       return res.status(400).json({ error: 'This offering is inactive, unpublished, or its promotional window has expired.' });
@@ -5655,18 +6125,26 @@ app.post('/api/payments/cashfree/verify', async (req, res) => {
     const { purchaseId, orderId, customerEmail } = req.body || {};
     const cleanEmail = String(customerEmail || '').trim().toLowerCase();
 
+    const isAdminCaller = await isServerAuthorizedAdminForRequest(req, authUser);
     let purchase = purchaseId ? purchasesStore.get(String(purchaseId)) : undefined;
     if (!purchase && orderId) {
       purchase = Array.from(purchasesStore.values()).find((p) => p.orderId === String(orderId));
+    }
+    if (!purchase) {
+      const fsAuth = await resolveFirestoreRestAuth(req);
+      if (fsAuth) {
+        purchase =
+          (await fetchFirestorePurchaseToStore(
+            { purchaseId: purchaseId ? String(purchaseId) : undefined, orderId: orderId ? String(orderId) : undefined },
+            fsAuth.token,
+            fsAuth.isServiceAccount || isAdminCaller
+          )) || undefined;
+      }
     }
 
     if (!purchase) {
       return res.status(404).json({ error: 'Matching purchase order not found.' });
     }
-
-    const isAdminCaller = Boolean(
-      authUser && isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)
-    );
     const matchesAuthOwner = Boolean(
       authUser &&
         (purchase.userId === authUser.uid ||
@@ -5935,12 +6413,19 @@ app.post('/api/payments/cashfree/webhook', async (req, res) => {
 app.post('/api/admin/purchases/:id/access', async (req, res) => {
   try {
     const authUser = await verifyFirebaseAuthRequest(req);
-    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
+    if (!authUser || !(await isServerAuthorizedAdminForRequest(req, authUser))) {
       return res.status(403).json({ error: 'Authorized administrator access required.' });
     }
     const id = String(req.params.id);
     const { action, reason } = req.body || {};
-    const purchase = purchasesStore.get(id);
+    let purchase = purchasesStore.get(id);
+    if (!purchase) {
+      const fsAuth = await resolveFirestoreRestAuth(req);
+      if (fsAuth) {
+        purchase =
+          (await fetchFirestorePurchaseToStore({ purchaseId: id }, fsAuth.token, true)) || undefined;
+      }
+    }
     if (!purchase) return res.status(404).json({ error: 'Purchase record not found.' });
     const now = new Date().toISOString();
     if (action === 'grant') {
@@ -6007,11 +6492,20 @@ app.post('/api/admin/purchases/:id/access', async (req, res) => {
 app.post('/api/admin/purchases/grant-direct', async (req, res) => {
   try {
     const authUser = await verifyFirebaseAuthRequest(req);
-    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
+    if (!authUser || !(await isServerAuthorizedAdminForRequest(req, authUser))) {
       return res.status(403).json({ error: 'Authorized administrator access required.' });
     }
     const { userId, userName, userEmail, productId, reason, amountPaid } = req.body || {};
-    const product = paidProductsStore.get(String(productId || ''));
+    const requestedProductKey = String(productId || '').trim();
+    let product = paidProductsStore.get(requestedProductKey);
+    if (!product && requestedProductKey) {
+      const fsAuth = await resolveFirestoreRestAuth(req);
+      if (fsAuth) {
+        product =
+          (await fetchSingleFirestorePaidProduct(requestedProductKey, fsAuth.token, true)) ||
+          undefined;
+      }
+    }
     if (!userId || !product) {
       return res.status(400).json({ error: 'Valid userId and productId are required.' });
     }

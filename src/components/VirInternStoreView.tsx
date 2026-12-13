@@ -51,6 +51,10 @@ import {
   extractGoogleDriveFileId,
   isValidCustomerEmail,
 } from '../utils/googleDriveUtils';
+import {
+  findStoreProductBySlugOrId,
+  resolveStoreProductSlug,
+} from '../utils/storeRouting';
 
 function resolvePurchaseDriveUrl(purchase: PurchaseRecord): string | null {
   if (purchase.status !== 'successful' || purchase.accessStatus !== 'granted') return null;
@@ -139,12 +143,18 @@ interface StorePaymentBanner {
 }
 
 interface VirInternStoreViewProps {
-  initialSection?: 'catalog' | 'my-purchases';
+  initialSection?: 'catalog' | 'my-purchases' | 'retrieve-order';
+  requestedProductSlug?: string | null;
+  onProductRouteChange?: (slug: string | null) => void;
+  onSectionRouteChange?: (section: 'catalog' | 'my-purchases' | 'retrieve-order') => void;
   onOpenAuth: (mode?: 'login' | 'register') => void;
 }
 
 export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
   initialSection = 'catalog',
+  requestedProductSlug = null,
+  onProductRouteChange,
+  onSectionRouteChange,
   onOpenAuth,
 }) => {
   const { user } = useAuth();
@@ -155,6 +165,8 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
     initialSection
   );
   const [selectedProductId, setSelectedProductId] = useState<string | null>(null);
+  const [directResolvedProduct, setDirectResolvedProduct] = useState<PaidProduct | null>(null);
+  const [resolvingDeepLink, setResolvingDeepLink] = useState<boolean>(Boolean(requestedProductSlug));
 
   const [products, setProducts] = useState<PaidProduct[]>([]);
   const [offers, setOffers] = useState<OfferCoupon[]>([]);
@@ -381,7 +393,9 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
     const purchaseId = params.get('purchase_id') || undefined;
     if (paymentStatus === 'verify' && (orderId || purchaseId)) {
       returnVerifyHandledRef.current = true;
-      window.history.replaceState({}, document.title, window.location.pathname);
+      window.history.replaceState({}, document.title, '/store/purchases');
+      setStoreSection('my-purchases');
+      onSectionRouteChange?.('my-purchases');
       const pendingRef = readPendingStoreOrder();
       runServerPaymentVerification({
         orderId,
@@ -398,6 +412,49 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
         .sort((a, b) => (a.displayOrder ?? 999) - (b.displayOrder ?? 999)),
     [products]
   );
+
+  useEffect(() => {
+    if (!requestedProductSlug) {
+      setSelectedProductId(null);
+      setDirectResolvedProduct(null);
+      setResolvingDeepLink(false);
+      return;
+    }
+
+    const catalogMatch = findStoreProductBySlugOrId(activeStoreProducts, requestedProductSlug);
+    if (catalogMatch) {
+      setSelectedProductId(catalogMatch.id);
+      setDirectResolvedProduct(null);
+      setResolvingDeepLink(false);
+      setStoreSection('catalog');
+      return;
+    }
+
+    let cancelled = false;
+    setResolvingDeepLink(true);
+    dataService
+      .getPaidProductBySlugOrId(requestedProductSlug)
+      .then((found) => {
+        if (cancelled) return;
+        if (found && isProductAvailableForPurchase(found) && isStoreProduct(found)) {
+          setDirectResolvedProduct(found);
+          setSelectedProductId(found.id);
+          setStoreSection('catalog');
+        } else {
+          setDirectResolvedProduct(null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setDirectResolvedProduct(null);
+      })
+      .finally(() => {
+        if (!cancelled) setResolvingDeepLink(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [requestedProductSlug, activeStoreProducts]);
 
   const filteredStoreProducts = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -440,10 +497,21 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
     }));
   }, [activeStoreProducts]);
 
-  const selectedProduct = useMemo(
-    () => activeStoreProducts.find((p) => p.id === selectedProductId) || null,
-    [activeStoreProducts, selectedProductId]
-  );
+  const selectedProduct = useMemo(() => {
+    const fromCatalog = activeStoreProducts.find((p) => p.id === selectedProductId) || null;
+    if (fromCatalog) return fromCatalog;
+    if (
+      directResolvedProduct &&
+      isProductAvailableForPurchase(directResolvedProduct) &&
+      isStoreProduct(directResolvedProduct) &&
+      (directResolvedProduct.id === selectedProductId ||
+        (requestedProductSlug &&
+          findStoreProductBySlugOrId([directResolvedProduct], requestedProductSlug)))
+    ) {
+      return directResolvedProduct;
+    }
+    return null;
+  }, [activeStoreProducts, selectedProductId, directResolvedProduct, requestedProductSlug]);
 
   useEffect(() => {
     if (!selectedProduct?.id) {
@@ -473,9 +541,25 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
     [purchases]
   );
 
+  const switchToCatalogRoot = () => {
+    setSelectedProductId(null);
+    setDirectResolvedProduct(null);
+    setStoreSection('catalog');
+    onProductRouteChange?.(null);
+    onSectionRouteChange?.('catalog');
+  };
+
+  const switchStoreSection = (next: 'catalog' | 'my-purchases' | 'retrieve-order') => {
+    setSelectedProductId(null);
+    setDirectResolvedProduct(null);
+    setStoreSection(next);
+    onSectionRouteChange?.(next);
+  };
+
   const handleOpenProductDetails = (product: PaidProduct) => {
     setSelectedProductId(product.id);
     setStoreSection('catalog');
+    onProductRouteChange?.(resolveStoreProductSlug(product));
     if (typeof window !== 'undefined') {
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
@@ -848,10 +932,7 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
 
                   <button
                     type="button"
-                    onClick={() => {
-                      setStoreSection('retrieve-order');
-                      setSelectedProductId(null);
-                    }}
+                    onClick={() => switchStoreSection('retrieve-order')}
                     className="min-h-[44px] px-5 py-3 rounded-xl bg-white/10 hover:bg-white/15 border border-white/20 backdrop-blur-md text-white text-sm font-bold transition-colors cursor-pointer inline-flex items-center gap-2"
                   >
                     <KeyRound className="w-4 h-4 text-sky-300" />
@@ -861,9 +942,7 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
                   {user && verifiedPurchasesCount > 0 && (
                     <button
                       type="button"
-                      onClick={() => {
-                        setStoreSection('my-purchases');
-                      }}
+                      onClick={() => switchStoreSection('my-purchases')}
                       className="min-h-[44px] px-5 py-3 rounded-xl bg-white/10 hover:bg-white/15 border border-white/20 backdrop-blur-md text-white text-sm font-bold transition-colors cursor-pointer inline-flex items-center gap-2 tabular-nums"
                     >
                       <ShoppingBag className="w-4 h-4 text-sky-300" />
@@ -944,10 +1023,7 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => {
-                setStoreSection('catalog');
-                setSelectedProductId(null);
-              }}
+              onClick={switchToCatalogRoot}
               className={`min-h-[40px] px-4 py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer inline-flex items-center gap-2 ${
                 storeSection === 'catalog'
                   ? 'bg-[#0A66C2] text-white shadow-xs'
@@ -960,10 +1036,7 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
 
             <button
               type="button"
-              onClick={() => {
-                setStoreSection('retrieve-order');
-                setSelectedProductId(null);
-              }}
+              onClick={() => switchStoreSection('retrieve-order')}
               className={`min-h-[40px] px-4 py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer inline-flex items-center gap-2 ${
                 storeSection === 'retrieve-order'
                   ? 'bg-[#0A66C2] text-white shadow-xs'
@@ -981,8 +1054,7 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
                   onOpenAuth('login');
                   return;
                 }
-                setStoreSection('my-purchases');
-                setSelectedProductId(null);
+                switchStoreSection('my-purchases');
               }}
               className={`min-h-[40px] px-4 py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer inline-flex items-center gap-2 tabular-nums ${
                 storeSection === 'my-purchases'
@@ -1115,13 +1187,39 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
         )}
 
         {/* ================================================================= */}
-        {/* VIEW 1: PRODUCT DETAILS PAGE (PDP) */}
+        {/* VIEW 1: PRODUCT DETAILS PAGE (PDP) OR DEEP-LINK STATUS */}
         {/* ================================================================= */}
+        {storeSection === 'catalog' && requestedProductSlug && !selectedProduct && (
+          <div className="bg-white rounded-3xl border border-slate-200/80 p-10 text-center space-y-4 shadow-2xs">
+            <div className="w-12 h-12 rounded-2xl bg-blue-50 text-[#0A66C2] flex items-center justify-center mx-auto">
+              <Package className="w-6 h-6" />
+            </div>
+            <h2 className="text-lg font-extrabold text-slate-900">
+              {resolvingDeepLink ? 'Loading Digital Product...' : 'Digital Product Not Available'}
+            </h2>
+            <p className="text-xs text-slate-600 max-w-md mx-auto leading-relaxed">
+              {resolvingDeepLink
+                ? 'Fetching live product details, pricing, and availability from the official VirIntern Store.'
+                : 'This digital resource may have been unpublished, renamed, or removed by an administrator.'}
+            </p>
+            {!resolvingDeepLink && (
+              <button
+                type="button"
+                onClick={switchToCatalogRoot}
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#0A66C2] hover:bg-[#004182] text-white text-xs font-bold cursor-pointer"
+              >
+                <ArrowLeft className="w-4 h-4" />
+                Back to VirIntern Store
+              </button>
+            )}
+          </div>
+        )}
+
         {storeSection === 'catalog' && selectedProduct && (
           <div className="space-y-6 pb-16 sm:pb-8">
             <button
               type="button"
-              onClick={() => setSelectedProductId(null)}
+              onClick={switchToCatalogRoot}
               className="inline-flex items-center gap-2 text-xs font-bold text-[#0A66C2] hover:underline cursor-pointer"
             >
               <ArrowLeft className="w-4 h-4" />
@@ -1645,7 +1743,7 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
         {/* ================================================================= */}
         {/* VIEW 2: STORE CATALOG SECTIONS */}
         {/* ================================================================= */}
-        {storeSection === 'catalog' && !selectedProduct && (
+        {storeSection === 'catalog' && !selectedProduct && !requestedProductSlug && (
           <div className="space-y-8">
             {/* Active Coupons Banner (only if real active offers exist) */}
             {activeOffers.length > 0 && (
@@ -1793,10 +1891,7 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
                 </div>
                 <button
                   type="button"
-                  onClick={() => {
-                    setStoreSection('catalog');
-                    setSelectedProductId(null);
-                  }}
+                  onClick={switchToCatalogRoot}
                   className="px-3 py-1.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-bold text-slate-700 cursor-pointer shrink-0"
                 >
                   Back to Store
@@ -1868,10 +1963,7 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
                 </div>
                 <button
                   type="button"
-                  onClick={() => {
-                    setStoreSection('catalog');
-                    setSelectedProductId(null);
-                  }}
+                  onClick={switchToCatalogRoot}
                   className="px-4 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-bold text-slate-700 cursor-pointer"
                 >
                   Browse Store
@@ -1888,10 +1980,7 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
                   </p>
                   <button
                     type="button"
-                    onClick={() => {
-                      setStoreSection('catalog');
-                      setSelectedProductId(null);
-                    }}
+                    onClick={switchToCatalogRoot}
                     className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0A66C2] hover:bg-[#004182] text-white text-xs font-bold cursor-pointer"
                   >
                     <BookOpen className="w-3.5 h-3.5 shrink-0" />
