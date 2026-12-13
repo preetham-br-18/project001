@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { BookOpen, Sparkles, Layers, Cpu, Briefcase, Award } from 'lucide-react';
 import { PaidProduct } from '../types';
 
@@ -11,6 +11,7 @@ interface StoreProductCoverProps {
   size?: 'sm' | 'md' | 'lg';
   className?: string;
   disableHoverZoom?: boolean;
+  eager?: boolean;
   onImageLoadChange?: (state: 'idle' | 'loaded' | 'error') => void;
 }
 
@@ -74,13 +75,29 @@ export const StoreProductCover: React.FC<StoreProductCoverProps> = ({
   size = 'md',
   className = '',
   disableHoverZoom = false,
+  eager = false,
   onImageLoadChange,
 }) => {
   const [imageFailed, setImageFailed] = useState(false);
+  const imgRef = useRef<HTMLImageElement | null>(null);
   const src = (thumbnailOverride ?? product.thumbnailUrl ?? '').trim();
 
   useEffect(() => {
     setImageFailed(false);
+    if (!src) {
+      onImageLoadChange?.('idle');
+      return;
+    }
+    const imgEl = imgRef.current;
+    if (imgEl && imgEl.complete) {
+      if (imgEl.naturalWidth > 0) {
+        onImageLoadChange?.('loaded');
+      } else {
+        setImageFailed(true);
+        onImageLoadChange?.('error');
+      }
+      return;
+    }
     onImageLoadChange?.('idle');
   }, [src]);
 
@@ -102,11 +119,20 @@ export const StoreProductCover: React.FC<StoreProductCoverProps> = ({
         className={`relative overflow-hidden bg-slate-100 border border-slate-200/80 shadow-sm group ${sizeClasses} ${className}`}
       >
         <img
+          ref={imgRef}
           src={src}
           alt={product.name || 'Product cover image'}
-          loading="lazy"
+          loading={eager ? 'eager' : 'lazy'}
           referrerPolicy="no-referrer"
-          onLoad={() => onImageLoadChange?.('loaded')}
+          onLoad={(e) => {
+            if (e.currentTarget.naturalWidth > 0) {
+              setImageFailed(false);
+              onImageLoadChange?.('loaded');
+            } else {
+              setImageFailed(true);
+              onImageLoadChange?.('error');
+            }
+          }}
           onError={() => {
             setImageFailed(true);
             onImageLoadChange?.('error');

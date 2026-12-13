@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
 import {
   BarChart3,
@@ -26,6 +26,7 @@ import {
   ExternalLink,
   Link2,
   Image as ImageIcon,
+  Loader2,
 } from 'lucide-react';
 import {
   DigitalProductFormat,
@@ -211,8 +212,11 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
   const [newFaqAnswer, setNewFaqAnswer] = useState('');
   const [fixedDiscountInput, setFixedDiscountInput] = useState<number>(0);
   const [coverImageInput, setCoverImageInput] = useState('');
+  const [coverPreviewUrl, setCoverPreviewUrl] = useState('');
   const [coverImageError, setCoverImageError] = useState<string | null>(null);
-  const [coverPreviewState, setCoverPreviewState] = useState<'idle' | 'loaded' | 'error'>('idle');
+  const [coverPreviewState, setCoverPreviewState] = useState<'idle' | 'loading' | 'loaded' | 'error'>('idle');
+  const [coverPreviewNonce, setCoverPreviewNonce] = useState(0);
+  const coverPreviewImgRef = useRef<HTMLImageElement | null>(null);
 
   // Quick price editor modal
   const [quickPriceTarget, setQuickPriceTarget] = useState<PaidProduct | null>(null);
@@ -259,6 +263,25 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
       unsubPurchases();
     };
   }, []);
+
+  useEffect(() => {
+    if (!coverPreviewUrl) {
+      setCoverPreviewState('idle');
+      return;
+    }
+    const imgEl = coverPreviewImgRef.current;
+    if (imgEl && imgEl.complete) {
+      if (imgEl.naturalWidth > 0) {
+        setCoverPreviewState('loaded');
+        setCoverImageError(null);
+      } else {
+        setCoverPreviewState('error');
+        setCoverImageError(
+          'Could not load image from this URL. Ensure it is a direct, publicly accessible HTTP/HTTPS image link.'
+        );
+      }
+    }
+  }, [coverPreviewUrl, coverPreviewNonce]);
 
   const showNotice = (type: 'success' | 'error', text: string) => {
     setToast({ type, text });
@@ -335,8 +358,10 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
     setIsNewProduct(true);
     setSlugTouched(false);
     setCoverImageInput('');
+    setCoverPreviewUrl('');
     setCoverImageError(null);
     setCoverPreviewState('idle');
+    setCoverPreviewNonce((n) => n + 1);
     setEditingProduct(draft);
     resetEditorSubInputs();
   };
@@ -345,11 +370,15 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
     setIsNewProduct(false);
     setSlugTouched(Boolean(prod.slug));
     const normalizedProd = normalizeProductVisibilityFlags(prod);
-    setCoverImageInput(prod.thumbnailUrl || '');
+    const existingThumb = (prod.thumbnailUrl || '').trim();
+    setCoverImageInput(existingThumb);
+    setCoverPreviewUrl(existingThumb);
     setCoverImageError(null);
-    setCoverPreviewState('idle');
+    setCoverPreviewState(existingThumb ? 'loading' : 'idle');
+    setCoverPreviewNonce((n) => n + 1);
     setEditingProduct({
       ...normalizedProd,
+      thumbnailUrl: existingThumb,
       slug: prod.slug || sanitizeProductSlug(prod.id, prod.name),
       catalogScope: prod.catalogScope || (isStoreProduct(prod) ? 'store' : 'career_kit'),
       features: [...(prod.features || [])],
@@ -362,38 +391,66 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
     resetEditorSubInputs();
   };
 
-  const handleApplyCoverImage = () => {
+  const handleApplyCoverImage = (
+    e?: React.MouseEvent<HTMLButtonElement> | React.KeyboardEvent<HTMLInputElement>
+  ) => {
+    e?.preventDefault();
     if (!editingProduct) return;
-    const parsed = validateProductCoverImageUrl(coverImageInput);
-    if (parsed.ok === false) {
-      setCoverImageError(parsed.error);
+
+    const trimmed = coverImageInput.trim();
+    if (!trimmed) {
+      setCoverImageError('Please paste a valid HTTP or HTTPS image URL before clicking Add Image.');
+      setCoverPreviewState('error');
       return;
     }
+
+    const parsed = validateProductCoverImageUrl(trimmed);
+    if (parsed.ok === false) {
+      setCoverImageError(parsed.error);
+      setCoverPreviewState('error');
+      return;
+    }
+
     setCoverImageError(null);
-    setCoverPreviewState('idle');
     setCoverImageInput(parsed.normalizedUrl);
-    setEditingProduct({
-      ...editingProduct,
-      thumbnailUrl: parsed.normalizedUrl,
-    });
+    setCoverPreviewUrl(parsed.normalizedUrl);
+    setCoverPreviewState('loading');
+    setCoverPreviewNonce((n) => n + 1);
+    setEditingProduct((prev) =>
+      prev
+        ? {
+            ...prev,
+            thumbnailUrl: parsed.normalizedUrl,
+          }
+        : prev
+    );
   };
 
-  const handleRemoveCoverImage = () => {
+  const handleRemoveCoverImage = (e?: React.MouseEvent<HTMLButtonElement>) => {
+    e?.preventDefault();
     if (!editingProduct) return;
     setCoverImageInput('');
+    setCoverPreviewUrl('');
     setCoverImageError(null);
     setCoverPreviewState('idle');
-    setEditingProduct({
-      ...editingProduct,
-      thumbnailUrl: '',
-    });
+    setCoverPreviewNonce((n) => n + 1);
+    setEditingProduct((prev) =>
+      prev
+        ? {
+            ...prev,
+            thumbnailUrl: '',
+          }
+        : prev
+    );
   };
 
   const saveProductWithStatus = async (overrideStatus?: 'draft' | 'published' | 'unpublished') => {
     if (!editingProduct) return;
-    const parsedCover = validateProductCoverImageUrl(coverImageInput);
+    const rawCoverInput = coverImageInput.trim();
+    const parsedCover = validateProductCoverImageUrl(rawCoverInput);
     if (parsedCover.ok === false) {
       setCoverImageError(parsedCover.error);
+      setCoverPreviewState('error');
       showNotice('error', parsedCover.error);
       return;
     }
@@ -410,11 +467,13 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
       ? parseGoogleDriveProductUrl(editingProduct.googleDriveUrl)
       : null;
 
+    const resolvedThumbnailUrl = parsedCover.normalizedUrl;
+
     const candidate: PaidProduct = {
       ...editingProduct,
       id: finalId,
       slug: targetSlug || finalId,
-      thumbnailUrl: parsedCover.normalizedUrl,
+      thumbnailUrl: resolvedThumbnailUrl,
       status: visibilityFlags.status,
       published: visibilityFlags.published,
       isActive: visibilityFlags.isActive,
@@ -430,6 +489,16 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
       ),
       discountAmount: Math.max(0, editingProduct.originalPrice - editingProduct.sellingPrice),
     };
+
+    // Preserve cover input and preview in state when submitting
+    if (resolvedThumbnailUrl && coverPreviewUrl !== resolvedThumbnailUrl) {
+      setCoverPreviewUrl(resolvedThumbnailUrl);
+      setCoverPreviewState('loading');
+      setCoverPreviewNonce((n) => n + 1);
+    }
+    setEditingProduct((prev) =>
+      prev ? { ...prev, thumbnailUrl: resolvedThumbnailUrl } : prev
+    );
 
     const validationErr = validateProductDraft(candidate);
     if (validationErr) {
@@ -1988,12 +2057,23 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                     Product Cover Image
                   </p>
                   <p className="text-[11px] text-slate-600 mt-0.5">
-                    Paste a direct HTTPS/HTTP image URL (JPG, PNG, or WEBP). Shown across Store catalog cards, featured sections, product details, and admin listings.
+                    Paste a direct HTTPS/HTTP image URL (JPG, PNG, WEBP, or GIF). Displayed across Store catalog cards, featured sections, product details, and admin listings.
                   </p>
                 </div>
-                {editingProduct.thumbnailUrl ? (
-                  <span className="text-[11px] font-semibold text-[#057642]">
-                    {coverPreviewState === 'error' ? 'Fallback active (URL failed to load)' : 'Custom cover active'}
+                {coverPreviewUrl && coverPreviewState === 'loaded' ? (
+                  <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#057642] bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md">
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    Cover image ready
+                  </span>
+                ) : coverPreviewUrl && coverPreviewState === 'loading' ? (
+                  <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0A66C2] bg-blue-50 border border-blue-200 px-2 py-0.5 rounded-md">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    Loading preview...
+                  </span>
+                ) : coverImageError || coverPreviewState === 'error' ? (
+                  <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-red-700 bg-red-50 border border-red-200 px-2 py-0.5 rounded-md">
+                    <XCircle className="w-3.5 h-3.5" />
+                    Image error (fallback active)
                   </span>
                 ) : (
                   <span className="text-[11px] font-medium text-slate-500">
@@ -2002,34 +2082,17 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                 )}
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-12 gap-4 items-start">
-                <div className="sm:col-span-5 space-y-1.5">
-                  <StoreProductCover
-                    product={editingProduct}
-                    thumbnailOverride={editingProduct.thumbnailUrl || ''}
-                    size="md"
-                    disableHoverZoom
-                    onImageLoadChange={setCoverPreviewState}
-                  />
-                  <p className="text-[11px] text-slate-500">
-                    {!editingProduct.thumbnailUrl
-                      ? 'Automatic Store fallback cover shown when no URL is set.'
-                      : coverPreviewState === 'error'
-                      ? 'Could not load image from this URL — ensure it is publicly accessible. Fallback cover will be displayed.'
-                      : coverPreviewState === 'loaded'
-                      ? 'Cover preview loaded cleanly (4:3 responsive frame).'
-                      : 'Loading cover preview...'}
-                  </p>
-                </div>
-
-                <div className="sm:col-span-7 space-y-2.5">
-                  <div className="space-y-1.5">
-                    <label htmlFor="product-cover-image-url" className="block font-semibold text-[#191919]">
-                      Cover Image URL
-                    </label>
+              {/* Controlled URL Input + Add/Update/Remove Actions */}
+              <div className="space-y-2.5">
+                <div className="space-y-1.5">
+                  <label htmlFor="product-cover-image-url" className="block font-semibold text-[#191919]">
+                    Cover Image URL
+                  </label>
+                  <div className="flex flex-col sm:flex-row gap-2">
                     <input
                       id="product-cover-image-url"
-                      type="url"
+                      type="text"
+                      inputMode="url"
                       maxLength={2048}
                       value={coverImageInput}
                       onChange={(e) => {
@@ -2039,44 +2102,125 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                       onKeyDown={(e) => {
                         if (e.key === 'Enter') {
                           e.preventDefault();
-                          handleApplyCoverImage();
+                          handleApplyCoverImage(e);
                         }
                       }}
                       placeholder="https://example.com/covers/ebook-cover.jpg"
-                      className="w-full px-3 py-2 rounded-lg border border-[#E0DFDC] bg-white font-mono text-[11px]"
+                      className="flex-1 px-3 py-2 rounded-lg border border-[#E0DFDC] bg-white font-mono text-[11px]"
                     />
-                    {coverImageError && (
-                      <p className="text-[11px] text-red-700 font-semibold flex items-center gap-1">
-                        <XCircle className="w-3.5 h-3.5 shrink-0" />
-                        {coverImageError}
-                      </p>
-                    )}
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={handleApplyCoverImage}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0A66C2] hover:bg-[#004182] text-white text-[11px] font-semibold cursor-pointer"
-                    >
-                      <ImageIcon className="w-3.5 h-3.5" />
-                      {editingProduct.thumbnailUrl ? 'Update Image' : 'Add Image'}
-                    </button>
-                    {(editingProduct.thumbnailUrl || coverImageInput.trim()) && (
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
                       <button
                         type="button"
-                        onClick={handleRemoveCoverImage}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-red-200 bg-white hover:bg-red-50 text-red-700 text-[11px] font-semibold cursor-pointer"
+                        onClick={handleApplyCoverImage}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0A66C2] hover:bg-[#004182] text-white text-[11px] font-semibold cursor-pointer transition-colors"
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        Remove Image
+                        <ImageIcon className="w-3.5 h-3.5" />
+                        {coverPreviewUrl || editingProduct.thumbnailUrl ? 'Update Image' : 'Add Image'}
                       </button>
-                    )}
+                      {(coverPreviewUrl || editingProduct.thumbnailUrl || coverImageInput.trim()) && (
+                        <button
+                          type="button"
+                          onClick={handleRemoveCoverImage}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-red-200 bg-white hover:bg-red-50 text-red-700 text-[11px] font-semibold cursor-pointer transition-colors"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          Remove Image
+                        </button>
+                      )}
+                    </div>
                   </div>
+                  {coverImageError && (
+                    <div
+                      role="alert"
+                      className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-[11px] text-red-700 font-semibold flex items-start gap-1.5"
+                    >
+                      <XCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                      <span>{coverImageError}</span>
+                    </div>
+                  )}
+                </div>
 
-                  <p className="text-[11px] text-slate-500 leading-relaxed">
-                    Click <span className="font-semibold text-slate-700">{editingProduct.thumbnailUrl ? 'Update Image' : 'Add Image'}</span> to preview changes before saving. Existing cover images are preserved automatically when editing unless changed or removed.
+                {/* Real Image Preview Immediately Below the Input */}
+                <div className="pt-1 space-y-2">
+                  <p className="text-[11px] font-semibold text-slate-700">
+                    Live Cover Preview
                   </p>
+
+                  {coverPreviewUrl && coverPreviewState !== 'error' ? (
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-4 items-center">
+                      <div className="sm:col-span-5 relative aspect-[4/3] w-full rounded-xl overflow-hidden border border-slate-200 bg-white shadow-xs">
+                        {coverPreviewState === 'loading' && (
+                          <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 bg-slate-50/95 text-slate-600">
+                            <Loader2 className="w-5 h-5 animate-spin text-[#0A66C2]" />
+                            <span className="text-[11px] font-semibold">Loading image preview...</span>
+                          </div>
+                        )}
+                        <img
+                          key={`${coverPreviewUrl}-${coverPreviewNonce}`}
+                          ref={coverPreviewImgRef}
+                          src={coverPreviewUrl}
+                          alt={editingProduct.name || 'Product cover preview'}
+                          loading="eager"
+                          referrerPolicy="no-referrer"
+                          onLoad={(ev) => {
+                            if (ev.currentTarget.naturalWidth > 0) {
+                              setCoverPreviewState('loaded');
+                              setCoverImageError(null);
+                            } else {
+                              setCoverPreviewState('error');
+                              setCoverImageError(
+                                'The provided URL did not return a valid image. Verify it points directly to an image file.'
+                              );
+                            }
+                          }}
+                          onError={() => {
+                            setCoverPreviewState('error');
+                            setCoverImageError(
+                              'Could not load image from this URL. Make sure it is a direct, publicly accessible HTTP/HTTPS image URL (JPG, PNG, WEBP, GIF).'
+                            );
+                          }}
+                          className={`w-full h-full object-cover transition-opacity duration-200 ${
+                            coverPreviewState === 'loaded' ? 'opacity-100' : 'opacity-0'
+                          }`}
+                        />
+                      </div>
+                      <div className="sm:col-span-7 space-y-1.5 text-[11px] text-slate-600">
+                        <p className="font-semibold text-slate-800">
+                          {coverPreviewState === 'loaded'
+                            ? 'Cover image loaded successfully.'
+                            : 'Fetching image preview from URL...'}
+                        </p>
+                        <p className="break-all font-mono text-[10px] text-slate-500 bg-white border border-slate-200 rounded-md px-2.5 py-1.5">
+                          {coverPreviewUrl}
+                        </p>
+                        <p>
+                          You can paste a different URL above and click <span className="font-semibold text-slate-800">Update Image</span> anytime, or save the product to persist this image to Firestore.
+                        </p>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-4 items-center">
+                      <div className="sm:col-span-5">
+                        <StoreProductCover
+                          product={editingProduct}
+                          thumbnailOverride=""
+                          size="md"
+                          disableHoverZoom
+                        />
+                      </div>
+                      <div className="sm:col-span-7 space-y-1 text-[11px] text-slate-600">
+                        <p className="font-semibold text-slate-800">
+                          {coverPreviewState === 'error'
+                            ? 'Fallback cover shown while URL has an error'
+                            : 'Store Fallback Cover Active'}
+                        </p>
+                        <p className="leading-relaxed">
+                          Paste a valid HTTP or HTTPS image URL above and click{' '}
+                          <span className="font-semibold text-slate-800">Add Image</span> to preview your custom cover image here before saving.
+                        </p>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
