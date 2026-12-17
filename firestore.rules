@@ -27,7 +27,9 @@ service cloud.firestore {
     }
 
     function isAuthenticated() {
-      return request.auth != null && request.auth.token.firebase.sign_in_provider != 'anonymous';
+      return request.auth != null &&
+        request.auth.token.firebase.sign_in_provider != 'anonymous' &&
+        request.auth.token.email_verified == true;
     }
 
     function isOwner(userId) {

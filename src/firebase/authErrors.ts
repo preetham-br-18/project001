@@ -50,6 +50,14 @@ export function getFriendlyAuthErrorMessage(error: unknown): string {
       return 'An account already exists with this email using a different sign-in method. Please sign in using your original method.';
     case 'auth/network-request-failed':
       return 'Network error while contacting Firebase Authentication. Please check your internet connection and try again.';
+    case 'auth/email-not-verified':
+      return 'Your email address is not verified. Please verify your email before logging in.';
+    case 'auth/expired-action-code':
+      return 'This verification link has expired. Please sign in or request a new verification email.';
+    case 'auth/invalid-action-code':
+      return 'This verification link is invalid or has already been used. If you already verified your email, please sign in.';
+    case 'auth/user-token-expired':
+      return 'Your verification session expired. Please sign in again to continue.';
     case 'auth/invalid-api-key':
     case 'auth/configuration-not-found':
       return 'Firebase Authentication is not configured correctly for project virintern-a327c. Verify your Firebase Web SDK keys and enabled providers in Firebase Console.';

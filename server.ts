@@ -1051,6 +1051,9 @@ async function verifyFirebaseAuthRequest(
     if (jwtPayload.firebase?.sign_in_provider === 'anonymous') {
       return null;
     }
+    if (jwtPayload.email_verified === false) {
+      return null;
+    }
   }
 
   const tokenKey = crypto.createHash('sha256').update(idToken).digest('hex');
@@ -1071,7 +1074,7 @@ async function verifyFirebaseAuthRequest(
     if (!resp.ok) return null;
     const data: any = await resp.json();
     const acct = Array.isArray(data?.users) ? data.users[0] : null;
-    if (!acct?.localId || acct.disabled === true) return null;
+    if (!acct?.localId || acct.disabled === true || acct.emailVerified !== true) return null;
 
     let customClaims: Record<string, any> | undefined;
     if (typeof acct.customAttributes === 'string' && acct.customAttributes.trim().startsWith('{')) {

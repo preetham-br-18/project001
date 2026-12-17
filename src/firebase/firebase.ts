@@ -194,7 +194,9 @@ export async function canQueryFirestoreWithAuth(): Promise<boolean> {
   } catch {
     return false;
   }
-  return Boolean(auth.currentUser && !auth.currentUser.isAnonymous);
+  return Boolean(
+    auth.currentUser && !auth.currentUser.isAnonymous && auth.currentUser.emailVerified
+  );
 }
 
 async function testConnection() {

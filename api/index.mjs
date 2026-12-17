@@ -2246,6 +2246,9 @@ async function verifyFirebaseAuthRequest(req, options) {
     if (jwtPayload.firebase?.sign_in_provider === "anonymous") {
       return null;
     }
+    if (jwtPayload.email_verified === false) {
+      return null;
+    }
   }
   const tokenKey = crypto3.createHash("sha256").update(idToken).digest("hex");
   const cached = verifiedTokenCache.get(tokenKey);
@@ -2264,7 +2267,7 @@ async function verifyFirebaseAuthRequest(req, options) {
     if (!resp.ok) return null;
     const data = await resp.json();
     const acct = Array.isArray(data?.users) ? data.users[0] : null;
-    if (!acct?.localId || acct.disabled === true) return null;
+    if (!acct?.localId || acct.disabled === true || acct.emailVerified !== true) return null;
     let customClaims;
     if (typeof acct.customAttributes === "string" && acct.customAttributes.trim().startsWith("{")) {
       try {
@@ -4146,7 +4149,7 @@ app.get("/api/evaluations/user/:userId", requireAuth, (req, res) => {
 app.get("/api/evaluations/:evaluationId", requireAuth, (req, res) => {
   const authUser = req.authUser;
   const isAdminCaller = Boolean(req.isAdminCaller);
-  const { evaluationId } = req.params;
+  const evaluationId = String(req.params.evaluationId || "");
   const evaluation = evaluationsStore.get(evaluationId);
   if (!evaluation) {
     return res.status(404).json({ error: "Evaluation not found" });

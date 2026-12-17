@@ -24,6 +24,19 @@ export interface ParsedOfficialRoute {
   verifyCredentialId: string | null;
 }
 
+const PROTECTED_APP_TABS: ReadonlySet<OfficialAppTab> = new Set([
+  'dashboard',
+  'career',
+  'opportunities',
+  'admin',
+  'company',
+  'profile',
+]);
+
+export function isProtectedAppTab(tab: OfficialAppTab): boolean {
+  return PROTECTED_APP_TABS.has(tab);
+}
+
 const VALID_QUERY_TABS: OfficialAppTab[] = [
   'home',
   'dashboard',
@@ -154,6 +167,66 @@ export function parseOfficialRoute(
   if (requestedTab && VALID_QUERY_TABS.includes(requestedTab)) {
     return {
       tab: requestedTab,
+      storeSection: 'catalog',
+      productSlug: null,
+      hasPaymentReturn,
+      verifyCredentialId,
+    };
+  }
+
+  if (/^\/(?:dashboard|student)$/i.test(pathname)) {
+    return {
+      tab: 'dashboard',
+      storeSection: 'catalog',
+      productSlug: null,
+      hasPaymentReturn,
+      verifyCredentialId,
+    };
+  }
+
+  if (/^\/admin$/i.test(pathname)) {
+    return {
+      tab: 'admin',
+      storeSection: 'catalog',
+      productSlug: null,
+      hasPaymentReturn,
+      verifyCredentialId,
+    };
+  }
+
+  if (/^\/company$/i.test(pathname)) {
+    return {
+      tab: 'company',
+      storeSection: 'catalog',
+      productSlug: null,
+      hasPaymentReturn,
+      verifyCredentialId,
+    };
+  }
+
+  if (/^\/career$/i.test(pathname)) {
+    return {
+      tab: 'career',
+      storeSection: 'catalog',
+      productSlug: null,
+      hasPaymentReturn,
+      verifyCredentialId,
+    };
+  }
+
+  if (/^\/opportunities$/i.test(pathname)) {
+    return {
+      tab: 'opportunities',
+      storeSection: 'catalog',
+      productSlug: null,
+      hasPaymentReturn,
+      verifyCredentialId,
+    };
+  }
+
+  if (/^\/profile$/i.test(pathname)) {
+    return {
+      tab: 'profile',
       storeSection: 'catalog',
       productSlug: null,
       hasPaymentReturn,

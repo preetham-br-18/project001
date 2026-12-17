@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { AlertCircle, X } from 'lucide-react';
+import { AlertCircle, CheckCircle2, X } from 'lucide-react';
 import { useAuth } from './contexts/AuthContext';
 import { ActiveTab, Navbar } from './components/Navbar';
 import { AuthModal } from './components/AuthModal';
@@ -23,12 +23,29 @@ import { dataService } from './services/dataService';
 import { ScrollProgressBar, VIRINTERN_EASE } from './components/MotionPrimitives';
 import {
   buildOfficialStorePath,
+  isProtectedAppTab,
   parseOfficialRoute,
   StoreSectionMode,
 } from './utils/storeRouting';
+import {
+  EMAIL_NOT_VERIFIED_LOGIN_MESSAGE,
+  parseEmailVerificationUrlParams,
+} from './utils/emailVerification';
 
 export default function App() {
-  const { user, loading, isAdmin, authError, clearAuthError, refreshUser } = useAuth();
+  const {
+    user,
+    firebaseUser,
+    loading,
+    isAdmin,
+    isEmailVerified,
+    pendingVerificationEmail,
+    authError,
+    clearAuthError,
+    refreshUser,
+    verifyEmailActionCode,
+  } = useAuth();
+
   const initialRoute =
     typeof window !== 'undefined'
       ? parseOfficialRoute(window.location.pathname, window.location.search)
@@ -40,7 +57,9 @@ export default function App() {
           verifyCredentialId: null,
         };
 
-  const [activeTab, setActiveTab] = useState<ActiveTab>(initialRoute.tab);
+  const [activeTab, setActiveTab] = useState<ActiveTab>(
+    isProtectedAppTab(initialRoute.tab) ? 'home' : initialRoute.tab
+  );
   const [storeInitialSection, setStoreInitialSection] = useState<StoreSectionMode>(
     initialRoute.storeSection
   );
@@ -50,7 +69,17 @@ export default function App() {
   const [opportunitiesInitialView, setOpportunitiesInitialView] = useState<'browse' | 'applications'>('browse');
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [verificationBanner, setVerificationBanner] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
+
   const prevUserUidRef = useRef<string | null>(null);
+  const requestedProtectedRouteRef = useRef<boolean>(isProtectedAppTab(initialRoute.tab));
+  const processedActionCodeRef = useRef(false);
+
+  const isVerifiedSession = Boolean(user && firebaseUser?.emailVerified && isEmailVerified);
 
   const syncOfficialUrl = (
     tab: ActiveTab,
@@ -89,17 +118,82 @@ export default function App() {
     } catch {}
   };
 
+  // Handle Firebase email verification links (?mode=verifyEmail&oobCode=...) or return redirects (?emailVerified=1)
+  useEffect(() => {
+    if (typeof window === 'undefined' || processedActionCodeRef.current) return;
+    const action = parseEmailVerificationUrlParams(window.location.search);
+    if (!action.isVerifyEmailAction && !action.hasVerifiedRedirectFlag) return;
+    processedActionCodeRef.current = true;
+
+    const cleanVerificationParamsFromUrl = () => {
+      try {
+        const url = new URL(window.location.href);
+        url.searchParams.delete('mode');
+        url.searchParams.delete('oobCode');
+        url.searchParams.delete('apiKey');
+        url.searchParams.delete('lang');
+        url.searchParams.delete('continueUrl');
+        url.searchParams.delete('emailVerified');
+        const nextUrl = `${url.pathname}${url.search ? url.search : ''}`;
+        window.history.replaceState({}, document.title, nextUrl || '/');
+      } catch {}
+    };
+
+    if (action.isVerifyEmailAction && action.oobCode) {
+      verifyEmailActionCode(action.oobCode)
+        .then((res) => {
+          cleanVerificationParamsFromUrl();
+          setVerificationBanner({ type: 'success', message: res.message });
+          setAuthNotice(res.message);
+          setAuthMode('login');
+          setAuthModalOpen(true);
+        })
+        .catch((err: any) => {
+          cleanVerificationParamsFromUrl();
+          const message =
+            err?.message ||
+            'This verification link could not be validated or has expired. Please sign in or request a new verification email.';
+          setVerificationBanner({ type: 'error', message });
+          setAuthMode('login');
+          setAuthModalOpen(true);
+        });
+      return;
+    }
+
+    if (action.hasVerifiedRedirectFlag) {
+      cleanVerificationParamsFromUrl();
+      const message =
+        'Your email address has been verified! Sign in below to access your VirIntern dashboard.';
+      setVerificationBanner({ type: 'success', message });
+      setAuthNotice(message);
+      setAuthMode('login');
+      setAuthModalOpen(true);
+    }
+  }, [verifyEmailActionCode]);
+
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const handlePopState = () => {
       const parsed = parseOfficialRoute(window.location.pathname, window.location.search);
+      if (isProtectedAppTab(parsed.tab) && !isVerifiedSession) {
+        setActiveTab('home');
+        setAuthMode('login');
+        setAuthNotice(
+          pendingVerificationEmail
+            ? EMAIL_NOT_VERIFIED_LOGIN_MESSAGE
+            : 'Please verify your email and sign in to access that page.'
+        );
+        setAuthModalOpen(true);
+        syncOfficialUrl('home', { replace: true });
+        return;
+      }
       setActiveTab(parsed.tab);
       setStoreInitialSection(parsed.storeSection);
       setStoreProductSlug(parsed.productSlug);
     };
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
-  }, []);
+  }, [isVerifiedSession, pendingVerificationEmail]);
 
   useEffect(() => {
     if (typeof window !== 'undefined') {
@@ -142,12 +236,15 @@ export default function App() {
 
   useEffect(() => {
     if (loading) return;
-    if (user) {
+    if (isVerifiedSession && user) {
       const justSignedIn = prevUserUidRef.current !== user.uid;
       prevUserUidRef.current = user.uid;
 
       if (justSignedIn) {
+        requestedProtectedRouteRef.current = false;
         setAuthModalOpen(false);
+        setVerificationBanner(null);
+        setAuthNotice(null);
         if (activeTab !== 'verify' && activeTab !== 'store') {
           navigateToDashboardForUser(user, isAdmin);
         }
@@ -155,22 +252,30 @@ export default function App() {
         navigateToDashboardForUser(user, isAdmin);
       } else if (activeTab === 'admin' && !isAdmin) {
         setActiveTab(user.role === 'company' ? 'company' : 'dashboard');
+      } else if (activeTab === 'company' && user.role !== 'company' && !isAdmin) {
+        setActiveTab('dashboard');
       }
     } else {
       prevUserUidRef.current = null;
-      if (
-        activeTab === 'dashboard' ||
-        activeTab === 'admin' ||
-        activeTab === 'company' ||
-        activeTab === 'career' ||
-        activeTab === 'profile' ||
-        activeTab === 'opportunities'
-      ) {
-        setActiveTab('home');
+      if (isProtectedAppTab(activeTab) || requestedProtectedRouteRef.current) {
+        const hadProtectedRequest = requestedProtectedRouteRef.current || isProtectedAppTab(activeTab);
+        requestedProtectedRouteRef.current = false;
+        if (isProtectedAppTab(activeTab)) {
+          setActiveTab('home');
+        }
         syncOfficialUrl('home', { replace: true });
+        if (hadProtectedRequest) {
+          setAuthMode('login');
+          setAuthNotice(
+            pendingVerificationEmail
+              ? EMAIL_NOT_VERIFIED_LOGIN_MESSAGE
+              : 'Please sign in with a verified email address to access your VirIntern dashboard.'
+          );
+          setAuthModalOpen(true);
+        }
       }
     }
-  }, [user, isAdmin, loading, activeTab]);
+  }, [user, isVerifiedSession, isAdmin, loading, activeTab, pendingVerificationEmail]);
 
   const openAuth = (mode: 'login' | 'register' = 'login') => {
     setAuthMode(mode);
@@ -190,6 +295,15 @@ export default function App() {
   };
 
   const handleSelectTab = (tab: ActiveTab) => {
+    if (isProtectedAppTab(tab) && !isVerifiedSession) {
+      setAuthNotice(
+        pendingVerificationEmail
+          ? EMAIL_NOT_VERIFIED_LOGIN_MESSAGE
+          : 'Please sign in with a verified email address to continue.'
+      );
+      openAuth('login');
+      return;
+    }
     if (tab === 'store') {
       openStoreRoute({ section: 'catalog', productSlug: null });
       return;
@@ -207,7 +321,7 @@ export default function App() {
   };
 
   const handleStartTrack = async (domain: DomainItem) => {
-    if (!user) {
+    if (!isVerifiedSession || !user) {
       openAuth('register');
       return;
     }
@@ -229,6 +343,35 @@ export default function App() {
         onOpenStorePurchases={() => openStoreRoute({ section: 'my-purchases', productSlug: null })}
         onOpenAuth={openAuth}
       />
+
+      {verificationBanner && !authModalOpen && (
+        <div className="max-w-7xl mx-auto w-full px-4 sm:px-6 pt-4 no-print">
+          <div
+            className={`p-3.5 rounded-xl border flex items-start justify-between gap-3 text-xs shadow-2xs ${
+              verificationBanner.type === 'success'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                : 'bg-red-50 border-red-200 text-red-800'
+            }`}
+          >
+            <div className="flex items-start gap-2">
+              {verificationBanner.type === 'success' ? (
+                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" />
+              ) : (
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+              )}
+              <span>{verificationBanner.message}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setVerificationBanner(null)}
+              className="p-1 rounded hover:bg-black/5 cursor-pointer"
+              aria-label="Dismiss verification notification"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {authError && !authModalOpen && (
         <div className="max-w-7xl mx-auto w-full px-4 sm:px-6 pt-4 no-print">
@@ -277,7 +420,7 @@ export default function App() {
               )}
               {activeTab === 'leaderboard' && <LeaderboardView />}
               {activeTab === 'verify' && <CertificateVerifyView />}
-              {activeTab === 'dashboard' && user && (
+              {activeTab === 'dashboard' && isVerifiedSession && user && (
                 <StudentDashboard
                   onNavigateDomains={() => handleSelectTab('domains')}
                   onNavigateCareer={() => handleSelectTab('career')}
@@ -288,7 +431,7 @@ export default function App() {
                   }}
                 />
               )}
-              {activeTab === 'career' && user && <CareerKitAndCerts />}
+              {activeTab === 'career' && isVerifiedSession && user && <CareerKitAndCerts />}
               {activeTab === 'store' && (
                 <VirInternStoreView
                   initialSection={storeInitialSection}
@@ -310,12 +453,14 @@ export default function App() {
                   onOpenAuth={openAuth}
                 />
               )}
-              {activeTab === 'opportunities' && user && (
+              {activeTab === 'opportunities' && isVerifiedSession && user && (
                 <OpportunitiesView initialView={opportunitiesInitialView} />
               )}
-              {activeTab === 'profile' && user && <ProfileSettingsView />}
-              {activeTab === 'admin' && isAdmin && <AdminPortal />}
-              {activeTab === 'company' && user?.role === 'company' && <CompanyPortal />}
+              {activeTab === 'profile' && isVerifiedSession && user && <ProfileSettingsView />}
+              {activeTab === 'admin' && isVerifiedSession && isAdmin && <AdminPortal />}
+              {activeTab === 'company' && isVerifiedSession && user?.role === 'company' && (
+                <CompanyPortal />
+              )}
             </motion.div>
           </AnimatePresence>
         )}
@@ -367,6 +512,8 @@ export default function App() {
       <AuthModal
         isOpen={authModalOpen}
         initialMode={authMode}
+        initialNotice={authNotice}
+        onClearNotice={() => setAuthNotice(null)}
         onClose={() => setAuthModalOpen(false)}
         onSuccess={handleAuthSuccess}
       />

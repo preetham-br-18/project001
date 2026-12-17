@@ -58,6 +58,7 @@ const TOKEN_COMPANY_OTHER = makeJwt({ sub: COMPANY_OTHER_UID, exp: futureExp, fi
 const TOKEN_CLAIMS_ADMIN = makeJwt({ sub: CLAIMS_ADMIN_UID, exp: futureExp, admin: true, role: 'admin', firebase: { sign_in_provider: 'google.com' } });
 const TOKEN_EXPIRED = makeJwt({ sub: STUDENT_A_UID, exp: pastExp, firebase: { sign_in_provider: 'password' } });
 const TOKEN_ANON = makeJwt({ sub: 'anon_999', exp: futureExp, firebase: { sign_in_provider: 'anonymous' } });
+const TOKEN_UNVERIFIED = makeJwt({ sub: 'unverified_uid_999', exp: futureExp, email_verified: false, firebase: { sign_in_provider: 'password' } });
 
 IDENTITIES[TOKEN_STUDENT_A] = {
   localId: STUDENT_A_UID,
@@ -95,6 +96,12 @@ IDENTITIES[TOKEN_CLAIMS_ADMIN] = {
   emailVerified: true,
   displayName: 'Claims Admin',
   customAttributes: JSON.stringify({ admin: true, role: 'admin' }),
+};
+IDENTITIES[TOKEN_UNVERIFIED] = {
+  localId: 'unverified_uid_999',
+  email: 'unverified@example.com',
+  emailVerified: false,
+  displayName: 'Unverified User',
 };
 
 // Seed test product & legacy user with passwordHash in tempDataDir before importing server.ts
@@ -701,5 +708,11 @@ describe('VirIntern Enterprise Security Audit Suite', () => {
       }
     }
     assert.equal(hit429, true, 'Expected rate limiter to trigger HTTP 429 after burst');
+
+    // Unverified Firebase ID token (emailVerified=false) must be rejected with HTTP 401
+    const unverifiedProfileRes = await reqJson('GET', '/api/users/unverified_uid_999', {
+      token: TOKEN_UNVERIFIED,
+    });
+    assert.equal(unverifiedProfileRes.status, 401);
   });
 });
