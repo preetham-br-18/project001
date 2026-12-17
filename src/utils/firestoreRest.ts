@@ -5,13 +5,13 @@ import type {
   PaidProduct,
   PublicVerificationRecord,
   PurchaseRecord,
-} from '../types';
-import { extractGoogleDriveFileId, sanitizeProductSlug } from './googleDriveUtils';
-import { normalizeProductVisibilityFlags } from './pricingUtils';
+} from '../types.ts';
+import { extractGoogleDriveFileId, sanitizeProductSlug } from './googleDriveUtils.ts';
+import { normalizeProductVisibilityFlags } from './pricingUtils.ts';
 import {
   normalizeIssuedDocumentType,
   normalizeLegacyDocumentToIssuedRecord,
-} from './documentSecurity';
+} from './documentSecurity.ts';
 
 export interface FirestoreRestDocument {
   name?: string;

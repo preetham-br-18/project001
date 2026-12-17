@@ -5,7 +5,9 @@ import {
   buildRazorpayReceipt,
   convertInrToPaise,
   determineRazorpayPaymentOutcome,
+  extractRazorpayApiErrorDetails,
   getRazorpayConfig,
+  maskRazorpayKeyId,
   verifyRazorpayPaymentSignature,
 } from './razorpayUtils.ts';
 import { getCashfreeConfig } from './cashfreeUtils.ts';
@@ -22,6 +24,27 @@ describe('Razorpay Utility & Verification Security', () => {
     assert.equal(testCfg.env, 'TEST');
     assert.equal(testCfg.mode, 'sandbox');
     assert.equal(testCfg.keyId, 'rzp_test_ABC123');
+
+    const quotedCfg = getRazorpayConfig({
+      RAZORPAY_KEY_ID: ' "rzp_test_Quoted123" \n',
+      RAZORPAY_KEY_SECRET: "'quoted_secret_456'",
+      RAZORPAY_ENV: '"test"',
+    });
+    assert.equal(quotedCfg.configured, true);
+    assert.equal(quotedCfg.keyId, 'rzp_test_Quoted123');
+    assert.equal(quotedCfg.keySecret, 'quoted_secret_456');
+    assert.equal(quotedCfg.env, 'TEST');
+
+    assert.equal(maskRazorpayKeyId('rzp_test_UCzoYBqaTcknws'), 'rzp_test_***nws');
+    assert.equal(maskRazorpayKeyId(''), '(unset)');
+
+    const err401 = extractRazorpayApiErrorDetails({
+      statusCode: 401,
+      error: { code: 'BAD_REQUEST_ERROR', description: 'Authentication failed' },
+    });
+    assert.equal(err401.httpStatus, 401);
+    assert.equal(err401.code, 'BAD_REQUEST_ERROR');
+    assert.match(err401.clientMessage, /RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET/);
 
     const liveCfg = getRazorpayConfig({
       RAZORPAY_KEY_ID: 'rzp_live_XYZ789',

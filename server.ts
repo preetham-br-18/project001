@@ -1,5 +1,4 @@
 import express from 'express';
-import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import { GoogleGenAI, Type } from '@google/genai';
 import dotenv from 'dotenv';
@@ -16,7 +15,9 @@ import {
   buildRazorpayReceipt,
   convertInrToPaise,
   determineRazorpayPaymentOutcome,
+  extractRazorpayApiErrorDetails,
   getRazorpayConfig,
+  maskRazorpayKeyId,
   verifyRazorpayPaymentSignature,
 } from './src/utils/razorpayUtils.ts';
 import {
@@ -25,8 +26,8 @@ import {
   normalizeResumeInput,
 } from './src/utils/urlValidation.ts';
 import {
-  StoreAssetKind,
-  StoreAssetMeta,
+  type StoreAssetKind,
+  type StoreAssetMeta,
   canUserAccessPurchaseDeliverable,
   isValidAssetId,
   resolveContainedAssetPath,
@@ -113,8 +114,11 @@ function getGeminiClient(): GoogleGenAI | null {
   return aiClient;
 }
 
-// Data persistence directory for trusted backend state
-const DATA_DIR = path.resolve(process.cwd(), '.data');
+// Data persistence directory for trusted backend state (use /tmp on Vercel read-only filesystem)
+const BUNDLED_DATA_DIR = path.resolve(process.cwd(), '.data');
+const DATA_DIR = process.env.VERCEL
+  ? path.join('/tmp', '.virintern-data')
+  : BUNDLED_DATA_DIR;
 if (!fs.existsSync(DATA_DIR)) {
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -129,6 +133,13 @@ function loadJsonFile<T>(filename: string, fallback: T): T {
     if (fs.existsSync(filePath)) {
       const data = fs.readFileSync(filePath, 'utf-8');
       return JSON.parse(data);
+    }
+    if (DATA_DIR !== BUNDLED_DATA_DIR) {
+      const bundledPath = path.join(BUNDLED_DATA_DIR, filename);
+      if (fs.existsSync(bundledPath)) {
+        const data = fs.readFileSync(bundledPath, 'utf-8');
+        return JSON.parse(data);
+      }
     }
   } catch (err) {
     console.warn(`Could not read ${filename}:`, err);
@@ -6787,6 +6798,7 @@ app.post('/api/razorpay/create-order', async (req, res) => {
   try {
     const authUser = await verifyFirebaseAuthRequest(req);
     if (!authUser) {
+      console.warn('[Razorpay][create-order] Rejected unauthenticated request (missing or invalid Firebase Bearer token).');
       return res.status(401).json({
         error: 'Authentication required. Please sign in to start Razorpay checkout.',
       });
@@ -6799,17 +6811,29 @@ app.post('/api/razorpay/create-order', async (req, res) => {
     }
 
     const fsAuth = await resolveFirestoreRestAuth(req);
-    let product = paidProductsStore.get(requestedProductKey);
-    if (!product && fsAuth) {
+    let product =
+      paidProductsStore.get(requestedProductKey) ||
+      (findStoreProductBySlugOrId(
+        Array.from(paidProductsStore.values()).filter((p) => !p.isDeleted) as any[],
+        requestedProductKey
+      ) as ServerPaidProduct | undefined);
+    if ((!product || process.env.VERCEL) && fsAuth) {
       const isAdminCaller = await isServerAuthorizedAdminForRequest(req, authUser);
-      product =
-        (await fetchSingleFirestorePaidProduct(
-          requestedProductKey,
-          fsAuth.token,
-          fsAuth.isServiceAccount || isAdminCaller
-        )) || undefined;
+      const remoteProduct = await fetchSingleFirestorePaidProduct(
+        requestedProductKey,
+        fsAuth.token,
+        fsAuth.isServiceAccount || isAdminCaller
+      );
+      if (remoteProduct) {
+        product = remoteProduct;
+      }
     }
     if (!product) {
+      console.warn('[Razorpay][create-order] Product not found:', {
+        requestedProductKey,
+        hasFsAuth: Boolean(fsAuth),
+        onVercel: Boolean(process.env.VERCEL),
+      });
       return res.status(404).json({ error: 'Selected paid product was not found.' });
     }
 
@@ -6818,6 +6842,13 @@ app.post('/api/razorpay/create-order', async (req, res) => {
     }
 
     if (!isProductActiveForPurchaseServer(product)) {
+      console.warn('[Razorpay][create-order] Product unavailable for purchase:', {
+        productId: product.id,
+        isActive: product.isActive,
+        isVisible: product.isVisible,
+        published: product.published,
+        status: product.status,
+      });
       return res.status(400).json({
         error: 'This offering is inactive, unpublished, or its promotional window has expired.',
       });
@@ -6861,6 +6892,10 @@ app.post('/api/razorpay/create-order', async (req, res) => {
 
     const amountPaise = convertInrToPaise(evaluation.finalAmount);
     if (amountPaise < 100) {
+      console.warn('[Razorpay][create-order] Amount below Razorpay minimum:', {
+        productId: product.id,
+        amountPaise,
+      });
       return res.status(400).json({
         error:
           'Payable total is below the Razorpay minimum (100 paise / INR 1.00). Contact an administrator for zero-cost access.',
@@ -6869,6 +6904,11 @@ app.post('/api/razorpay/create-order', async (req, res) => {
 
     const rzp = getRazorpayConfig();
     if (!rzp.configured) {
+      console.error('[Razorpay][create-order] Missing server Razorpay credentials:', {
+        hasKeyId: Boolean(rzp.keyId),
+        hasKeySecret: Boolean(rzp.keySecret),
+        env: rzp.env,
+      });
       return res.status(503).json({
         gateway: 'razorpay',
         gatewayConfigured: false,
@@ -6914,19 +6954,33 @@ app.post('/api/razorpay/create-order', async (req, res) => {
         },
       });
     } catch (apiErr: any) {
-      const safeMsg =
-        apiErr?.error?.description ||
-        apiErr?.description ||
-        'Unable to create Razorpay payment order. Please check Razorpay API configuration and try again.';
-      const statusCode = apiErr?.statusCode === 401 ? 401 : 500;
-      return res.status(statusCode).json({
+      const errInfo = extractRazorpayApiErrorDetails(apiErr);
+      console.error('[Razorpay][create-order] Razorpay SDK orders.create failed:', {
+        razorpayStatusCode: errInfo.razorpayStatusCode,
+        code: errInfo.code,
+        description: errInfo.description,
+        reason: errInfo.reason,
+        source: errInfo.source,
+        step: errInfo.step,
+        env: rzp.env,
+        keyId: maskRazorpayKeyId(rzp.keyId),
+        productId: product.id,
+        amountPaise,
+      });
+      return res.status(errInfo.httpStatus).json({
         gateway: 'razorpay',
         gatewayConfigured: true,
-        error: safeMsg,
+        gatewayErrorCode: errInfo.code,
+        error: errInfo.clientMessage,
       });
     }
 
     if (!razorpayOrder?.id) {
+      console.error('[Razorpay][create-order] Empty order response from Razorpay:', {
+        env: rzp.env,
+        keyId: maskRazorpayKeyId(rzp.keyId),
+        productId: product.id,
+      });
       return res.status(502).json({
         gateway: 'razorpay',
         gatewayConfigured: true,
@@ -6995,6 +7049,9 @@ app.post('/api/razorpay/create-order', async (req, res) => {
       purchase: safePending,
     });
   } catch (err: any) {
+    console.error('[Razorpay][create-order] Unexpected server error:', {
+      message: err?.message || 'Unknown error',
+    });
     return res.status(500).json({
       error: err?.message || 'Unable to initiate Razorpay payment order.',
     });
@@ -7079,6 +7136,10 @@ app.post('/api/razorpay/verify-payment', async (req, res) => {
       keySecret: rzp.keySecret,
     });
     if (!signatureValid) {
+      console.warn('[Razorpay][verify-payment] Signature mismatch:', {
+        purchaseId: cleanPurchaseId,
+        orderId: cleanOrderId,
+      });
       return res.status(400).json({
         error: 'Invalid Razorpay payment signature.',
       });
@@ -7113,11 +7174,21 @@ app.post('/api/razorpay/verify-payment', async (req, res) => {
     try {
       paymentDetails = await razorpayClient.payments.fetch(cleanPaymentId);
     } catch (apiErr: any) {
-      const safeMsg =
-        apiErr?.error?.description ||
-        apiErr?.description ||
-        'Could not verify payment status with Razorpay API. Please retry.';
-      return res.status(502).json({ error: safeMsg });
+      const errInfo = extractRazorpayApiErrorDetails(
+        apiErr,
+        'Could not verify payment status with Razorpay API. Please retry.'
+      );
+      console.error('[Razorpay][verify-payment] payments.fetch failed:', {
+        razorpayStatusCode: errInfo.razorpayStatusCode,
+        code: errInfo.code,
+        description: errInfo.description,
+        env: rzp.env,
+        keyId: maskRazorpayKeyId(rzp.keyId),
+        purchaseId: cleanPurchaseId,
+      });
+      return res.status(errInfo.httpStatus === 401 ? 401 : 502).json({
+        error: errInfo.clientMessage,
+      });
     }
 
     let outcome = determineRazorpayPaymentOutcome(paymentDetails, cleanOrderId, expectedPaise);
@@ -7132,10 +7203,20 @@ app.post('/api/razorpay/verify-payment', async (req, res) => {
         );
         outcome = determineRazorpayPaymentOutcome(captured, cleanOrderId, expectedPaise);
       } catch (captureErr: any) {
+        const errInfo = extractRazorpayApiErrorDetails(
+          captureErr,
+          'Razorpay payment was authorized but capture failed. Please retry verification.'
+        );
+        console.error('[Razorpay][verify-payment] payments.capture failed:', {
+          razorpayStatusCode: errInfo.razorpayStatusCode,
+          code: errInfo.code,
+          description: errInfo.description,
+          env: rzp.env,
+          keyId: maskRazorpayKeyId(rzp.keyId),
+          purchaseId: cleanPurchaseId,
+        });
         return res.status(502).json({
-          error:
-            captureErr?.error?.description ||
-            'Razorpay payment was authorized but capture failed. Please retry verification.',
+          error: errInfo.clientMessage,
         });
       }
     }
@@ -7194,6 +7275,9 @@ app.post('/api/razorpay/verify-payment', async (req, res) => {
       purchase: safeFailed,
     });
   } catch (err: any) {
+    console.error('[Razorpay][verify-payment] Unexpected server error:', {
+      message: err?.message || 'Unknown error',
+    });
     return res.status(500).json({
       error: err?.message || 'Razorpay payment verification failed.',
     });
@@ -7431,15 +7515,17 @@ recalculateLeaderboard();
 
 // Mount Vite or serve static assets in production
 function startServer() {
-  if (!isProduction) {
-    const vitePromise = createViteServer({
-      server: {
-        middlewareMode: true,
-        hmr: false,
-        ws: false,
-      },
-      appType: 'spa',
-    });
+  if (!isProduction && !process.env.VERCEL) {
+    const vitePromise = import('vite').then(({ createServer: createViteServer }) =>
+      createViteServer({
+        server: {
+          middlewareMode: true,
+          hmr: false,
+          ws: false,
+        },
+        appType: 'spa',
+      })
+    );
 
     app.use(async (req, res, next) => {
       try {

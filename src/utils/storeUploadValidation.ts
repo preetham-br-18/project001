@@ -1,4 +1,4 @@
-import type { StoreAssetKind } from './storeAssetSecurity';
+import type { StoreAssetKind } from './storeAssetSecurity.ts';
 
 export const STORE_ASSET_LIMITS_BYTES: Record<StoreAssetKind, number> = {
   cover: 5 * 1024 * 1024, // 5 MB

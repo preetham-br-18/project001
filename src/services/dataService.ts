@@ -9693,7 +9693,13 @@ class DataService {
       headers,
       body: JSON.stringify(params),
     });
-    const data = await res.json().catch(() => ({}));
+    const rawText = await res.text();
+    let data: any = {};
+    try {
+      data = rawText ? JSON.parse(rawText) : {};
+    } catch {
+      data = {};
+    }
     if (data?.purchase) {
       try {
         if (
@@ -9710,7 +9716,16 @@ class DataService {
       this.emit('purchases_refresh', Date.now());
     }
     if (!res.ok || !data?.orderId) {
-      throw new Error(data?.error || 'Could not initiate Razorpay payment order.');
+      const nonJsonHint =
+        !data?.error && rawText && !rawText.trim().startsWith('<')
+          ? rawText.trim().slice(0, 180)
+          : '';
+      const fallbackError = res.ok
+        ? 'Razorpay order response did not include an orderId.'
+        : nonJsonHint
+        ? `Razorpay order creation failed (HTTP ${res.status}): ${nonJsonHint}`
+        : `Razorpay order creation failed (HTTP ${res.status}). Check server logs and Razorpay credentials.`;
+      throw new Error(data?.error || fallbackError);
     }
     return data;
   }
@@ -9737,9 +9752,19 @@ class DataService {
       headers,
       body: JSON.stringify(params),
     });
-    const data = await res.json().catch(() => ({}));
+    const rawText = await res.text();
+    let data: any = {};
+    try {
+      data = rawText ? JSON.parse(rawText) : {};
+    } catch {
+      data = {};
+    }
     if (!data?.purchase) {
-      throw new Error(data?.error || data?.message || 'Razorpay payment verification failed.');
+      throw new Error(
+        data?.error ||
+          data?.message ||
+          `Razorpay payment verification failed (HTTP ${res.status}).`
+      );
     }
 
     const isGuest = String(data.purchase.userId || '').startsWith('guest_');

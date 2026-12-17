@@ -1,11 +1,11 @@
-import {
+import type {
   CouponValidationResult,
   MonetizationAnalytics,
   OfferCoupon,
   PaidProduct,
   PurchaseRecord,
-} from '../types';
-import { parseGoogleDriveProductUrl } from './googleDriveUtils';
+} from '../types.ts';
+import { parseGoogleDriveProductUrl } from './googleDriveUtils.ts';
 
 export function roundMoney(val: number): number {
   if (!Number.isFinite(val)) return 0;

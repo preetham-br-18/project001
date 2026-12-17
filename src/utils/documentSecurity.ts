@@ -1,16 +1,16 @@
-import {
+import type {
   DocumentTemplate,
   DocumentTemplateType,
   IssuedDocumentRecord,
   IssuedDocumentType,
   PublicVerificationRecord,
   PublicVerifiedDocument,
-} from '../types';
+} from '../types.ts';
 import {
   buildDefaultTemplateForDomain,
   deriveCodePrefix,
   getSafeThemeColor,
-} from './domainDocumentThemes';
+} from './domainDocumentThemes.ts';
 
 export function normalizeVerificationId(raw: unknown): string {
   return String(raw ?? '').trim();

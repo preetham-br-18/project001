@@ -10,12 +10,83 @@ export interface RazorpayConfig {
   configured: boolean;
 }
 
+function sanitizeEnvValue(raw: string | undefined): string {
+  let val = String(raw || '').trim();
+  if (
+    (val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
+    (val.startsWith("'") && val.endsWith("'") && val.length >= 2)
+  ) {
+    val = val.slice(1, -1).trim();
+  }
+  return val;
+}
+
+export function maskRazorpayKeyId(keyId?: string | null): string {
+  const clean = sanitizeEnvValue(keyId || '');
+  if (!clean) return '(unset)';
+  if (clean.length <= 12) return `${clean.slice(0, 4)}***`;
+  return `${clean.slice(0, 9)}***${clean.slice(-3)}`;
+}
+
+export interface SafeRazorpayApiErrorInfo {
+  httpStatus: number;
+  razorpayStatusCode: number | null;
+  code: string;
+  description: string;
+  reason?: string;
+  source?: string;
+  step?: string;
+  clientMessage: string;
+}
+
+export function extractRazorpayApiErrorDetails(
+  apiErr: any,
+  fallbackMessage = 'Unable to create Razorpay payment order. Please check Razorpay API configuration and try again.'
+): SafeRazorpayApiErrorInfo {
+  const statusNum = Number(apiErr?.statusCode ?? apiErr?.status ?? apiErr?.error?.statusCode);
+  const razorpayStatusCode = Number.isFinite(statusNum) && statusNum > 0 ? statusNum : null;
+  const code = String(apiErr?.error?.code || apiErr?.code || 'RAZORPAY_API_ERROR').trim();
+  const description = String(
+    apiErr?.error?.description ||
+      apiErr?.description ||
+      apiErr?.message ||
+      fallbackMessage
+  ).trim();
+  const reason = apiErr?.error?.reason ? String(apiErr.error.reason).trim() : undefined;
+  const source = apiErr?.error?.source ? String(apiErr.error.source).trim() : undefined;
+  const step = apiErr?.error?.step ? String(apiErr.error.step).trim() : undefined;
+
+  let httpStatus = 500;
+  let clientMessage = description || fallbackMessage;
+
+  if (razorpayStatusCode === 401 || /authentication failed/i.test(description)) {
+    httpStatus = 401;
+    clientMessage =
+      'Razorpay gateway authentication failed. Please verify RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in your server environment variables.';
+  } else if (razorpayStatusCode && razorpayStatusCode >= 400 && razorpayStatusCode < 500) {
+    httpStatus = razorpayStatusCode === 400 ? 400 : 502;
+  } else if (razorpayStatusCode && razorpayStatusCode >= 500) {
+    httpStatus = 502;
+  }
+
+  return {
+    httpStatus,
+    razorpayStatusCode,
+    code,
+    description,
+    reason,
+    source,
+    step,
+    clientMessage,
+  };
+}
+
 export function getRazorpayConfig(
   sourceEnv: Record<string, string | undefined> = process.env
 ): RazorpayConfig {
-  const keyId = String(sourceEnv.RAZORPAY_KEY_ID || '').trim();
-  const keySecret = String(sourceEnv.RAZORPAY_KEY_SECRET || '').trim();
-  const rawEnv = String(sourceEnv.RAZORPAY_ENV || 'TEST').trim().toUpperCase();
+  const keyId = sanitizeEnvValue(sourceEnv.RAZORPAY_KEY_ID);
+  const keySecret = sanitizeEnvValue(sourceEnv.RAZORPAY_KEY_SECRET);
+  const rawEnv = sanitizeEnvValue(sourceEnv.RAZORPAY_ENV || 'TEST').toUpperCase();
   const env: RazorpayEnvironment =
     rawEnv === 'LIVE' || rawEnv === 'PRODUCTION' ? 'LIVE' : 'TEST';
   const mode: 'sandbox' | 'production' = env === 'LIVE' ? 'production' : 'sandbox';

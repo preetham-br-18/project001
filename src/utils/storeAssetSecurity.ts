@@ -5,7 +5,7 @@ import {
   STORE_ASSET_LIMITS_BYTES,
   getLowerExtension,
   inferMimeFromExtension,
-} from './storeUploadValidation';
+} from './storeUploadValidation.ts';
 
 export type StoreAssetKind = 'cover' | 'preview' | 'deliverable';
 export type StoreStorageProviderId = 'supabase' | 'local';

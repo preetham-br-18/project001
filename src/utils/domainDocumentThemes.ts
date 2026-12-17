@@ -1,11 +1,11 @@
-import {
+import type {
   DocumentEmblemKey,
   DocumentPatternStyle,
   DocumentTemplate,
   DocumentTemplateType,
   DocumentThemeConfig,
   DomainItem,
-} from '../types';
+} from '../types.ts';
 
 export interface DomainThemePreset extends DocumentThemeConfig {
   domainId: string;

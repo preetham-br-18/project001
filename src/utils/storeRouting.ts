@@ -1,5 +1,5 @@
-import type { PaidProduct } from '../types';
-import { sanitizeProductSlug } from './googleDriveUtils';
+import type { PaidProduct } from '../types.ts';
+import { sanitizeProductSlug } from './googleDriveUtils.ts';
 
 export type OfficialAppTab =
   | 'home'
