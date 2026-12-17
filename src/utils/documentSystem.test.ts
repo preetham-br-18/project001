@@ -7,11 +7,22 @@ import {
 } from './domainDocumentThemes';
 import {
   buildPrivacySafeStudentIdentifier,
+  buildVerificationIdCandidates,
   generateUniqueDocumentId,
+  normalizeIssuedDocumentType,
+  normalizeLegacyDocumentToIssuedRecord,
+  normalizeVerificationId,
   resolveTemplateForDomain,
+  toPublicVerificationRecord,
   toPublicVerifiedDocument,
   validateDocumentTemplateInput,
 } from './documentSecurity';
+import {
+  decodeFirestoreDocument,
+  encodeFirestoreFields,
+  normalizeIssuedDocumentFromFirestoreDoc,
+  normalizePublicVerificationFromFirestoreDoc,
+} from './firestoreRest';
 import { DocumentTemplate, IssuedDocumentRecord } from '../types';
 
 const INITIAL_21_DOMAINS = [
@@ -236,5 +247,102 @@ describe('Domain-Specific Offer Letter & Certificate Generation System', () => {
     assert.match(offId, /^VI-OFF-2026-AIML-\d{6}$/);
     assert.match(certId, /^VI-CERT-2026-AIML-\d{6}$/);
     assert.match(appId, /^VI-APP-2026-AIML-\d{6}$/);
+  });
+
+  it('normalizes and generates lookup candidates for trimmed, case-insensitive, and space-padded IDs', () => {
+    assert.equal(normalizeVerificationId('  vi-cert-2026-web-123456  '), 'vi-cert-2026-web-123456');
+    assert.equal(normalizeVerificationId('   '), '');
+    assert.equal(normalizeVerificationId(null), '');
+    assert.deepEqual(buildVerificationIdCandidates('   '), []);
+
+    const candidates = buildVerificationIdCandidates('  vi-cert-2026-web-123456 ');
+    assert.ok(candidates.includes('vi-cert-2026-web-123456'));
+    assert.ok(candidates.includes('VI-CERT-2026-WEB-123456'));
+  });
+
+  it('adapts legacy certificate schema variants and produces strict zero-PII publicVerifications records', () => {
+    const templates = seedDefaultDocumentTemplates(INITIAL_21_DOMAINS, '2026-12-01T00:00:00.000Z');
+    const legacyRaw = {
+      certificateId: 'CERT-WEB-2025-9901',
+      verificationCode: 'CERT-WEB-2025-9901',
+      userId: 'uid_legacy_student_1',
+      userEmail: 'private.student@example.com',
+      studentName: 'Rohan Mehta',
+      domainId: 'web-dev',
+      internshipDomain: 'Web Development',
+      internshipTitle: 'Full Stack Web Intern',
+      type: 'Appreciation',
+      issuedDate: 'Jan 15, 2026',
+      duration: '30 Days (1 Month)',
+      status: 'valid',
+    };
+
+    const normalized = normalizeLegacyDocumentToIssuedRecord(legacyRaw, templates);
+    assert.ok(normalized);
+    assert.equal(normalized.documentId, 'CERT-WEB-2025-9901');
+    assert.equal(normalized.documentType, 'appreciation_certificate');
+    assert.equal(normalized.domainName, 'Web Development');
+    assert.equal(normalized.issueDate, 'Jan 15, 2026');
+    assert.equal(normalizeIssuedDocumentType('completion_certificate'), 'certificate');
+
+    const publicDoc = toPublicVerificationRecord(normalized);
+    assert.equal(publicDoc.documentId, 'CERT-WEB-2025-9901');
+    assert.equal(publicDoc.issuingOrganization, 'VirIntern');
+    assert.equal(publicDoc.authenticityVerified, true);
+    assert.equal((publicDoc as any).userId, undefined);
+    assert.equal((publicDoc as any).userEmail, undefined);
+    assert.equal((publicDoc as any).email, undefined);
+    assert.equal((publicDoc as any).revokedBy, undefined);
+  });
+
+  it('round-trips IssuedDocumentRecord and PublicVerificationRecord through Firestore REST encoding/decoding', () => {
+    const tmpl = buildDefaultTemplateForDomain({ id: 'ai-ml', name: 'AI & ML' }, 'certificate');
+    const docRecord: IssuedDocumentRecord = {
+      id: 'VI-CERT-2026-AIML-777888',
+      documentId: 'VI-CERT-2026-AIML-777888',
+      documentType: 'certificate',
+      userId: 'uid_roundtrip_1',
+      studentName: 'Ananya Verma',
+      studentIdentifier: 'VI-INT-2026-UID1',
+      domainId: 'ai-ml',
+      domainName: 'AI & ML',
+      roleTitle: tmpl.roleTitle,
+      issueDate: 'Dec 16, 2026',
+      durationLabel: '30 Days (1 Month)',
+      templateId: tmpl.id,
+      templateVersion: 1,
+      templateSnapshot: tmpl,
+      status: 'revoked',
+      revokedReason: 'Duplicate issuance corrected',
+      verificationUrl: '/?verify=VI-CERT-2026-AIML-777888',
+      createdAt: '2026-12-16T10:00:00.000Z',
+      updatedAt: '2026-12-16T11:00:00.000Z',
+    };
+
+    const encodedIssued = {
+      name: 'projects/virintern-a327c/databases/(default)/documents/issuedDocuments/VI-CERT-2026-AIML-777888',
+      fields: encodeFirestoreFields(docRecord),
+    };
+    const decodedIssued = decodeFirestoreDocument(encodedIssued);
+    assert.ok(decodedIssued);
+    assert.equal(decodedIssued.documentId, 'VI-CERT-2026-AIML-777888');
+
+    const normalizedIssued = normalizeIssuedDocumentFromFirestoreDoc(encodedIssued, [tmpl]);
+    assert.ok(normalizedIssued);
+    assert.equal(normalizedIssued.status, 'revoked');
+    assert.equal(normalizedIssued.revokedReason, 'Duplicate issuance corrected');
+
+    const publicRecord = toPublicVerificationRecord(normalizedIssued);
+    const encodedPublic = {
+      name: 'projects/virintern-a327c/databases/(default)/documents/publicVerifications/VI-CERT-2026-AIML-777888',
+      fields: encodeFirestoreFields(publicRecord),
+    };
+    const normalizedPublic = normalizePublicVerificationFromFirestoreDoc(encodedPublic);
+    assert.ok(normalizedPublic);
+    assert.equal(normalizedPublic.documentId, 'VI-CERT-2026-AIML-777888');
+    assert.equal(normalizedPublic.status, 'revoked');
+    assert.equal(normalizedPublic.authenticityVerified, false);
+    assert.equal(normalizedPublic.issuingOrganization, 'VirIntern');
+    assert.equal((normalizedPublic as any).userId, undefined);
   });
 });

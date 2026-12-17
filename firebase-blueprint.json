@@ -475,6 +475,36 @@
         "updatedAt": { "type": "string", "maxLength": 64 }
       },
       "required": ["id", "documentId", "documentType", "userId", "studentName", "studentIdentifier", "domainId", "domainName", "roleTitle", "templateId", "templateVersion", "templateSnapshot", "issueDate", "status"]
+    },
+    "PublicVerification": {
+      "title": "PublicVerification",
+      "description": "Publicly readable zero-PII verification projection for issued VirIntern offer letters and certificates",
+      "type": "object",
+      "properties": {
+        "documentId": { "type": "string", "maxLength": 128 },
+        "documentType": { "type": "string", "enum": ["offer_letter", "certificate", "completion_certificate", "appreciation_certificate"] },
+        "documentTypeLabel": { "type": "string", "maxLength": 100 },
+        "studentName": { "type": "string", "maxLength": 150 },
+        "studentIdentifier": { "type": "string", "maxLength": 64 },
+        "domainId": { "type": "string", "maxLength": 128 },
+        "domainName": { "type": "string", "maxLength": 160 },
+        "roleTitle": { "type": "string", "maxLength": 160 },
+        "issueDate": { "type": "string", "maxLength": 64 },
+        "startDate": { "type": "string", "maxLength": 64 },
+        "endDate": { "type": "string", "maxLength": 64 },
+        "completionDate": { "type": "string", "maxLength": 64 },
+        "durationLabel": { "type": "string", "maxLength": 64 },
+        "grade": { "type": "string", "maxLength": 64 },
+        "issuingOrganization": { "type": "string", "maxLength": 100 },
+        "status": { "type": "string", "enum": ["valid", "revoked"] },
+        "revokedReason": { "type": "string", "maxLength": 500 },
+        "templateVersion": { "type": "number" },
+        "authenticityVerified": { "type": "boolean" },
+        "theme": { "type": "object" },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["documentId", "documentType", "documentTypeLabel", "studentName", "studentIdentifier", "domainId", "domainName", "roleTitle", "issueDate", "durationLabel", "status", "templateVersion", "authenticityVerified"]
     }
   },
   "firestore": {
@@ -553,6 +583,10 @@
     "/issuedDocuments/{documentId}": {
       "schema": { "$ref": "#/entities/IssuedDocument" },
       "description": "Official issued Offer Letters and Certificates storing immutable template snapshots"
+    },
+    "/publicVerifications/{documentId}": {
+      "schema": { "$ref": "#/entities/PublicVerification" },
+      "description": "Zero-PII public verification projection readable by verification ID without authentication"
     }
   }
 }

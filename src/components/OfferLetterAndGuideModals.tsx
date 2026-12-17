@@ -27,28 +27,36 @@ export const OfferLetterModal: React.FC<{
     preloadedDocument || null
   );
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [retryToken, setRetryToken] = useState(0);
 
   useEffect(() => {
     if (!isOpen) return;
     if (preloadedDocument) {
       setIssuedDoc(preloadedDocument);
+      setLoadError(null);
       return;
     }
     let active = true;
     setLoading(true);
+    setLoadError(null);
     dataService
       .ensureOfferLetterForInternship(user, internship)
       .then((docRec) => {
         if (active) setIssuedDoc(docRec);
       })
-      .catch(() => {})
+      .catch((err: any) => {
+        if (active) {
+          setLoadError(err?.message || 'Unable to prepare offer letter right now.');
+        }
+      })
       .finally(() => {
         if (active) setLoading(false);
       });
     return () => {
       active = false;
     };
-  }, [isOpen, user.uid, internship.domainId, preloadedDocument]);
+  }, [isOpen, user.uid, internship.domainId, preloadedDocument, retryToken]);
 
   if (!isOpen) return null;
 
@@ -75,10 +83,23 @@ export const OfferLetterModal: React.FC<{
         </div>
 
         <div className="p-4 sm:p-8 bg-slate-100 max-h-[82vh] overflow-y-auto">
-          {loading || !issuedDoc ? (
+          {loading ? (
             <div className="py-16 flex flex-col items-center justify-center gap-2 text-xs text-slate-600">
               <Loader2 className="w-6 h-6 animate-spin text-[#0A66C2]" />
               <span>Preparing domain-matched official offer letter...</span>
+            </div>
+          ) : loadError || !issuedDoc ? (
+            <div className="py-12 px-4 flex flex-col items-center justify-center gap-3 text-center">
+              <p className="text-sm font-semibold text-red-700">
+                {loadError || 'Offer letter record could not be loaded.'}
+              </p>
+              <button
+                type="button"
+                onClick={() => setRetryToken((t) => t + 1)}
+                className="px-4 py-2 rounded-full bg-[#0A66C2] hover:bg-[#004182] text-white text-xs font-semibold cursor-pointer"
+              >
+                Retry
+              </button>
             </div>
           ) : (
             <OfficialDocumentPreview documentRecord={issuedDoc} />

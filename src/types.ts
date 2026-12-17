@@ -1117,8 +1117,12 @@ export interface PublicVerifiedDocument {
   domainName: string;
   roleTitle: string;
   issueDate: string;
+  startDate?: string;
+  endDate?: string;
+  completionDate?: string;
   durationLabel: string;
   grade?: string;
+  issuingOrganization?: string;
   status: 'valid' | 'revoked';
   revokedReason?: string;
   templateVersion: number;
@@ -1126,4 +1130,9 @@ export interface PublicVerifiedDocument {
   theme?: DocumentThemeConfig;
 }
 
+export interface PublicVerificationRecord extends PublicVerifiedDocument {
+  issuingOrganization: string;
+  createdAt: string;
+  updatedAt: string;
+}
 

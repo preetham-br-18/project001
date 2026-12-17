@@ -1091,4 +1091,236 @@ describe('VirIntern Production Firestore Security Rules', () => {
       })
     );
   });
+
+  // =========================================================================
+  // 7. PUBLIC VERIFICATIONS (ZERO-PII) & DOMAIN-KEYED CERTIFICATES
+  // =========================================================================
+  it('allows zero-PII publicVerifications get while blocking list, PII tampering, premature certs, and student revocation overrides', async () => {
+    const dbA = internADb();
+    const dbB = internBDb();
+    const pubDb = unauthDb();
+    const admDb = adminDb();
+    const domainId = 'ai-ml';
+    const internshipKey = `${INTERN_A_UID}_${domainId}`;
+    const offerId = 'VI-OFF-2026-AIML-100201';
+    const certId = 'VI-CERT-2026-AIML-100202';
+
+    // Seed domain-keyed internship at 40% progress
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(doc(ctx.firestore(), 'internships', internshipKey), {
+        id: internshipKey,
+        userId: INTERN_A_UID,
+        domainId,
+        domainName: 'AI & ML',
+        status: 'active',
+        progress: 40,
+        completedTasks: [1, 2],
+        createdAt: NOW_ISO,
+        updatedAt: NOW_ISO,
+      });
+    });
+
+    // Intern cannot write publicVerifications before issuedDocuments exists
+    await assertFails(
+      setDoc(doc(dbA, 'publicVerifications', offerId), {
+        documentId: offerId,
+        documentType: 'offer_letter',
+        documentTypeLabel: 'Official Internship Offer Letter',
+        studentName: 'Intern A',
+        studentIdentifier: 'VI-INT-2026-INTERN',
+        domainId,
+        domainName: 'AI & ML',
+        roleTitle: 'AI Research Intern',
+        issueDate: 'Dec 16, 2026',
+        durationLabel: '30 Days (1 Month)',
+        issuingOrganization: 'VirIntern',
+        status: 'valid',
+        templateVersion: 1,
+        authenticityVerified: true,
+      })
+    );
+
+    // Intern creates valid offer_letter in issuedDocuments
+    await assertSucceeds(
+      setDoc(doc(dbA, 'issuedDocuments', offerId), {
+        id: offerId,
+        documentId: offerId,
+        documentType: 'offer_letter',
+        userId: INTERN_A_UID,
+        studentName: 'Intern A',
+        studentIdentifier: 'VI-INT-2026-INTERN',
+        internshipId: internshipKey,
+        domainId,
+        domainName: 'AI & ML',
+        roleTitle: 'AI Research Intern',
+        templateId: 'ai-ml__offer_letter',
+        templateVersion: 1,
+        templateSnapshot: { headline: 'Official Offer Letter' },
+        issueDate: 'Dec 16, 2026',
+        status: 'valid',
+      })
+    );
+
+    // Intern cannot add PII (userId / userEmail) to publicVerifications
+    await assertFails(
+      setDoc(doc(dbA, 'publicVerifications', offerId), {
+        documentId: offerId,
+        documentType: 'offer_letter',
+        documentTypeLabel: 'Official Internship Offer Letter',
+        studentName: 'Intern A',
+        studentIdentifier: 'VI-INT-2026-INTERN',
+        userId: INTERN_A_UID,
+        domainId,
+        domainName: 'AI & ML',
+        roleTitle: 'AI Research Intern',
+        issueDate: 'Dec 16, 2026',
+        durationLabel: '30 Days (1 Month)',
+        issuingOrganization: 'VirIntern',
+        status: 'valid',
+        templateVersion: 1,
+        authenticityVerified: true,
+      })
+    );
+
+    // Other student (Intern B) cannot claim Intern A's publicVerification
+    await assertFails(
+      setDoc(doc(dbB, 'publicVerifications', offerId), {
+        documentId: offerId,
+        documentType: 'offer_letter',
+        documentTypeLabel: 'Official Internship Offer Letter',
+        studentName: 'Intern A',
+        studentIdentifier: 'VI-INT-2026-INTERN',
+        domainId,
+        domainName: 'AI & ML',
+        roleTitle: 'AI Research Intern',
+        issueDate: 'Dec 16, 2026',
+        durationLabel: '30 Days (1 Month)',
+        issuingOrganization: 'VirIntern',
+        status: 'valid',
+        templateVersion: 1,
+        authenticityVerified: true,
+      })
+    );
+
+    // Owner creates clean zero-PII publicVerifications entry
+    await assertSucceeds(
+      setDoc(doc(dbA, 'publicVerifications', offerId), {
+        documentId: offerId,
+        documentType: 'offer_letter',
+        documentTypeLabel: 'Official Internship Offer Letter',
+        studentName: 'Intern A',
+        studentIdentifier: 'VI-INT-2026-INTERN',
+        domainId,
+        domainName: 'AI & ML',
+        roleTitle: 'AI Research Intern',
+        issueDate: 'Dec 16, 2026',
+        durationLabel: '30 Days (1 Month)',
+        issuingOrganization: 'VirIntern',
+        status: 'valid',
+        templateVersion: 1,
+        authenticityVerified: true,
+      })
+    );
+
+    // Unauthenticated public visitor can get a single document ID, but NEVER list or read private collections
+    await assertSucceeds(getDoc(doc(pubDb, 'publicVerifications', offerId)));
+    await assertFails(getDocs(collection(pubDb, 'publicVerifications')));
+    await assertFails(getDoc(doc(pubDb, 'issuedDocuments', offerId)));
+
+    // Certificate creation rejected while progress < 100
+    await assertFails(
+      setDoc(doc(dbA, 'certificates', certId), {
+        certificateId: certId,
+        documentId: certId,
+        userId: INTERN_A_UID,
+        studentName: 'Intern A',
+        domainId,
+        type: 'Completion',
+        status: 'valid',
+      })
+    );
+
+    // Once domain-keyed internship hits 100%, cert + issuedDocument + publicVerifications succeed
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await updateDoc(doc(ctx.firestore(), 'internships', internshipKey), {
+        progress: 100,
+        status: 'completed',
+      });
+    });
+
+    await assertSucceeds(
+      setDoc(doc(dbA, 'certificates', certId), {
+        certificateId: certId,
+        documentId: certId,
+        userId: INTERN_A_UID,
+        studentName: 'Intern A',
+        domainId,
+        internshipDomain: 'AI & ML',
+        type: 'Completion',
+        status: 'valid',
+      })
+    );
+
+    await assertSucceeds(
+      setDoc(doc(dbA, 'issuedDocuments', certId), {
+        id: certId,
+        documentId: certId,
+        documentType: 'certificate',
+        userId: INTERN_A_UID,
+        studentName: 'Intern A',
+        studentIdentifier: 'VI-INT-2026-INTERN',
+        internshipId: internshipKey,
+        domainId,
+        domainName: 'AI & ML',
+        roleTitle: 'AI Research Intern',
+        templateId: 'ai-ml__certificate',
+        templateVersion: 1,
+        templateSnapshot: { headline: 'Certificate of Internship Completion' },
+        issueDate: 'Dec 16, 2026',
+        status: 'valid',
+      })
+    );
+
+    await assertSucceeds(
+      setDoc(doc(dbA, 'publicVerifications', certId), {
+        documentId: certId,
+        documentType: 'certificate',
+        documentTypeLabel: 'Certificate of Internship Completion',
+        studentName: 'Intern A',
+        studentIdentifier: 'VI-INT-2026-INTERN',
+        domainId,
+        domainName: 'AI & ML',
+        roleTitle: 'AI Research Intern',
+        issueDate: 'Dec 16, 2026',
+        durationLabel: '30 Days (1 Month)',
+        issuingOrganization: 'VirIntern',
+        status: 'valid',
+        templateVersion: 1,
+        authenticityVerified: true,
+      })
+    );
+
+    // Student cannot mutate or delete publicVerifications
+    await assertFails(
+      updateDoc(doc(dbA, 'publicVerifications', certId), {
+        studentName: 'Tampered Name',
+      })
+    );
+
+    // Admin can revoke publicVerifications, and inconsistency (revoked + authenticityVerified: true) fails
+    await assertFails(
+      updateDoc(doc(admDb, 'publicVerifications', certId), {
+        status: 'revoked',
+        authenticityVerified: true,
+      })
+    );
+    await assertSucceeds(
+      updateDoc(doc(admDb, 'publicVerifications', certId), {
+        status: 'revoked',
+        authenticityVerified: false,
+        revokedReason: 'Integrity audit',
+        updatedAt: NOW_ISO,
+      })
+    );
+  });
 });

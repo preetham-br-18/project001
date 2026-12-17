@@ -15,6 +15,7 @@ import {
   Laptop,
   Rotate3d,
   ShoppingBag,
+  AlertTriangle,
 } from 'lucide-react';
 import { DomainItem, PaidProduct, PublicVerifiedDocument } from '../types';
 import { dataService } from '../services/dataService';
@@ -870,16 +871,31 @@ export const CertificateVerifyView: React.FC = () => {
   const [certId, setCertId] = useState('');
   const [result, setResult] = useState<PublicVerifiedDocument | null>(null);
   const [searched, setSearched] = useState(false);
+  const [searchedQuery, setSearchedQuery] = useState('');
+  const [validationError, setValidationError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
   const runLookup = async (idToCheck: string) => {
     const clean = idToCheck.trim();
-    if (!clean) return;
+    setCertId(clean);
+    if (!clean) {
+      setResult(null);
+      setSearched(false);
+      setSearchedQuery('');
+      setValidationError('Please enter a certificate or offer letter verification ID.');
+      return;
+    }
+    setValidationError(null);
     setLoading(true);
     setSearched(false);
+    setResult(null);
+    setSearchedQuery(clean);
     try {
       const verified = await dataService.verifyPublicDocument(clean);
       setResult(verified);
+      setSearched(true);
+    } catch {
+      setResult(null);
       setSearched(true);
     } finally {
       setLoading(false);
@@ -904,6 +920,7 @@ export const CertificateVerifyView: React.FC = () => {
   const accentHex = getSafeThemeColor(result?.theme?.primaryColor, '#0A66C2');
   const secondaryHex = getSafeThemeColor(result?.theme?.secondaryColor, '#06B6D4');
   const surfaceHex = getSafeThemeColor(result?.theme?.surfaceTint, '#EFF6FF');
+  const isRevoked = Boolean(result && (result.status === 'revoked' || !result.authenticityVerified));
 
   return (
     <div className="max-w-3xl mx-auto px-4 sm:px-6 py-10 space-y-6">
@@ -914,7 +931,7 @@ export const CertificateVerifyView: React.FC = () => {
           </div>
           <div>
             <h1 className="text-xl font-extrabold text-slate-900 tracking-tight">
-              Public Credential & Offer Verification
+              Public Credential &amp; Offer Verification
             </h1>
             <p className="text-xs text-slate-600 mt-0.5">
               Verify the authenticity of any VirIntern Offer Letter, Completion Certificate, or Appreciation Letter
@@ -922,13 +939,16 @@ export const CertificateVerifyView: React.FC = () => {
           </div>
         </div>
 
-        <form onSubmit={handleVerify} className="flex flex-col sm:flex-row gap-2.5">
+        <form onSubmit={handleVerify} noValidate className="flex flex-col sm:flex-row gap-2.5">
           <input
             type="text"
-            required
             value={certId}
-            onChange={(e) => setCertId(e.target.value)}
+            onChange={(e) => {
+              setCertId(e.target.value);
+              if (validationError) setValidationError(null);
+            }}
             placeholder="Enter Document ID (e.g. VI-CERT-2026-AIML-104928 or VI-OFF-2026-WEB-481203)"
+            aria-label="Certificate or Offer Letter Verification ID"
             className="flex-1 px-4 py-2.5 rounded-full border border-slate-200 text-sm font-mono focus:border-[#0A66C2]"
           />
           <button
@@ -940,9 +960,25 @@ export const CertificateVerifyView: React.FC = () => {
           </button>
         </form>
 
+        {validationError && (
+          <div
+            role="alert"
+            className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs font-medium text-amber-800 flex items-center gap-2"
+          >
+            <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600" />
+            <span>{validationError}</span>
+          </div>
+        )}
+
         {searched && !result && (
-          <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-800">
-            No matching VirIntern credential or offer letter was found for &ldquo;{certId}&rdquo;.
+          <div
+            role="status"
+            className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-1"
+          >
+            <p className="font-bold">No certificate or offer letter found.</p>
+            <p className="text-amber-800">
+              No matching VirIntern credential or offer letter was found for &ldquo;{searchedQuery}&rdquo;. Please check the ID for typos and try again.
+            </p>
           </div>
         )}
 
@@ -957,8 +993,8 @@ export const CertificateVerifyView: React.FC = () => {
             >
               <div
                 style={{
-                  backgroundColor: result.authenticityVerified ? surfaceHex : '#FEF2F2',
-                  borderColor: result.authenticityVerified ? secondaryHex : '#FECACA',
+                  backgroundColor: !isRevoked ? surfaceHex : '#FEF2F2',
+                  borderColor: !isRevoked ? secondaryHex : '#FECACA',
                 }}
                 className="p-5 sm:p-6 rounded-2xl border space-y-4 text-xs"
               >
@@ -977,13 +1013,17 @@ export const CertificateVerifyView: React.FC = () => {
                     <div>
                       <span
                         className={`inline-flex items-center gap-1.5 font-bold text-sm ${
-                          result.authenticityVerified ? 'text-[#057642]' : 'text-red-700'
+                          !isRevoked ? 'text-[#057642]' : 'text-red-700'
                         }`}
                       >
-                        <CheckCircle2 className="w-4 h-4" />
-                        {result.authenticityVerified
+                        {!isRevoked ? (
+                          <CheckCircle2 className="w-4 h-4" />
+                        ) : (
+                          <AlertTriangle className="w-4 h-4" />
+                        )}
+                        {!isRevoked
                           ? 'Authentic VirIntern Credential (VALID)'
-                          : 'Credential Revoked / Inactive (REVOKED)'}
+                          : 'Document Revoked'}
                       </span>
                       <p className="text-[11px] text-slate-600 mt-0.5">
                         {result.documentTypeLabel} · Template v{result.templateVersion}
@@ -992,7 +1032,7 @@ export const CertificateVerifyView: React.FC = () => {
                   </div>
                   <span
                     className={`px-3 py-1 rounded-full font-bold uppercase tracking-wider text-[11px] ${
-                      result.authenticityVerified
+                      !isRevoked
                         ? 'bg-emerald-600 text-white'
                         : 'bg-red-600 text-white'
                     }`}
@@ -1004,7 +1044,7 @@ export const CertificateVerifyView: React.FC = () => {
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-3 border-t border-slate-200/80">
                   <div>
                     <p className="text-[10px] uppercase tracking-wider font-semibold text-slate-500">
-                      Document ID
+                      Verification ID
                     </p>
                     <p className="font-mono font-bold text-slate-900 mt-0.5 tabular-nums">
                       {result.documentId}
@@ -1012,21 +1052,27 @@ export const CertificateVerifyView: React.FC = () => {
                   </div>
                   <div>
                     <p className="text-[10px] uppercase tracking-wider font-semibold text-slate-500">
-                      Recipient Name
+                      Recipient Full Name
                     </p>
                     <p className="font-bold text-slate-900 mt-0.5">{result.studentName}</p>
                   </div>
                   <div>
                     <p className="text-[10px] uppercase tracking-wider font-semibold text-slate-500">
-                      Student Identifier
+                      Document Type
                     </p>
-                    <p className="font-mono font-semibold text-slate-800 mt-0.5 tabular-nums">
-                      {result.studentIdentifier}
+                    <p className="font-semibold text-slate-800 mt-0.5">{result.documentTypeLabel}</p>
+                  </div>
+                  <div>
+                    <p className="text-[10px] uppercase tracking-wider font-semibold text-slate-500">
+                      Issuing Organization
+                    </p>
+                    <p className="font-semibold text-slate-800 mt-0.5">
+                      {result.issuingOrganization || 'VirIntern'}
                     </p>
                   </div>
                   <div>
                     <p className="text-[10px] uppercase tracking-wider font-semibold text-slate-500">
-                      Internship Domain & Role
+                      Internship Domain &amp; Role
                     </p>
                     <p style={{ color: accentHex }} className="font-bold mt-0.5">
                       {result.domainName} ({result.roleTitle})
@@ -1034,10 +1080,18 @@ export const CertificateVerifyView: React.FC = () => {
                   </div>
                   <div>
                     <p className="text-[10px] uppercase tracking-wider font-semibold text-slate-500">
-                      Issue Date & Duration
+                      Issue Date &amp; Duration
                     </p>
                     <p className="font-semibold text-slate-800 mt-0.5 tabular-nums">
                       {result.issueDate} · {result.durationLabel}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[10px] uppercase tracking-wider font-semibold text-slate-500">
+                      Student Identifier
+                    </p>
+                    <p className="font-mono font-semibold text-slate-800 mt-0.5 tabular-nums">
+                      {result.studentIdentifier}
                     </p>
                   </div>
                   {result.grade && (
@@ -1050,14 +1104,14 @@ export const CertificateVerifyView: React.FC = () => {
                   )}
                 </div>
 
-                {result.status === 'revoked' && result.revokedReason && (
+                {isRevoked && (
                   <div className="p-3 rounded-xl bg-white border border-red-200 text-red-700 font-medium">
-                    Revocation Notice: {result.revokedReason}
+                    Document Revoked: {result.revokedReason || 'This credential has been revoked by a VirIntern administrator.'}
                   </div>
                 )}
               </div>
 
-              {result.authenticityVerified && result.documentType !== 'offer_letter' && (
+              {!isRevoked && result.documentType !== 'offer_letter' && (
                 <LazyBoundary fallback={null}>
                   <Section3DShowcase
                     kind="certificate"

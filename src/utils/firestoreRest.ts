@@ -1,12 +1,66 @@
-import type { OfferCoupon, PaidProduct, PurchaseRecord } from '../types';
+import type {
+  DocumentTemplate,
+  IssuedDocumentRecord,
+  OfferCoupon,
+  PaidProduct,
+  PublicVerificationRecord,
+  PurchaseRecord,
+} from '../types';
 import { extractGoogleDriveFileId, sanitizeProductSlug } from './googleDriveUtils';
 import { normalizeProductVisibilityFlags } from './pricingUtils';
+import {
+  normalizeIssuedDocumentType,
+  normalizeLegacyDocumentToIssuedRecord,
+} from './documentSecurity';
 
 export interface FirestoreRestDocument {
   name?: string;
   fields?: Record<string, any>;
   createTime?: string;
   updateTime?: string;
+}
+
+export function encodeFirestoreRestValue(value: any): any {
+  if (value === null) return { nullValue: null };
+  if (typeof value === 'boolean') return { booleanValue: value };
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return undefined;
+    return Number.isInteger(value)
+      ? { integerValue: String(value) }
+      : { doubleValue: value };
+  }
+  if (typeof value === 'string') return { stringValue: value };
+  if (value instanceof Date) return { timestampValue: value.toISOString() };
+  if (Array.isArray(value)) {
+    const encoded = value
+      .map(encodeFirestoreRestValue)
+      .filter((item) => item !== undefined);
+    return { arrayValue: { values: encoded } };
+  }
+  if (typeof value === 'object') {
+    const fields: Record<string, any> = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (v === undefined) continue;
+      const encoded = encodeFirestoreRestValue(v);
+      if (encoded !== undefined) {
+        fields[k] = encoded;
+      }
+    }
+    return { mapValue: { fields } };
+  }
+  return undefined;
+}
+
+export function encodeFirestoreFields(obj: Record<string, any>): Record<string, any> {
+  const fields: Record<string, any> = {};
+  for (const [k, v] of Object.entries(obj || {})) {
+    if (v === undefined) continue;
+    const encoded = encodeFirestoreRestValue(v);
+    if (encoded !== undefined) {
+      fields[k] = encoded;
+    }
+  }
+  return fields;
 }
 
 export function decodeFirestoreRestValue(value: any): any {
@@ -62,6 +116,59 @@ export function decodeFirestoreDocument<T = Record<string, any>>(
     out.createdAt = doc.createTime;
   }
   return out as T & { id: string };
+}
+
+export function normalizeIssuedDocumentFromFirestoreDoc(
+  doc: FirestoreRestDocument,
+  templates: DocumentTemplate[] = []
+): IssuedDocumentRecord | null {
+  const raw = decodeFirestoreDocument<Record<string, any>>(doc);
+  if (!raw) return null;
+  return normalizeLegacyDocumentToIssuedRecord(raw, templates, raw.id);
+}
+
+export function normalizePublicVerificationFromFirestoreDoc(
+  doc: FirestoreRestDocument
+): PublicVerificationRecord | null {
+  const raw = decodeFirestoreDocument<Record<string, any>>(doc);
+  if (!raw) return null;
+  const documentId = String(raw.documentId || raw.id || '').trim();
+  if (!documentId || !raw.studentName) return null;
+  const documentType = normalizeIssuedDocumentType(raw.documentType, documentId);
+  const status: 'valid' | 'revoked' =
+    String(raw.status || '').toLowerCase() === 'revoked' ? 'revoked' : 'valid';
+  return {
+    documentId,
+    documentType,
+    documentTypeLabel:
+      String(raw.documentTypeLabel || '').trim() ||
+      (documentType === 'offer_letter'
+        ? 'Official Internship Offer Letter'
+        : documentType === 'appreciation_certificate'
+        ? 'Certificate of Appreciation'
+        : 'Certificate of Internship Completion'),
+    studentName: String(raw.studentName),
+    studentIdentifier: String(raw.studentIdentifier || 'VI-INT-VERIFIED'),
+    domainId: String(raw.domainId || 'web-dev'),
+    domainName: String(raw.domainName || 'Virtual Internship'),
+    roleTitle: String(raw.roleTitle || 'Virtual Intern'),
+    issueDate: String(raw.issueDate || 'Issued'),
+    ...(raw.startDate ? { startDate: String(raw.startDate) } : {}),
+    ...(raw.endDate ? { endDate: String(raw.endDate) } : {}),
+    ...(raw.completionDate ? { completionDate: String(raw.completionDate) } : {}),
+    durationLabel: String(raw.durationLabel || '30 Days (1 Month)'),
+    ...(raw.grade ? { grade: String(raw.grade) } : {}),
+    issuingOrganization: String(raw.issuingOrganization || 'VirIntern'),
+    status,
+    ...(status === 'revoked'
+      ? { revokedReason: String(raw.revokedReason || 'Revoked by administrator') }
+      : {}),
+    templateVersion: Number(raw.templateVersion || 1),
+    authenticityVerified: status === 'valid',
+    ...(raw.theme && typeof raw.theme === 'object' ? { theme: raw.theme } : {}),
+    createdAt: String(raw.createdAt || new Date().toISOString()),
+    updatedAt: String(raw.updatedAt || raw.createdAt || new Date().toISOString()),
+  };
 }
 
 export function normalizePaidProductFromFirestoreDoc(

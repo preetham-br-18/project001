@@ -252,16 +252,55 @@ service cloud.firestore {
         ]) &&
         data.id is string && data.id == documentId && data.id.size() <= 128 &&
         data.documentId is string && data.documentId == documentId &&
-        data.documentType is string && data.documentType in ['offer_letter', 'certificate', 'appreciation_certificate'] &&
+        data.documentType is string && data.documentType in ['offer_letter', 'certificate', 'completion_certificate', 'appreciation_certificate'] &&
         data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
         data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 150 &&
         data.studentIdentifier is string && data.studentIdentifier.size() >= 4 && data.studentIdentifier.size() <= 64 &&
         data.domainId is string && data.domainId.size() >= 1 && data.domainId.size() <= 128 &&
         data.domainName is string && data.domainName.size() >= 1 && data.domainName.size() <= 160 &&
+        data.roleTitle is string && data.roleTitle.size() >= 1 && data.roleTitle.size() <= 160 &&
         data.templateId is string && data.templateId.size() >= 1 && data.templateId.size() <= 160 &&
         data.templateVersion is number && data.templateVersion >= 1 &&
         data.templateSnapshot is map &&
+        data.issueDate is string && data.issueDate.size() >= 1 && data.issueDate.size() <= 64 &&
         data.status is string && data.status in ['valid', 'revoked'];
+    }
+
+    function isValidPublicVerification(data, documentId) {
+      return data.keys().hasAll([
+          'documentId', 'documentType', 'documentTypeLabel', 'studentName',
+          'studentIdentifier', 'domainId', 'domainName', 'roleTitle',
+          'issueDate', 'durationLabel', 'status', 'templateVersion', 'authenticityVerified'
+        ]) &&
+        data.keys().hasOnly([
+          'documentId', 'documentType', 'documentTypeLabel', 'studentName',
+          'studentIdentifier', 'domainId', 'domainName', 'roleTitle',
+          'issueDate', 'startDate', 'endDate', 'completionDate', 'durationLabel',
+          'grade', 'issuingOrganization', 'status', 'revokedReason',
+          'templateVersion', 'authenticityVerified', 'theme', 'createdAt', 'updatedAt'
+        ]) &&
+        data.documentId is string && data.documentId == documentId && data.documentId.size() >= 1 && data.documentId.size() <= 128 &&
+        data.documentType is string && data.documentType in ['offer_letter', 'certificate', 'completion_certificate', 'appreciation_certificate'] &&
+        data.documentTypeLabel is string && data.documentTypeLabel.size() >= 1 && data.documentTypeLabel.size() <= 100 &&
+        data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 150 &&
+        data.studentIdentifier is string && data.studentIdentifier.size() >= 4 && data.studentIdentifier.size() <= 64 &&
+        data.domainId is string && data.domainId.size() >= 1 && data.domainId.size() <= 128 &&
+        data.domainName is string && data.domainName.size() >= 1 && data.domainName.size() <= 160 &&
+        data.roleTitle is string && data.roleTitle.size() >= 1 && data.roleTitle.size() <= 160 &&
+        data.issueDate is string && data.issueDate.size() >= 1 && data.issueDate.size() <= 64 &&
+        data.durationLabel is string && data.durationLabel.size() >= 1 && data.durationLabel.size() <= 64 &&
+        data.status is string && data.status in ['valid', 'revoked'] &&
+        data.templateVersion is number && data.templateVersion >= 1 &&
+        data.authenticityVerified is bool && data.authenticityVerified == (data.status == 'valid') &&
+        (!('startDate' in data) || (data.startDate is string && data.startDate.size() <= 64)) &&
+        (!('endDate' in data) || (data.endDate is string && data.endDate.size() <= 64)) &&
+        (!('completionDate' in data) || (data.completionDate is string && data.completionDate.size() <= 64)) &&
+        (!('grade' in data) || (data.grade is string && data.grade.size() <= 64)) &&
+        (!('issuingOrganization' in data) || (data.issuingOrganization is string && data.issuingOrganization.size() <= 100)) &&
+        (!('revokedReason' in data) || (data.status == 'revoked' && data.revokedReason is string && data.revokedReason.size() <= 500)) &&
+        (!('theme' in data) || data.theme is map) &&
+        (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 64)) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
     }
 
     function isValidNotification(data, notifId) {
@@ -943,8 +982,20 @@ service cloud.firestore {
         isAdmin() ||
         (
           incoming().userId == request.auth.uid &&
-          exists(/databases/$(database)/documents/internships/$(request.auth.uid)) &&
-          get(/databases/$(database)/documents/internships/$(request.auth.uid)).data.progress == 100
+          incoming().status == 'valid' &&
+          (
+            (
+              exists(/databases/$(database)/documents/internships/$(request.auth.uid)) &&
+              get(/databases/$(database)/documents/internships/$(request.auth.uid)).data.progress == 100
+            ) ||
+            (
+              'domainId' in incoming() &&
+              incoming().domainId is string &&
+              incoming().domainId.size() <= 128 &&
+              exists(/databases/$(database)/documents/internships/$(request.auth.uid + '_' + incoming().domainId)) &&
+              get(/databases/$(database)/documents/internships/$(request.auth.uid + '_' + incoming().domainId)).data.progress == 100
+            )
+          )
         )
       );
       allow update, delete: if isAdmin() && isValidId(certificateId);
@@ -975,11 +1026,45 @@ service cloud.firestore {
             (
               exists(/databases/$(database)/documents/internships/$(request.auth.uid)) &&
               get(/databases/$(database)/documents/internships/$(request.auth.uid)).data.progress == 100
+            ) ||
+            (
+              exists(/databases/$(database)/documents/internships/$(request.auth.uid + '_' + incoming().domainId)) &&
+              get(/databases/$(database)/documents/internships/$(request.auth.uid + '_' + incoming().domainId)).data.progress == 100
             )
           )
         )
       );
       allow update, delete: if isAdmin() && isValidId(documentId);
+    }
+
+    match /publicVerifications/{documentId} {
+      allow get: if isValidId(documentId);
+      allow list: if false;
+      allow create: if isAuthenticated() && isValidId(documentId) && isValidPublicVerification(incoming(), documentId) && (
+        isAdmin() ||
+        (
+          incoming().status == 'valid' &&
+          incoming().authenticityVerified == true &&
+          !('revokedReason' in incoming()) &&
+          (
+            (
+              exists(/databases/$(database)/documents/issuedDocuments/$(documentId)) &&
+              get(/databases/$(database)/documents/issuedDocuments/$(documentId)).data.userId == request.auth.uid &&
+              get(/databases/$(database)/documents/issuedDocuments/$(documentId)).data.status == 'valid' &&
+              incoming().studentName == get(/databases/$(database)/documents/issuedDocuments/$(documentId)).data.studentName &&
+              incoming().domainId == get(/databases/$(database)/documents/issuedDocuments/$(documentId)).data.domainId
+            ) ||
+            (
+              exists(/databases/$(database)/documents/certificates/$(documentId)) &&
+              get(/databases/$(database)/documents/certificates/$(documentId)).data.userId == request.auth.uid &&
+              get(/databases/$(database)/documents/certificates/$(documentId)).data.status == 'valid' &&
+              incoming().studentName == get(/databases/$(database)/documents/certificates/$(documentId)).data.studentName
+            )
+          )
+        )
+      );
+      allow update: if isAdmin() && isValidId(documentId) && isValidPublicVerification(incoming(), documentId);
+      allow delete: if isAdmin() && isValidId(documentId);
     }
 
     match /notifications/{notificationId} {

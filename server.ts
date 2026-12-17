@@ -37,8 +37,12 @@ import {
 } from './src/utils/domainDocumentThemes.ts';
 import {
   buildPrivacySafeStudentIdentifier,
+  buildVerificationIdCandidates,
   generateUniqueDocumentId,
+  normalizeLegacyDocumentToIssuedRecord,
+  normalizeVerificationId,
   resolveTemplateForDomain,
+  toPublicVerificationRecord,
   toPublicVerifiedDocument,
   validateDocumentTemplateInput,
 } from './src/utils/documentSecurity.ts';
@@ -57,8 +61,12 @@ import {
 } from './src/utils/pricingUtils.ts';
 import {
   type FirestoreRestDocument,
+  decodeFirestoreDocument,
+  encodeFirestoreFields,
+  normalizeIssuedDocumentFromFirestoreDoc,
   normalizeOfferFromFirestoreDoc,
   normalizePaidProductFromFirestoreDoc,
+  normalizePublicVerificationFromFirestoreDoc,
   normalizePurchaseFromFirestoreDoc,
 } from './src/utils/firestoreRest.ts';
 import { findStoreProductBySlugOrId } from './src/utils/storeRouting.ts';
@@ -1229,6 +1237,253 @@ async function fetchFirestorePurchaseToStore(
       }
     }
   }
+  return null;
+}
+
+async function upsertFirestoreDocRest(
+  collectionName: string,
+  documentId: string,
+  payload: Record<string, any>,
+  authToken?: string | null
+): Promise<boolean> {
+  const cleanId = String(documentId || '').trim();
+  if (!authToken || !/^[a-zA-Z0-9_-]{1,128}$/.test(cleanId)) return false;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4500);
+  try {
+    const fields = encodeFirestoreFields(payload);
+    const resp = await fetch(
+      `${getFirestoreDocumentsBaseUrl()}/${encodeURIComponent(collectionName)}/${encodeURIComponent(cleanId)}`,
+      {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${authToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ fields }),
+        signal: controller.signal,
+      }
+    );
+    return resp.ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchSingleFirestoreDocRest(
+  collectionName: string,
+  documentId: string,
+  authToken?: string | null
+): Promise<FirestoreRestDocument | null> {
+  const cleanId = String(documentId || '').trim();
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(cleanId)) return null;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3500);
+  try {
+    const headers: Record<string, string> = {};
+    let url = `${getFirestoreDocumentsBaseUrl()}/${encodeURIComponent(collectionName)}/${encodeURIComponent(cleanId)}`;
+    if (authToken) {
+      headers.Authorization = `Bearer ${authToken}`;
+    } else if (FIREBASE_WEB_API_KEY) {
+      url += `?key=${encodeURIComponent(FIREBASE_WEB_API_KEY)}`;
+    }
+    const resp = await fetch(url, { headers, signal: controller.signal });
+    if (!resp.ok) return null;
+    const data = (await resp.json().catch(() => null)) as FirestoreRestDocument | null;
+    return data && data.fields ? data : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function mergeIssuedDocIntoLocalStore(docRec: IssuedDocumentRecord): boolean {
+  if (!docRec?.documentId) return false;
+  const existing = issuedDocumentsStore.get(docRec.documentId);
+  if (!existing) {
+    issuedDocumentsStore.set(docRec.documentId, docRec);
+    return true;
+  }
+  const existingTs = parseTimestampMs(existing.updatedAt || existing.createdAt);
+  const nextTs = parseTimestampMs(docRec.updatedAt || docRec.createdAt);
+  if (
+    (docRec.status === 'revoked' && existing.status !== 'revoked') ||
+    (existing.status !== 'revoked' && nextTs > existingTs) ||
+    (docRec.status === 'revoked' && existing.status === 'revoked' && nextTs > existingTs)
+  ) {
+    issuedDocumentsStore.set(docRec.documentId, docRec);
+    return true;
+  }
+  return false;
+}
+
+async function syncIssuedDocumentsForUserFromFirestore(
+  userId: string,
+  authToken?: string | null
+): Promise<boolean> {
+  if (!authToken || !userId) return false;
+  const docs = await runFirestoreStructuredQuery(authToken, {
+    from: [{ collectionId: 'issuedDocuments' }],
+    where: {
+      fieldFilter: {
+        field: { fieldPath: 'userId' },
+        op: 'EQUAL',
+        value: { stringValue: userId },
+      },
+    },
+    limit: 100,
+  });
+  if (docs.length === 0) return false;
+  const templates = Array.from(documentTemplatesStore.values());
+  let changed = false;
+  for (const d of docs) {
+    const parsed = normalizeIssuedDocumentFromFirestoreDoc(d, templates);
+    if (parsed && mergeIssuedDocIntoLocalStore(parsed)) {
+      changed = true;
+    }
+  }
+  if (changed) {
+    saveJsonFile('issued_documents.json', Object.fromEntries(issuedDocumentsStore));
+  }
+  return changed;
+}
+
+async function syncAllIssuedDocumentsFromFirestore(
+  authToken?: string | null
+): Promise<boolean> {
+  if (!authToken) return false;
+  const docs = await runFirestoreStructuredQuery(authToken, {
+    from: [{ collectionId: 'issuedDocuments' }],
+    limit: 500,
+  });
+  if (docs.length === 0) return false;
+  const templates = Array.from(documentTemplatesStore.values());
+  let changed = false;
+  for (const d of docs) {
+    const parsed = normalizeIssuedDocumentFromFirestoreDoc(d, templates);
+    if (parsed && mergeIssuedDocIntoLocalStore(parsed)) {
+      changed = true;
+    }
+  }
+  if (changed) {
+    saveJsonFile('issued_documents.json', Object.fromEntries(issuedDocumentsStore));
+  }
+  return changed;
+}
+
+async function persistIssuedDocumentToFirestoreRest(
+  docRec: IssuedDocumentRecord,
+  authToken?: string | null,
+  legacyCert?: Record<string, any> | null
+): Promise<void> {
+  if (!authToken || !docRec?.documentId) return;
+  const issuedPayload = { ...docRec, id: docRec.id || docRec.documentId };
+  const publicPayload = toPublicVerificationRecord(docRec);
+  await upsertFirestoreDocRest('issuedDocuments', docRec.documentId, issuedPayload, authToken);
+  const writes: Promise<boolean>[] = [
+    upsertFirestoreDocRest('publicVerifications', docRec.documentId, publicPayload, authToken),
+  ];
+  if (legacyCert && legacyCert.certificateId) {
+    writes.push(
+      upsertFirestoreDocRest('certificates', String(legacyCert.certificateId), legacyCert, authToken)
+    );
+  }
+  await Promise.all(writes);
+}
+
+async function lookupPublicVerificationAcrossStores(
+  rawId: string,
+  req?: express.Request
+) {
+  const candidates = buildVerificationIdCandidates(rawId);
+  if (candidates.length === 0) return null;
+  const lowerSet = new Set(candidates.map((c) => c.toLowerCase()));
+  const templates = Array.from(documentTemplatesStore.values());
+
+  let docMatch: IssuedDocumentRecord | undefined;
+  for (const cand of candidates) {
+    docMatch = issuedDocumentsStore.get(cand);
+    if (docMatch) break;
+  }
+  if (!docMatch) {
+    docMatch = Array.from(issuedDocumentsStore.values()).find(
+      (d) => d?.documentId && lowerSet.has(d.documentId.toLowerCase())
+    );
+  }
+
+  // Always check Firestore publicVerifications (unauthenticated public single-doc GET works by rules)
+  let firestorePublicMatch = null;
+  for (const cand of candidates) {
+    const restDoc = await fetchSingleFirestoreDocRest('publicVerifications', cand);
+    if (restDoc) {
+      firestorePublicMatch = normalizePublicVerificationFromFirestoreDoc(restDoc);
+      if (firestorePublicMatch) break;
+    }
+  }
+
+  if (docMatch) {
+    const localVerified = toPublicVerifiedDocument(docMatch);
+    if (firestorePublicMatch && firestorePublicMatch.status === 'revoked' && localVerified.status !== 'revoked') {
+      docMatch.status = 'revoked';
+      docMatch.revokedReason = firestorePublicMatch.revokedReason || 'Revoked by administrator';
+      issuedDocumentsStore.set(docMatch.documentId, docMatch);
+      saveJsonFile('issued_documents.json', Object.fromEntries(issuedDocumentsStore));
+      return firestorePublicMatch;
+    }
+    return localVerified;
+  }
+
+  if (firestorePublicMatch) {
+    return firestorePublicMatch;
+  }
+
+  // Check local legacy certificatesStore
+  let legacyCert: any;
+  for (const cand of candidates) {
+    legacyCert = certificatesStore.get(cand);
+    if (legacyCert) break;
+  }
+  if (!legacyCert) {
+    legacyCert = Array.from(certificatesStore.values()).find(
+      (c) =>
+        (c?.certificateId && lowerSet.has(String(c.certificateId).toLowerCase())) ||
+        (c?.documentId && lowerSet.has(String(c.documentId).toLowerCase()))
+    );
+  }
+  if (legacyCert) {
+    const normalized = normalizeLegacyDocumentToIssuedRecord(legacyCert, templates);
+    if (normalized) return toPublicVerifiedDocument(normalized);
+  }
+
+  // Check Firestore issuedDocuments / certificates via service account or caller Bearer token
+  const fsAuth = await resolveFirestoreRestAuth(req);
+  if (fsAuth?.token) {
+    for (const cand of candidates) {
+      const issuedRest = await fetchSingleFirestoreDocRest('issuedDocuments', cand, fsAuth.token);
+      if (issuedRest) {
+        const parsed = normalizeIssuedDocumentFromFirestoreDoc(issuedRest, templates);
+        if (parsed) {
+          mergeIssuedDocIntoLocalStore(parsed);
+          saveJsonFile('issued_documents.json', Object.fromEntries(issuedDocumentsStore));
+          return toPublicVerifiedDocument(parsed);
+        }
+      }
+      const certRest = await fetchSingleFirestoreDocRest('certificates', cand, fsAuth.token);
+      if (certRest) {
+        const decoded = decodeFirestoreDocument<Record<string, any>>(certRest);
+        const parsed = normalizeLegacyDocumentToIssuedRecord(decoded, templates, cand);
+        if (parsed) {
+          return toPublicVerifiedDocument(parsed);
+        }
+      }
+    }
+  }
+
   return null;
 }
 
@@ -4364,6 +4619,10 @@ app.get('/api/documents/my', async (req, res) => {
     if (!authUser) {
       return res.status(401).json({ error: 'Authentication required.' });
     }
+    const fsAuth = await resolveFirestoreRestAuth(req);
+    if (fsAuth?.token) {
+      await syncIssuedDocumentsForUserFromFirestore(authUser.uid, fsAuth.token);
+    }
     const documents = Array.from(issuedDocumentsStore.values())
       .filter((d) => d.userId === authUser.uid)
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
@@ -4376,8 +4635,12 @@ app.get('/api/documents/my', async (req, res) => {
 app.get('/api/documents/admin', async (req, res) => {
   try {
     const authUser = await verifyFirebaseAuthRequest(req);
-    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
+    if (!authUser || !(await isServerAuthorizedAdminForRequest(req, authUser))) {
       return res.status(403).json({ error: 'Administrator privileges required.' });
+    }
+    const fsAuth = await resolveFirestoreRestAuth(req);
+    if (fsAuth?.token) {
+      await syncAllIssuedDocumentsFromFirestore(fsAuth.token);
     }
     const documents = Array.from(issuedDocumentsStore.values()).sort(
       (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
@@ -4395,11 +4658,7 @@ app.post('/api/documents/offer-letter/generate', async (req, res) => {
       return res.status(401).json({ error: 'Authentication required to generate an offer letter.' });
     }
 
-    const isAdminCaller = isServerAuthorizedAdmin(
-      authUser.uid,
-      authUser.email,
-      authUser.emailVerified
-    );
+    const isAdminCaller = await isServerAuthorizedAdminForRequest(req, authUser);
     const targetUserId = String(req.body?.userId || authUser.uid).trim();
     if (!isAdminCaller && targetUserId !== authUser.uid) {
       return res.status(403).json({ error: 'You cannot generate offer letters for another user.' });
@@ -4420,6 +4679,11 @@ app.post('/api/documents/offer-letter/generate', async (req, res) => {
       return res.status(403).json({ error: 'Internship domain mismatch detected.' });
     }
 
+    const fsAuth = await resolveFirestoreRestAuth(req);
+    if (fsAuth?.token) {
+      await syncIssuedDocumentsForUserFromFirestore(targetUserId, fsAuth.token);
+    }
+
     // Return existing valid offer letter for (userId, domainId) to preserve template snapshot & ID
     const existingValid = Array.from(issuedDocumentsStore.values()).find(
       (d) =>
@@ -4429,12 +4693,14 @@ app.post('/api/documents/offer-letter/generate', async (req, res) => {
         d.status === 'valid'
     );
     if (existingValid) {
+      if (fsAuth?.token) {
+        await persistIssuedDocumentToFirestoreRest(existingValid, fsAuth.token).catch(() => {});
+      }
       return res.json({ success: true, document: existingValid, existing: true });
     }
 
     const templates = Array.from(documentTemplatesStore.values());
     const tpl = resolveTemplateForDomain(templates, domainId, domainName, 'offer_letter');
-    // Strict domain match enforcement
     if (tpl.domainId !== domainId) {
       return res.status(500).json({ error: 'Resolved template does not match requested domainId.' });
     }
@@ -4478,6 +4744,9 @@ app.post('/api/documents/offer-letter/generate', async (req, res) => {
 
     issuedDocumentsStore.set(documentId, issuedDoc);
     saveJsonFile('issued_documents.json', Object.fromEntries(issuedDocumentsStore));
+    if (fsAuth?.token) {
+      await persistIssuedDocumentToFirestoreRest(issuedDoc, fsAuth.token).catch(() => {});
+    }
     broadcastEvent('issued_documents_updated', { document: issuedDoc });
 
     return res.json({ success: true, document: issuedDoc, existing: false });
@@ -4493,11 +4762,7 @@ app.post('/api/documents/certificates/generate', async (req, res) => {
       return res.status(401).json({ error: 'Authentication required to generate certificates.' });
     }
 
-    const isAdminCaller = isServerAuthorizedAdmin(
-      authUser.uid,
-      authUser.email,
-      authUser.emailVerified
-    );
+    const isAdminCaller = await isServerAuthorizedAdminForRequest(req, authUser);
     const targetUserId = String(req.body?.userId || authUser.uid).trim();
     if (!isAdminCaller && targetUserId !== authUser.uid) {
       return res.status(403).json({ error: 'Unauthorized certificate generation request.' });
@@ -4534,6 +4799,11 @@ app.post('/api/documents/certificates/generate', async (req, res) => {
       });
     }
 
+    const fsAuth = await resolveFirestoreRestAuth(req);
+    if (fsAuth?.token) {
+      await syncIssuedDocumentsForUserFromFirestore(targetUserId, fsAuth.token);
+    }
+
     const existingCompletion = Array.from(issuedDocumentsStore.values()).find(
       (d) =>
         d.userId === targetUserId &&
@@ -4549,6 +4819,12 @@ app.post('/api/documents/certificates/generate', async (req, res) => {
         d.status === 'valid'
     );
     if (existingCompletion && existingAppreciation) {
+      if (fsAuth?.token) {
+        await Promise.all([
+          persistIssuedDocumentToFirestoreRest(existingCompletion, fsAuth.token).catch(() => {}),
+          persistIssuedDocumentToFirestoreRest(existingAppreciation, fsAuth.token).catch(() => {}),
+        ]);
+      }
       return res.json({
         success: true,
         completionDocument: existingCompletion,
@@ -4573,6 +4849,7 @@ app.post('/api/documents/certificates/generate', async (req, res) => {
     const studentIdentifier = buildPrivacySafeStudentIdentifier(targetUserId);
     const snapshot = buildTemplateSnapshot(tpl);
 
+    let compLegacy: Record<string, any> | null = null;
     const compDoc = existingCompletion || (() => {
       const docId = resolveUniqueDocumentId('certificate', tpl.theme.codePrefix);
       const rec: IssuedDocumentRecord = {
@@ -4601,7 +4878,7 @@ app.post('/api/documents/certificates/generate', async (req, res) => {
         updatedAt: now,
       };
       issuedDocumentsStore.set(docId, rec);
-      certificatesStore.set(docId, {
+      compLegacy = {
         certificateId: docId,
         documentId: docId,
         userId: targetUserId,
@@ -4617,10 +4894,12 @@ app.post('/api/documents/certificates/generate', async (req, res) => {
         type: 'Completion',
         grade: 'Distinction',
         status: 'valid',
-      });
+      };
+      certificatesStore.set(docId, compLegacy);
       return rec;
     })();
 
+    let appLegacy: Record<string, any> | null = null;
     const appDoc = existingAppreciation || (() => {
       const docId = resolveUniqueDocumentId('appreciation_certificate', tpl.theme.codePrefix);
       const appSnapshot: IssuedDocumentSnapshot = {
@@ -4654,7 +4933,7 @@ app.post('/api/documents/certificates/generate', async (req, res) => {
         updatedAt: now,
       };
       issuedDocumentsStore.set(docId, rec);
-      certificatesStore.set(docId, {
+      appLegacy = {
         certificateId: docId,
         documentId: docId,
         userId: targetUserId,
@@ -4670,12 +4949,19 @@ app.post('/api/documents/certificates/generate', async (req, res) => {
         type: 'Appreciation',
         grade: 'High Commendation',
         status: 'valid',
-      });
+      };
+      certificatesStore.set(docId, appLegacy);
       return rec;
     })();
 
     saveJsonFile('issued_documents.json', Object.fromEntries(issuedDocumentsStore));
     saveJsonFile('certificates.json', Object.fromEntries(certificatesStore));
+    if (fsAuth?.token) {
+      await Promise.all([
+        persistIssuedDocumentToFirestoreRest(compDoc, fsAuth.token, compLegacy || certificatesStore.get(compDoc.documentId)).catch(() => {}),
+        persistIssuedDocumentToFirestoreRest(appDoc, fsAuth.token, appLegacy || certificatesStore.get(appDoc.documentId)).catch(() => {}),
+      ]);
+    }
     broadcastEvent('issued_documents_updated', { userId: targetUserId });
 
     return res.json({
@@ -4692,11 +4978,32 @@ app.post('/api/documents/certificates/generate', async (req, res) => {
 app.post('/api/documents/:documentId/revoke', async (req, res) => {
   try {
     const authUser = await verifyFirebaseAuthRequest(req);
-    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
+    if (!authUser || !(await isServerAuthorizedAdminForRequest(req, authUser))) {
       return res.status(403).json({ error: 'Administrator privileges required to revoke documents.' });
     }
-    const documentId = String(req.params.documentId || '').trim();
-    const docRec = issuedDocumentsStore.get(documentId);
+    const documentId = normalizeVerificationId(req.params.documentId);
+    const fsAuth = await resolveFirestoreRestAuth(req);
+    let docRec = issuedDocumentsStore.get(documentId);
+    if (!docRec && fsAuth?.token) {
+      const restDoc = await fetchSingleFirestoreDocRest('issuedDocuments', documentId, fsAuth.token);
+      if (restDoc) {
+        const parsed = normalizeIssuedDocumentFromFirestoreDoc(
+          restDoc,
+          Array.from(documentTemplatesStore.values())
+        );
+        if (parsed) docRec = parsed;
+      }
+    }
+    if (!docRec) {
+      const legacyCert = certificatesStore.get(documentId);
+      if (legacyCert) {
+        docRec = normalizeLegacyDocumentToIssuedRecord(
+          legacyCert,
+          Array.from(documentTemplatesStore.values()),
+          documentId
+        ) || undefined;
+      }
+    }
     if (!docRec) {
       return res.status(404).json({ error: 'Issued document not found.' });
     }
@@ -4712,14 +5019,18 @@ app.post('/api/documents/:documentId/revoke', async (req, res) => {
     docRec.revokedReason = reason;
     docRec.updatedAt = now;
 
-    issuedDocumentsStore.set(documentId, docRec);
+    issuedDocumentsStore.set(docRec.documentId, docRec);
     saveJsonFile('issued_documents.json', Object.fromEntries(issuedDocumentsStore));
 
-    const legacyCert = certificatesStore.get(documentId);
+    const legacyCert = certificatesStore.get(docRec.documentId);
     if (legacyCert) {
       legacyCert.status = 'revoked';
-      certificatesStore.set(documentId, legacyCert);
+      certificatesStore.set(docRec.documentId, legacyCert);
       saveJsonFile('certificates.json', Object.fromEntries(certificatesStore));
+    }
+
+    if (fsAuth?.token) {
+      await persistIssuedDocumentToFirestoreRest(docRec, fsAuth.token, legacyCert).catch(() => {});
     }
 
     auditLogsStore.unshift({
@@ -4727,7 +5038,7 @@ app.post('/api/documents/:documentId/revoke', async (req, res) => {
       adminId: authUser.uid,
       action: 'DOCUMENT_REVOKED',
       targetType: 'DOCUMENT' as any,
-      targetId: documentId,
+      targetId: docRec.documentId,
       reason,
       timestamp: now,
     });
@@ -4743,11 +5054,21 @@ app.post('/api/documents/:documentId/revoke', async (req, res) => {
 app.post('/api/documents/:documentId/reissue', async (req, res) => {
   try {
     const authUser = await verifyFirebaseAuthRequest(req);
-    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
+    if (!authUser || !(await isServerAuthorizedAdminForRequest(req, authUser))) {
       return res.status(403).json({ error: 'Administrator privileges required to reissue documents.' });
     }
-    const oldId = String(req.params.documentId || '').trim();
-    const oldDoc = issuedDocumentsStore.get(oldId);
+    const oldId = normalizeVerificationId(req.params.documentId);
+    const fsAuth = await resolveFirestoreRestAuth(req);
+    let oldDoc = issuedDocumentsStore.get(oldId);
+    if (!oldDoc && fsAuth?.token) {
+      const restDoc = await fetchSingleFirestoreDocRest('issuedDocuments', oldId, fsAuth.token);
+      if (restDoc) {
+        oldDoc = normalizeIssuedDocumentFromFirestoreDoc(
+          restDoc,
+          Array.from(documentTemplatesStore.values())
+        ) || undefined;
+      }
+    }
     if (!oldDoc) {
       return res.status(404).json({ error: 'Original issued document not found.' });
     }
@@ -4787,7 +5108,6 @@ app.post('/api/documents/:documentId/reissue', async (req, res) => {
       updatedAt: now,
     };
 
-    // Mark superseded record cleanly without mutating its frozen snapshot
     if (oldDoc.status === 'valid') {
       oldDoc.status = 'revoked';
       oldDoc.revokedAt = now;
@@ -4800,13 +5120,15 @@ app.post('/api/documents/:documentId/reissue', async (req, res) => {
     issuedDocumentsStore.set(newId, newDoc);
     saveJsonFile('issued_documents.json', Object.fromEntries(issuedDocumentsStore));
 
+    let oldLegacy: any = null;
+    let newLegacy: any = null;
     if (oldDoc.documentType !== 'offer_letter') {
-      const oldLegacy = certificatesStore.get(oldId);
+      oldLegacy = certificatesStore.get(oldId) || null;
       if (oldLegacy) {
         oldLegacy.status = 'revoked';
         certificatesStore.set(oldId, oldLegacy);
       }
-      certificatesStore.set(newId, {
+      newLegacy = {
         certificateId: newId,
         documentId: newId,
         userId: newDoc.userId,
@@ -4822,8 +5144,16 @@ app.post('/api/documents/:documentId/reissue', async (req, res) => {
         type: newDoc.documentType === 'appreciation_certificate' ? 'Appreciation' : 'Completion',
         grade: newDoc.grade || 'Distinction',
         status: 'valid',
-      });
+      };
+      certificatesStore.set(newId, newLegacy);
       saveJsonFile('certificates.json', Object.fromEntries(certificatesStore));
+    }
+
+    if (fsAuth?.token) {
+      await Promise.all([
+        persistIssuedDocumentToFirestoreRest(oldDoc, fsAuth.token, oldLegacy).catch(() => {}),
+        persistIssuedDocumentToFirestoreRest(newDoc, fsAuth.token, newLegacy).catch(() => {}),
+      ]);
     }
 
     auditLogsStore.unshift({
@@ -4845,94 +5175,61 @@ app.post('/api/documents/:documentId/reissue', async (req, res) => {
   }
 });
 
-app.get('/api/documents/verify/:documentId', (req, res) => {
+app.get('/api/documents/verify/:documentId', async (req, res) => {
   try {
-    const rawId = String(req.params.documentId || '').trim();
+    const rawId = normalizeVerificationId(req.params.documentId);
     if (!rawId) {
       return res.status(400).json({ error: 'Document ID is required.' });
     }
-    const lowerId = rawId.toLowerCase();
-
-    const docMatch =
-      issuedDocumentsStore.get(rawId) ||
-      Array.from(issuedDocumentsStore.values()).find(
-        (d) => d.documentId.toLowerCase() === lowerId
-      );
-
-    if (docMatch) {
-      return res.json({
-        success: true,
-        verified: toPublicVerifiedDocument(docMatch),
-      });
-    }
-
-    // Legacy fallback against certificatesStore (sanitized, zero PII)
-    const legacyCert =
-      certificatesStore.get(rawId) ||
-      Array.from(certificatesStore.values()).find(
-        (c) => c?.certificateId && String(c.certificateId).toLowerCase() === lowerId
-      );
-    if (!legacyCert) {
+    const verified = await lookupPublicVerificationAcrossStores(rawId, req);
+    if (!verified) {
       return res.status(404).json({ error: 'No matching credential or offer letter found.' });
     }
-
-    const legacyDomainId = legacyCert.domainId || 'web-dev';
-    const tpl = resolveTemplateForDomain(
-      Array.from(documentTemplatesStore.values()),
-      legacyDomainId,
-      legacyCert.internshipDomain || 'Virtual Internship',
-      'certificate'
-    );
-
-    const sanitizedLegacy = toPublicVerifiedDocument({
-      id: legacyCert.certificateId,
-      documentId: legacyCert.certificateId,
-      documentType:
-        legacyCert.type === 'Appreciation' ? 'appreciation_certificate' : 'certificate',
-      userId: legacyCert.userId || '',
-      studentName: legacyCert.studentName,
-      studentIdentifier: buildPrivacySafeStudentIdentifier(legacyCert.userId || legacyCert.certificateId),
-      domainId: legacyDomainId,
-      domainName: legacyCert.internshipDomain || tpl.domainName,
-      roleTitle: legacyCert.internshipTitle || tpl.roleTitle,
-      templateId: legacyCert.templateId || tpl.id,
-      templateVersion: Number(legacyCert.templateVersion || 1),
-      templateSnapshot: buildTemplateSnapshot(tpl),
-      issueDate: legacyCert.issueDate || formatReadableDate(),
-      startDate: legacyCert.startDate || formatReadableDate(),
-      endDate: legacyCert.completionDate || formatReadableDate(),
-      completionDate: legacyCert.completionDate,
-      durationLabel: legacyCert.duration || '30 Days (1 Month)',
-      grade: legacyCert.grade || 'Distinction',
-      status: legacyCert.status === 'revoked' ? 'revoked' : 'valid',
-      verificationUrl: `/?verify=${encodeURIComponent(legacyCert.certificateId)}`,
-      createdAt: legacyCert.createdAt || new Date().toISOString(),
-      updatedAt: legacyCert.updatedAt || new Date().toISOString(),
-    });
-
-    return res.json({ success: true, verified: sanitizedLegacy });
+    return res.json({ success: true, verified });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
   }
 });
 
 // Public Legacy Certificate Lookup (zero PII)
-app.get('/api/certificates/:certificateId', (req, res) => {
+app.get('/api/certificates/:certificateId', async (req, res) => {
   try {
-    const rawId = String(req.params.certificateId || '').trim();
+    const rawId = normalizeVerificationId(req.params.certificateId);
     if (!rawId) {
       return res.status(400).json({ error: 'certificateId is required' });
     }
+    const lowerId = rawId.toLowerCase();
     const cert =
       certificatesStore.get(rawId) ||
       Array.from(certificatesStore.values()).find(
-        (c) => c?.certificateId && String(c.certificateId).toLowerCase() === rawId.toLowerCase()
+        (c) => c?.certificateId && String(c.certificateId).toLowerCase() === lowerId
       );
-    if (!cert) {
+    if (cert) {
+      const { userEmail: _omitEmail, ...safeCert } = cert;
+      return res.json({ success: true, certificate: safeCert });
+    }
+    const verified = await lookupPublicVerificationAcrossStores(rawId, req);
+    if (!verified) {
       return res.status(404).json({ error: 'Certificate not found' });
     }
-    const { userEmail: _omitEmail, ...safeCert } = cert;
-    return res.json({ success: true, certificate: safeCert });
+    return res.json({
+      success: true,
+      certificate: {
+        certificateId: verified.documentId,
+        documentId: verified.documentId,
+        userId: '',
+        studentName: verified.studentName,
+        domainId: verified.domainId,
+        internshipDomain: verified.domainName,
+        internshipTitle: verified.roleTitle,
+        startDate: verified.startDate || verified.issueDate,
+        completionDate: verified.completionDate || verified.endDate || verified.issueDate,
+        issueDate: verified.issueDate,
+        type: verified.documentType === 'appreciation_certificate' ? 'Appreciation' : 'Completion',
+        grade: verified.grade || 'Distinction',
+        status: verified.status,
+      },
+    });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
   }
@@ -4944,11 +5241,7 @@ app.post('/api/certificates', async (req, res) => {
     if (!authUser) {
       return res.status(401).json({ error: 'Authentication required.' });
     }
-    const isAdminCaller = isServerAuthorizedAdmin(
-      authUser.uid,
-      authUser.email,
-      authUser.emailVerified
-    );
+    const isAdminCaller = await isServerAuthorizedAdminForRequest(req, authUser);
     const cert = req.body;
     if (!cert || !cert.certificateId || !cert.userId || !cert.studentName) {
       return res.status(400).json({ error: 'certificateId, userId, and studentName are required' });
@@ -4965,8 +5258,21 @@ app.post('/api/certificates', async (req, res) => {
         return res.status(403).json({ error: '100% completion required before registering certificate.' });
       }
     }
-    certificatesStore.set(String(cert.certificateId), cert);
+    const certId = normalizeVerificationId(cert.certificateId);
+    certificatesStore.set(certId, cert);
     saveJsonFile('certificates.json', Object.fromEntries(certificatesStore));
+
+    const templates = Array.from(documentTemplatesStore.values());
+    const issuedRec = normalizeLegacyDocumentToIssuedRecord(cert, templates, certId);
+    if (issuedRec) {
+      issuedDocumentsStore.set(issuedRec.documentId, issuedRec);
+      saveJsonFile('issued_documents.json', Object.fromEntries(issuedDocumentsStore));
+      const fsAuth = await resolveFirestoreRestAuth(req);
+      if (fsAuth?.token) {
+        await persistIssuedDocumentToFirestoreRest(issuedRec, fsAuth.token, cert).catch(() => {});
+      }
+    }
+
     return res.json({ success: true, certificate: cert });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });

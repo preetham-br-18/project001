@@ -25,9 +25,10 @@
    - Only `isAdmin()` may write to `evaluations`, `leaderboard`, `domains`, `projects`, `tasks`, `packages`, `packageBenefits`, `settings`, `resources`, `interviewQuestions`, and `adminUsers`.
    - Only `isAdmin()` may advance `internships` fields (`progress`, `currentTask`, `completedTasks`, `task1VerificationCompleted`, `capstoneApproved`, `certificateEligible`, `status == 'completed'`). Interns may only create/reset at `0%` (`progress == 0`, `currentTask == 1`, `completedTasks == []`) or update metadata (`updatedAt`, `capstoneSubmitted`, `capstoneId`) without inflating progress.
    - `auditLogs`: readable and creatable strictly by `isAdmin()`; `update` and `delete` are permanently forbidden (`if false`).
-7. **Certificates Protection:**
-   - No unauthenticated Firestore reads (`certificates` requires `isAuthenticated()` for `get`, and `isAdmin()` or owner `resource.data.userId == request.auth.uid` for `list`).
-   - Certificate creation by a non-admin requires BOTH `userId == request.auth.uid` AND verified `100%` internship completion (`get(/databases/$(database)/documents/internships/$(request.auth.uid)).data.progress == 100`).
+7. **Certificates & Public Verification Split-Collection Protection:**
+   - No unauthenticated reads on `certificates` or `issuedDocuments` (`certificates` requires `isAuthenticated()` for `get`; `issuedDocuments` requires `isAdmin()` or `resource.data.userId == request.auth.uid`).
+   - Unauthenticated public verification reads ONLY `publicVerifications/{documentId}` via single-document `get` (with `allow list: if false` to prevent bulk scraping) containing strictly non-PII credential fields (`studentName`, `studentIdentifier`, `domainName`, `roleTitle`, `issueDate`, `status`, `issuingOrganization` — zero emails, phones, UIDs, or internal notes).
+   - Certificate/verification creation by a non-admin requires matching ownership in `issuedDocuments` or `certificates` and verified `100%` internship completion for certificates; updates/revocations/deletions are strictly `isAdmin()`.
 8. **Strict Schema & Size Validation:**
    - Every document ID checks `isValidId(id)` (`size() >= 1 && size() <= 128 && matches('^[a-zA-Z0-9_\\-]+$')`).
    - Every `create` and `update` enforces `hasOnly(...)` permitted fields (no ghost/shadow field injection), `hasAll(...)` required fields, strict primitive types, enum membership, and bounded string/list sizes.
