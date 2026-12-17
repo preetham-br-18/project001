@@ -35,6 +35,15 @@ describe('Razorpay Utility & Verification Security', () => {
     assert.equal(quotedCfg.keySecret, 'quoted_secret_456');
     assert.equal(quotedCfg.env, 'TEST');
 
+    const prefixedCfg = getRazorpayConfig({
+      RAZORPAY_KEY_ID: 'RAZORPAY_KEY_ID=rzp_test_Prefixed123',
+      RAZORPAY_KEY_SECRET: 'RAZORPAY_KEY_SECRET=secret_prefixed_999',
+      RAZORPAY_ENV: 'RAZORPAY_ENV=LIVE',
+    });
+    assert.equal(prefixedCfg.keyId, 'rzp_test_Prefixed123');
+    assert.equal(prefixedCfg.keySecret, 'secret_prefixed_999');
+    assert.equal(prefixedCfg.env, 'LIVE');
+
     assert.equal(maskRazorpayKeyId('rzp_test_UCzoYBqaTcknws'), 'rzp_test_***nws');
     assert.equal(maskRazorpayKeyId(''), '(unset)');
 

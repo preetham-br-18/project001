@@ -100,11 +100,9 @@ const hasSplitRazorpayCredentialSource =
   (!hostHasRazorpayKeyId && hostHasRazorpayKeySecret && razorpayKeySource === 'dotenv');
 
 if (hasSplitRazorpayCredentialSource) {
-  console.warn('[Razorpay][config] Credential source mismatch detected:', {
-    keySource: razorpayKeySource,
-    secretSource: razorpaySecretSource,
-    keyId: maskRazorpayKeyId(process.env.RAZORPAY_KEY_ID),
-  });
+  console.info(
+    `[Razorpay][config] Credential source mismatch: keySource=${razorpayKeySource} secretSource=${razorpaySecretSource} keyId=${maskRazorpayKeyId(process.env.RAZORPAY_KEY_ID)}`
+  );
 }
 
 const app = express();
@@ -5517,6 +5515,9 @@ app.get('/api/payments/gateway-status', (_req, res) => {
       env: rzp.env,
       mode: rzp.mode,
       keyId: rzp.configured ? rzp.keyId : undefined,
+      keySource: razorpayKeySource,
+      secretSource: razorpaySecretSource,
+      credentialSourceMismatch: hasSplitRazorpayCredentialSource,
     },
   });
 });
@@ -7020,26 +7021,39 @@ app.post('/api/razorpay/create-order', async (req, res) => {
       });
     } catch (apiErr: any) {
       const errInfo = extractRazorpayApiErrorDetails(apiErr);
-      const logFn = errInfo.httpStatus === 401 || errInfo.httpStatus === 400 ? console.warn : console.error;
-      logFn('[Razorpay][create-order] Razorpay orders.create rejected:', {
-        razorpayStatusCode: errInfo.razorpayStatusCode,
-        code: errInfo.code,
-        description: errInfo.description,
-        reason: errInfo.reason,
-        source: errInfo.source,
-        step: errInfo.step,
-        env: rzp.env,
-        keyId: maskRazorpayKeyId(rzp.keyId),
-        keySource: razorpayKeySource,
-        secretSource: razorpaySecretSource,
-        productId: product.id,
-        amountPaise,
-      });
+      const maskedKeyId = maskRazorpayKeyId(rzp.keyId);
+      if (errInfo.httpStatus === 401 || errInfo.httpStatus === 400) {
+        console.info(
+          `[Razorpay][create-order] Upstream rejected (HTTP ${errInfo.httpStatus}): razorpayStatus=${errInfo.razorpayStatusCode ?? 'none'} env=${rzp.env} keyId=${maskedKeyId} keySource=${razorpayKeySource} secretSource=${razorpaySecretSource} productId=${product.id} amountPaise=${amountPaise}`
+        );
+      } else {
+        console.error('[Razorpay][create-order] Razorpay orders.create error:', {
+          razorpayStatusCode: errInfo.razorpayStatusCode,
+          code: errInfo.code,
+          description: errInfo.description,
+          reason: errInfo.reason,
+          source: errInfo.source,
+          step: errInfo.step,
+          env: rzp.env,
+          keyId: maskedKeyId,
+          keySource: razorpayKeySource,
+          secretSource: razorpaySecretSource,
+          productId: product.id,
+          amountPaise,
+        });
+      }
+      const clientError =
+        errInfo.httpStatus === 401
+          ? `Razorpay gateway authentication failed for ${maskedKeyId} (keySource: ${razorpayKeySource}, secretSource: ${razorpaySecretSource}). Verify that RAZORPAY_KEY_ID and its matching RAZORPAY_KEY_SECRET from Razorpay Dashboard (${rzp.env} mode) are both set in your server environment variables.`
+          : errInfo.clientMessage;
       return res.status(errInfo.httpStatus).json({
         gateway: 'razorpay',
-        gatewayConfigured: true,
+        gatewayConfigured: errInfo.httpStatus !== 401,
         gatewayErrorCode: errInfo.code,
-        error: errInfo.clientMessage,
+        keyIdMasked: maskedKeyId,
+        keySource: razorpayKeySource,
+        secretSource: razorpaySecretSource,
+        error: clientError,
       });
     }
 
@@ -7246,17 +7260,23 @@ app.post('/api/razorpay/verify-payment', async (req, res) => {
         apiErr,
         'Could not verify payment status with Razorpay API. Please retry.'
       );
-      const logFn = errInfo.httpStatus === 401 || errInfo.httpStatus === 400 ? console.warn : console.error;
-      logFn('[Razorpay][verify-payment] payments.fetch rejected:', {
-        razorpayStatusCode: errInfo.razorpayStatusCode,
-        code: errInfo.code,
-        description: errInfo.description,
-        env: rzp.env,
-        keyId: maskRazorpayKeyId(rzp.keyId),
-        keySource: razorpayKeySource,
-        secretSource: razorpaySecretSource,
-        purchaseId: cleanPurchaseId,
-      });
+      const maskedKeyId = maskRazorpayKeyId(rzp.keyId);
+      if (errInfo.httpStatus === 401 || errInfo.httpStatus === 400) {
+        console.info(
+          `[Razorpay][verify-payment] Upstream rejected (HTTP ${errInfo.httpStatus}): razorpayStatus=${errInfo.razorpayStatusCode ?? 'none'} env=${rzp.env} keyId=${maskedKeyId} keySource=${razorpayKeySource} secretSource=${razorpaySecretSource} purchaseId=${cleanPurchaseId}`
+        );
+      } else {
+        console.error('[Razorpay][verify-payment] payments.fetch error:', {
+          razorpayStatusCode: errInfo.razorpayStatusCode,
+          code: errInfo.code,
+          description: errInfo.description,
+          env: rzp.env,
+          keyId: maskedKeyId,
+          keySource: razorpayKeySource,
+          secretSource: razorpaySecretSource,
+          purchaseId: cleanPurchaseId,
+        });
+      }
       return res.status(errInfo.httpStatus === 401 ? 401 : 502).json({
         error: errInfo.clientMessage,
       });

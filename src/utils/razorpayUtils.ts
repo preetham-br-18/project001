@@ -10,13 +10,25 @@ export interface RazorpayConfig {
   configured: boolean;
 }
 
-function sanitizeEnvValue(raw: string | undefined): string {
+function sanitizeEnvValue(raw: string | undefined, optionalPrefixKey?: string): string {
   let val = String(raw || '').trim();
   if (
     (val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
     (val.startsWith("'") && val.endsWith("'") && val.length >= 2)
   ) {
     val = val.slice(1, -1).trim();
+  }
+  if (optionalPrefixKey) {
+    const prefixRegex = new RegExp(`^${optionalPrefixKey}\\s*=\\s*`, 'i');
+    if (prefixRegex.test(val)) {
+      val = val.replace(prefixRegex, '').trim();
+      if (
+        (val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
+        (val.startsWith("'") && val.endsWith("'") && val.length >= 2)
+      ) {
+        val = val.slice(1, -1).trim();
+      }
+    }
   }
   return val;
 }
@@ -84,9 +96,9 @@ export function extractRazorpayApiErrorDetails(
 export function getRazorpayConfig(
   sourceEnv: Record<string, string | undefined> = process.env
 ): RazorpayConfig {
-  const keyId = sanitizeEnvValue(sourceEnv.RAZORPAY_KEY_ID);
-  const keySecret = sanitizeEnvValue(sourceEnv.RAZORPAY_KEY_SECRET);
-  const rawEnv = sanitizeEnvValue(sourceEnv.RAZORPAY_ENV || 'TEST').toUpperCase();
+  const keyId = sanitizeEnvValue(sourceEnv.RAZORPAY_KEY_ID, 'RAZORPAY_KEY_ID');
+  const keySecret = sanitizeEnvValue(sourceEnv.RAZORPAY_KEY_SECRET, 'RAZORPAY_KEY_SECRET');
+  const rawEnv = sanitizeEnvValue(sourceEnv.RAZORPAY_ENV || 'TEST', 'RAZORPAY_ENV').toUpperCase();
   const env: RazorpayEnvironment =
     rawEnv === 'LIVE' || rawEnv === 'PRODUCTION' ? 'LIVE' : 'TEST';
   const mode: 'sandbox' | 'production' = env === 'LIVE' ? 'production' : 'sandbox';
