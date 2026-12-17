@@ -70,6 +70,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   });
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [adminRecord, setAdminRecord] = useState<AdminUserRecord | null>(null);
+  const [hasAdminCustomClaim, setHasAdminCustomClaim] = useState(false);
   const [loading, setLoading] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
 
@@ -133,9 +134,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           source: options?.source || 'session',
         });
 
-        const [profileLookup, adminLookup] = await Promise.all([
+        const [profileLookup, adminLookup, tokenResult] = await Promise.all([
           dataService.getUserProfileWithStatus(uid),
           dataService.getAdminUserRecordWithStatus(uid),
+          fbUser.getIdTokenResult().catch(() => null),
         ]);
 
         if (profileLookup.errorCode) {
@@ -160,11 +162,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
 
         const emailVerified = Boolean(fbUser.emailVerified);
+        const hasAdminClaim = Boolean(
+          tokenResult?.claims?.admin === true || tokenResult?.claims?.role === 'admin'
+        );
         const isBootstrapAdmin = isAuthorizedAdmin(uid, email, emailVerified);
-        const isAllowlistAdmin = isActiveAdminRecord(adminDoc);
+        const isAllowlistAdmin = isActiveAdminRecord(adminDoc) || hasAdminClaim;
         const matchesBootstrapEmail = isBootstrapAdminEmail(email);
         const isExplicitlyDisabledAdmin = Boolean(
-          adminDoc && !isAllowlistAdmin && !isBootstrapAdmin
+          adminDoc && !isActiveAdminRecord(adminDoc) && !hasAdminClaim && !isBootstrapAdmin
         );
         const isUnverifiedAdminEmail = Boolean(
           matchesBootstrapEmail && !isBootstrapAdmin && !isAllowlistAdmin
@@ -202,6 +207,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           if (mountedRef.current) {
             setFirebaseUser(null);
             setAdminRecord(null);
+            setHasAdminCustomClaim(false);
             persistSessionUser(null);
             setAuthError(denialMessage);
           }
@@ -324,9 +330,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         if (mountedRef.current) {
           setFirebaseUser(fbUser);
           setAdminRecord(effectiveAdminDoc);
+          setHasAdminCustomClaim(hasAdminClaim);
           setAuthError(null);
           persistSessionUser(resolvedProfile);
         }
+        dataService.ensureLiveEvents(true);
 
         return resolvedProfile;
       })();
@@ -417,7 +425,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             setAdminRecord(freshAdmin);
             const verifiedAdmin =
               isAuthorizedAdmin(fbUser.uid, fbUser.email, Boolean(fbUser.emailVerified)) ||
-              isActiveAdminRecord(freshAdmin);
+              isActiveAdminRecord(freshAdmin) ||
+              hasAdminCustomClaim;
             dataService.setVerifiedAdminUid(fbUser.uid, verifiedAdmin);
             setUser((prev) => {
               if (!prev || prev.uid !== fbUser.uid) return prev;
@@ -439,7 +448,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             if (!isActive || !fresh) return;
             const verifiedAdmin =
               isAuthorizedAdmin(fresh.uid, fresh.email, Boolean(fbUser.emailVerified)) ||
-              isActiveAdminRecord(latestAdminDoc);
+              isActiveAdminRecord(latestAdminDoc) ||
+              hasAdminCustomClaim;
             const safeRole: UserRole = verifiedAdmin
               ? 'admin'
               : fresh.role === 'company'
@@ -466,6 +476,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
       } else {
         setAdminRecord(null);
+        setHasAdminCustomClaim(false);
+        dataService.clearSession();
         persistSessionUser(null);
         if (isActive) setLoading(false);
       }
@@ -682,6 +694,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
     dataService.clearSession();
     setAdminRecord(null);
+    setHasAdminCustomClaim(false);
     setAuthError(null);
     persistSessionUser(null);
   };
@@ -689,10 +702,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const refreshUser = async () => {
     const targetUid = firebaseUser?.uid || user?.uid;
     if (!targetUid) return;
-    const [profileLookup, adminLookup] = await Promise.all([
+    const [profileLookup, adminLookup, tokenResult] = await Promise.all([
       dataService.getUserProfileWithStatus(targetUid),
       dataService.getAdminUserRecordWithStatus(targetUid),
+      firebaseUser?.getIdTokenResult().catch(() => null) ?? Promise.resolve(null),
     ]);
+    const hasAdminClaim = Boolean(
+      tokenResult?.claims?.admin === true || tokenResult?.claims?.role === 'admin'
+    );
+    setHasAdminCustomClaim(hasAdminClaim);
     setAdminRecord(adminLookup.record);
     if (profileLookup.user) {
       const verifiedAdmin =
@@ -700,7 +718,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           profileLookup.user.uid,
           profileLookup.user.email,
           Boolean(firebaseUser?.emailVerified)
-        ) || isActiveAdminRecord(adminLookup.record);
+        ) ||
+        isActiveAdminRecord(adminLookup.record) ||
+        hasAdminClaim;
       dataService.setVerifiedAdminUid(targetUid, verifiedAdmin);
       persistSessionUser({
         ...profileLookup.user,
@@ -721,12 +741,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     user &&
       firebaseUser &&
       (isAuthorizedAdmin(user.uid, user.email, Boolean(firebaseUser.emailVerified)) ||
-        isActiveAdminRecord(adminRecord))
+        isActiveAdminRecord(adminRecord) ||
+        hasAdminCustomClaim)
   );
 
   const hasAdminPermission = (permission: AdminPermission): boolean => {
     if (!isAdmin) return false;
-    if (isAuthorizedAdmin(user?.uid, user?.email, Boolean(firebaseUser?.emailVerified))) return true;
+    if (
+      isAuthorizedAdmin(user?.uid, user?.email, Boolean(firebaseUser?.emailVerified)) ||
+      hasAdminCustomClaim
+    ) {
+      return true;
+    }
     const perms = adminRecord?.permissions;
     if (!perms || perms.length === 0) return true;
     return perms.includes(permission) || FULL_ADMIN_PERMISSIONS.every((p) => perms.includes(p));

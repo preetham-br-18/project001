@@ -268,9 +268,10 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
     setRunningAiCheck(true);
     setAiPreview(null);
     try {
+      const headers = await dataService.getAuthHeaders();
       const res = await fetch('/api/gemini/evaluate-task', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           task: activeTask,
           submission: {

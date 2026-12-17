@@ -49,11 +49,14 @@ service cloud.firestore {
     }
 
     // Authoritative Admin RBAC:
-    // 1. Primary & delegated bootstrap Admin UIDs
-    // 2. Verified bootstrap admin emails (must have email_verified == true)
-    // 3. Active document in /adminUsers/{request.auth.uid}
+    // 1. Trusted Firebase custom claims (admin == true || role == 'admin')
+    // 2. Primary & delegated bootstrap Admin UIDs
+    // 3. Verified bootstrap admin emails (must have email_verified == true)
+    // 4. Active document in /adminUsers/{request.auth.uid}
     function isAdmin() {
       return isAuthenticated() && (
+        request.auth.token.get('admin', false) == true ||
+        request.auth.token.get('role', '') == 'admin' ||
         request.auth.uid in ['fEzJGHdgeASWWwE86wkUqhJ2Vs92', '5zMyE0jJrHM55OVfCYCShOOS1hx1'] ||
         (
           request.auth.token.email_verified == true &&
@@ -312,6 +315,7 @@ service cloud.firestore {
         data.message is string && data.message.size() <= 2000 &&
         data.isRead is bool &&
         (!('type' in data) || (data.type is string && data.type.size() <= 64)) &&
+        (!('link' in data) || (data.link is string && data.link.size() <= 1024)) &&
         (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 64));
     }
 
@@ -671,6 +675,151 @@ service cloud.firestore {
         (!('reviewedAt' in data) || (data.reviewedAt is string && data.reviewedAt.size() <= 64));
     }
 
+    function isValidEAgreement(data, userId) {
+      return data.keys().hasAll([
+          'id', 'userId', 'userName', 'userEmail', 'agreementVersion',
+          'agreementAccepted', 'acceptedAt', 'termsSummary'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'userId', 'userName', 'userEmail', 'agreementVersion',
+          'agreementAccepted', 'acceptedAt', 'ipAddress', 'termsSummary'
+        ]) &&
+        data.id is string && data.id == userId && data.id.size() <= 128 &&
+        data.userId is string && data.userId == userId && data.userId.size() <= 128 &&
+        data.userName is string && data.userName.size() >= 1 && data.userName.size() <= 150 &&
+        data.userEmail is string && data.userEmail.size() >= 3 && data.userEmail.size() <= 254 &&
+        data.agreementVersion is string && data.agreementVersion.size() >= 1 && data.agreementVersion.size() <= 64 &&
+        data.agreementAccepted is bool &&
+        data.acceptedAt is string && data.acceptedAt.size() <= 64 &&
+        data.termsSummary is string && data.termsSummary.size() >= 1 && data.termsSummary.size() <= 1000 &&
+        (!('ipAddress' in data) || (data.ipAddress is string && data.ipAddress.size() <= 128));
+    }
+
+    function isValidAssignment(data, assignmentId) {
+      return data.keys().hasAll([
+          'id', 'studentId', 'domainId', 'taskId', 'taskNumber', 'assignedAt', 'assignmentSource', 'status'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'studentId', 'studentName', 'studentEmail', 'domainId', 'domainName',
+          'taskId', 'taskTitle', 'taskNumber', 'level', 'progressionLevel',
+          'assignedAt', 'dueAt', 'assignmentSource', 'reassignmentReason', 'status'
+        ]) &&
+        data.id is string && data.id == assignmentId && data.id.size() <= 128 &&
+        data.studentId is string && data.studentId.size() >= 1 && data.studentId.size() <= 128 &&
+        data.domainId is string && data.domainId.size() >= 1 && data.domainId.size() <= 128 &&
+        data.taskId is string && data.taskId.size() >= 1 && data.taskId.size() <= 128 &&
+        data.taskNumber is number && data.taskNumber >= 1 && data.taskNumber <= 10 &&
+        data.assignedAt is string && data.assignedAt.size() <= 64 &&
+        data.assignmentSource is string && data.assignmentSource in ['random_engine', 'manual_admin'] &&
+        data.status is string && data.status in ['assigned', 'submitted', 'approved', 'revision_required', 'rejected'] &&
+        (!('studentName' in data) || (data.studentName is string && data.studentName.size() <= 150)) &&
+        (!('studentEmail' in data) || (data.studentEmail is string && data.studentEmail.size() <= 254)) &&
+        (!('domainName' in data) || (data.domainName is string && data.domainName.size() <= 160)) &&
+        (!('taskTitle' in data) || (data.taskTitle is string && data.taskTitle.size() <= 200)) &&
+        (!('level' in data) || (data.level is string && data.level.size() <= 64)) &&
+        (!('progressionLevel' in data) || (data.progressionLevel is string && data.progressionLevel.size() <= 64)) &&
+        (!('dueAt' in data) || (data.dueAt is string && data.dueAt.size() <= 64)) &&
+        (!('reassignmentReason' in data) || (data.reassignmentReason is string && data.reassignmentReason.size() <= 500));
+    }
+
+    function isValidCapstone(data, capstoneId) {
+      return data.keys().hasAll(['id', 'domainId', 'taskId', 'status', 'submittedAt']) &&
+        ('studentId' in data || 'userId' in data) &&
+        data.keys().hasOnly([
+          'id', 'enrollmentId', 'userId', 'studentId', 'studentName', 'studentEmail',
+          'domainId', 'domainName', 'taskId', 'proposal', 'repositoryUrl', 'demoUrl',
+          'driveUrl', 'documentationUrl', 'videoDemoUrl', 'deliverablesSummary',
+          'rubricScore', 'status', 'adminFeedback', 'submittedAt', 'reviewedAt', 'reviewedBy'
+        ]) &&
+        data.id is string && data.id == capstoneId && data.id.size() <= 128 &&
+        data.domainId is string && data.domainId.size() >= 1 && data.domainId.size() <= 128 &&
+        data.taskId is string && data.taskId.size() >= 1 && data.taskId.size() <= 128 &&
+        data.status is string && data.status in ['pending', 'under_review', 'approved', 'revision_required', 'rejected'] &&
+        data.submittedAt is string && data.submittedAt.size() <= 64 &&
+        (!('userId' in data) || (data.userId is string && data.userId.size() <= 128)) &&
+        (!('studentId' in data) || (data.studentId is string && data.studentId.size() <= 128)) &&
+        (!('enrollmentId' in data) || (data.enrollmentId is string && data.enrollmentId.size() <= 128)) &&
+        (!('studentName' in data) || (data.studentName is string && data.studentName.size() <= 150)) &&
+        (!('studentEmail' in data) || (data.studentEmail is string && data.studentEmail.size() <= 254)) &&
+        (!('domainName' in data) || (data.domainName is string && data.domainName.size() <= 160)) &&
+        (!('proposal' in data) || (data.proposal is string && data.proposal.size() <= 10000)) &&
+        (!('repositoryUrl' in data) || (data.repositoryUrl is string && data.repositoryUrl.size() <= 1024)) &&
+        (!('demoUrl' in data) || (data.demoUrl is string && data.demoUrl.size() <= 1024)) &&
+        (!('driveUrl' in data) || (data.driveUrl is string && data.driveUrl.size() <= 1024)) &&
+        (!('documentationUrl' in data) || (data.documentationUrl is string && data.documentationUrl.size() <= 1024)) &&
+        (!('videoDemoUrl' in data) || (data.videoDemoUrl is string && data.videoDemoUrl.size() <= 1024)) &&
+        (!('deliverablesSummary' in data) || (data.deliverablesSummary is string && data.deliverablesSummary.size() <= 5000)) &&
+        (!('rubricScore' in data) || (data.rubricScore is number && data.rubricScore >= 0 && data.rubricScore <= 100)) &&
+        (!('adminFeedback' in data) || (data.adminFeedback is string && data.adminFeedback.size() <= 5000)) &&
+        (!('reviewedAt' in data) || (data.reviewedAt is string && data.reviewedAt.size() <= 64)) &&
+        (!('reviewedBy' in data) || (data.reviewedBy is string && data.reviewedBy.size() <= 150));
+    }
+
+    function isValidReferral(data, referralId) {
+      return data.keys().hasAll(['id', 'referrerCode', 'status', 'rewardAmount', 'rewardPaid', 'createdAt']) &&
+        ('referrerUid' in data || 'referrerId' in data) &&
+        ('referredUid' in data || 'referredUserId' in data) &&
+        data.keys().hasOnly([
+          'id', 'referrerUid', 'referrerId', 'referrerCode', 'referredUid', 'referredUserId',
+          'referredEmail', 'referredName', 'status', 'rewardAmount', 'rewardPaid', 'createdAt', 'paidAt'
+        ]) &&
+        data.id is string && data.id == referralId && data.id.size() <= 128 &&
+        data.referrerCode is string && data.referrerCode.size() >= 1 && data.referrerCode.size() <= 64 &&
+        data.status is string && data.status in ['signed_up', 'registered', 'purchased'] &&
+        data.rewardAmount is number && data.rewardAmount >= 0 && data.rewardAmount <= 100000 &&
+        data.rewardPaid is bool &&
+        data.createdAt is string && data.createdAt.size() <= 64 &&
+        (!('referrerUid' in data) || (data.referrerUid is string && data.referrerUid.size() <= 128)) &&
+        (!('referrerId' in data) || (data.referrerId is string && data.referrerId.size() <= 128)) &&
+        (!('referredUid' in data) || (data.referredUid is string && data.referredUid.size() <= 128)) &&
+        (!('referredUserId' in data) || (data.referredUserId is string && data.referredUserId.size() <= 128)) &&
+        (!('referredEmail' in data) || (data.referredEmail is string && data.referredEmail.size() <= 254)) &&
+        (!('referredName' in data) || (data.referredName is string && data.referredName.size() <= 150)) &&
+        (!('paidAt' in data) || (data.paidAt is string && data.paidAt.size() <= 64));
+    }
+
+    function isValidShortlist(data, shortlistId) {
+      return data.keys().hasAll([
+          'id', 'companyId', 'companyName', 'studentId', 'studentName',
+          'roleOrOpportunityTitle', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'companyId', 'companyName', 'studentId', 'studentName',
+          'studentEmail', 'studentDomain', 'roleOrOpportunityTitle',
+          'status', 'privateNotes', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == shortlistId && data.id.size() <= 128 &&
+        data.companyId is string && data.companyId.size() >= 1 && data.companyId.size() <= 128 &&
+        data.companyName is string && data.companyName.size() >= 1 && data.companyName.size() <= 200 &&
+        data.studentId is string && data.studentId.size() >= 1 && data.studentId.size() <= 128 &&
+        data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 150 &&
+        data.roleOrOpportunityTitle is string && data.roleOrOpportunityTitle.size() >= 1 && data.roleOrOpportunityTitle.size() <= 200 &&
+        data.status is string && data.status in ['shortlisted', 'under_review', 'contacted', 'rejected'] &&
+        data.createdAt is string && data.createdAt.size() <= 64 &&
+        data.updatedAt is string && data.updatedAt.size() <= 64 &&
+        (!('studentEmail' in data) || (data.studentEmail is string && data.studentEmail.size() <= 254)) &&
+        (!('studentDomain' in data) || (data.studentDomain is string && data.studentDomain.size() <= 160)) &&
+        (!('privateNotes' in data) || (data.privateNotes is string && data.privateNotes.size() <= 2000));
+    }
+
+    function isValidEmailLog(data, logId) {
+      return data.keys().hasAll(['id', 'timestamp']) &&
+        data.keys().hasOnly([
+          'id', 'recipientEmail', 'to', 'subject', 'template', 'type',
+          'status', 'provider', 'error', 'metadata', 'timestamp'
+        ]) &&
+        data.id is string && data.id == logId && data.id.size() <= 128 &&
+        data.timestamp is string && data.timestamp.size() <= 64 &&
+        (!('recipientEmail' in data) || (data.recipientEmail is string && data.recipientEmail.size() <= 254)) &&
+        (!('to' in data) || (data.to is string && data.to.size() <= 254)) &&
+        (!('subject' in data) || (data.subject is string && data.subject.size() <= 300)) &&
+        (!('template' in data) || (data.template is string && data.template.size() <= 128)) &&
+        (!('type' in data) || (data.type is string && data.type.size() <= 64)) &&
+        (!('status' in data) || (data.status is string && data.status.size() <= 64)) &&
+        (!('provider' in data) || (data.provider is string && data.provider.size() <= 64)) &&
+        (!('error' in data) || (data.error is string && data.error.size() <= 1000));
+    }
+
     // =========================================================================
     // ADMIN ALLOWLIST COLLECTION
     // =========================================================================
@@ -694,6 +843,7 @@ service cloud.firestore {
           isOwner(userId) &&
           incoming().role in ['student', 'company'] &&
           (!('isSuspended' in incoming()) || incoming().isSuspended == false) &&
+          (!('hasPaidPackage' in incoming()) || incoming().hasPaidPackage == false) &&
           (!('progress' in incoming()) || incoming().progress == 0)
         )
       );
@@ -711,8 +861,7 @@ service cloud.firestore {
             'internshipStartDate', 'internshipEndDate', 'agreementAccepted',
             'agreementAcceptedAt', 'agreementVersion', 'skills', 'bio',
             'resumeUrl', 'githubProfileUrl', 'linkedinProfileUrl',
-            'consentShareProfile', 'consentShareResume', 'companyId', 'updatedAt',
-            'isSuspended', 'hasPaidPackage'
+            'consentShareProfile', 'consentShareResume', 'companyId', 'updatedAt'
           ])
         )
       );
@@ -722,7 +871,7 @@ service cloud.firestore {
     match /e_agreements/{userId} {
       allow get: if isAuthenticated() && isValidId(userId) && (isOwner(userId) || isAdmin());
       allow list: if isAdmin();
-      allow create, update: if isAuthenticated() && isValidId(userId) && (
+      allow create, update: if isAuthenticated() && isValidId(userId) && isValidEAgreement(incoming(), userId) && (
         isAdmin() ||
         (isOwner(userId) && incoming().userId == request.auth.uid)
       );
@@ -781,7 +930,14 @@ service cloud.firestore {
         (resource != null && resource.data.studentId == request.auth.uid)
       );
       allow list: if isAuthenticated() && (isAdmin() || resource.data.studentId == request.auth.uid);
-      allow create: if isAuthenticated() && isValidId(assignmentId) && (isAdmin() || incoming().studentId == request.auth.uid);
+      allow create: if isAuthenticated() && isValidId(assignmentId) && isValidAssignment(incoming(), assignmentId) && (
+        isAdmin() ||
+        (
+          incoming().studentId == request.auth.uid &&
+          incoming().assignmentSource == 'random_engine' &&
+          incoming().status == 'assigned'
+        )
+      );
       allow update, delete: if isAdmin() && isValidId(assignmentId);
     }
 
@@ -791,8 +947,30 @@ service cloud.firestore {
         (resource != null && (resource.data.userId == request.auth.uid || resource.data.studentId == request.auth.uid))
       );
       allow list: if isAuthenticated() && (isAdmin() || resource.data.userId == request.auth.uid || resource.data.studentId == request.auth.uid);
-      allow create: if isAuthenticated() && isValidId(capstoneId) && (isAdmin() || incoming().userId == request.auth.uid || incoming().studentId == request.auth.uid);
-      allow update: if isAuthenticated() && isValidId(capstoneId) && (isAdmin() || ((existing().userId == request.auth.uid || existing().studentId == request.auth.uid) && (incoming().userId == request.auth.uid || incoming().studentId == request.auth.uid)));
+      allow create: if isAuthenticated() && isValidId(capstoneId) && isValidCapstone(incoming(), capstoneId) && (
+        isAdmin() ||
+        (
+          (incoming().userId == request.auth.uid || incoming().studentId == request.auth.uid) &&
+          incoming().status == 'pending' &&
+          !('rubricScore' in incoming()) &&
+          !('adminFeedback' in incoming()) &&
+          !('reviewedAt' in incoming()) &&
+          !('reviewedBy' in incoming())
+        )
+      );
+      allow update: if isAuthenticated() && isValidId(capstoneId) && isValidCapstone(incoming(), capstoneId) && (
+        isAdmin() ||
+        (
+          (existing().userId == request.auth.uid || existing().studentId == request.auth.uid) &&
+          (incoming().userId == request.auth.uid || incoming().studentId == request.auth.uid) &&
+          existing().status != 'approved' &&
+          incoming().status == existing().status &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'proposal', 'repositoryUrl', 'demoUrl', 'driveUrl',
+            'documentationUrl', 'videoDemoUrl', 'deliverablesSummary', 'submittedAt'
+          ])
+        )
+      );
       allow delete: if isAdmin() && isValidId(capstoneId);
     }
 
@@ -982,7 +1160,10 @@ service cloud.firestore {
     // CERTIFICATES, NOTIFICATIONS, REFERRALS & CORPORATE TALENT
     // =========================================================================
     match /certificates/{certificateId} {
-      allow get: if isAuthenticated() && isValidId(certificateId);
+      allow get: if isAuthenticated() && isValidId(certificateId) && (
+        isAdmin() ||
+        (resource != null && resource.data.userId == request.auth.uid)
+      );
       allow list: if isAuthenticated() && (isAdmin() || resource.data.userId == request.auth.uid);
       allow create: if isAuthenticated() && isValidId(certificateId) && isValidCertificate(incoming(), certificateId) && (
         isAdmin() ||
@@ -1111,10 +1292,15 @@ service cloud.firestore {
         resource.data.referrerId == request.auth.uid ||
         resource.data.referrerUid == request.auth.uid
       );
-      allow create: if isAuthenticated() && isValidId(referralId) && (
+      allow create: if isAuthenticated() && isValidId(referralId) && isValidReferral(incoming(), referralId) && (
         isAdmin() ||
-        incoming().referredUserId == request.auth.uid ||
-        incoming().referredUid == request.auth.uid
+        (
+          (incoming().referredUserId == request.auth.uid || incoming().referredUid == request.auth.uid) &&
+          incoming().status in ['signed_up', 'registered'] &&
+          incoming().rewardAmount == 0 &&
+          incoming().rewardPaid == false &&
+          !('paidAt' in incoming())
+        )
       );
       allow update, delete: if isAdmin() && isValidId(referralId);
     }
@@ -1273,12 +1459,29 @@ service cloud.firestore {
     match /shortlists/{shortlistId} {
       allow get: if isAuthenticated() && isValidId(shortlistId) && (
         isAdmin() ||
-        (resource != null && (resource.data.companyId == request.auth.uid || resource.data.studentId == request.auth.uid))
+        (resource != null && resource.data.companyId == request.auth.uid && isApprovedCompany(request.auth.uid)) ||
+        (resource == null && isApprovedCompany(request.auth.uid) && startsWith(shortlistId, 'shortlist_' + request.auth.uid + '_'))
       );
-      allow list: if isAuthenticated() && (isAdmin() || resource.data.companyId == request.auth.uid || resource.data.studentId == request.auth.uid);
-      allow create, update: if isAuthenticated() && isValidId(shortlistId) && (
+      allow list: if isAuthenticated() && (
+        isAdmin() ||
+        (resource.data.companyId == request.auth.uid && isApprovedCompany(request.auth.uid))
+      );
+      allow create: if isAuthenticated() && isValidId(shortlistId) && isValidShortlist(incoming(), shortlistId) && (
         isAdmin() ||
         (incoming().companyId == request.auth.uid && isApprovedCompany(request.auth.uid))
+      );
+      allow update: if isAuthenticated() && isValidId(shortlistId) && isValidShortlist(incoming(), shortlistId) && (
+        isAdmin() ||
+        (
+          existing().companyId == request.auth.uid &&
+          isApprovedCompany(request.auth.uid) &&
+          incoming().companyId == existing().companyId &&
+          incoming().studentId == existing().studentId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'privateNotes', 'roleOrOpportunityTitle', 'updatedAt'
+          ])
+        )
       );
       allow delete: if isAuthenticated() && isValidId(shortlistId) && (
         isAdmin() ||
@@ -1297,7 +1500,7 @@ service cloud.firestore {
 
     match /emailLogs/{logId} {
       allow get, list: if isAdmin();
-      allow create: if isAdmin() && isValidId(logId);
+      allow create: if isAdmin() && isValidId(logId) && isValidEmailLog(incoming(), logId);
       allow update, delete: if false;
     }
   }

@@ -19,6 +19,7 @@ import {
   getRazorpayConfig,
   maskRazorpayKeyId,
   verifyRazorpayPaymentSignature,
+  verifyRazorpayWebhookSignature,
 } from './src/utils/razorpayUtils.ts';
 import {
   buildDeterministicApplicationId,
@@ -106,8 +107,16 @@ if (hasSplitRazorpayCredentialSource) {
 }
 
 const app = express();
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
 const port = parseInt(process.env.PORT || '3000', 10);
 const isProduction = process.env.NODE_ENV === 'production';
+
+app.use('/api', (_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
 
 const isServerlessRuntime = Boolean(
   process.env.VERCEL ||
@@ -162,7 +171,9 @@ function getGeminiClient(): GoogleGenAI | null {
 
 // Data persistence directory for trusted backend state (use /tmp on Vercel read-only filesystem)
 const BUNDLED_DATA_DIR = path.resolve(process.cwd(), '.data');
-const DATA_DIR = isServerlessRuntime
+const DATA_DIR = process.env.VIRINTERN_DATA_DIR
+  ? path.resolve(process.env.VIRINTERN_DATA_DIR)
+  : isServerlessRuntime
   ? path.join('/tmp', '.virintern-data')
   : BUNDLED_DATA_DIR;
 if (!fs.existsSync(DATA_DIR)) {
@@ -362,9 +373,37 @@ interface UserStoreItem {
   [key: string]: any;
 }
 
+function sanitizeUserForClient<T extends Record<string, any> | null | undefined>(user: T): T {
+  if (!user || typeof user !== 'object') return user;
+  const {
+    password: _pw,
+    passwordHash: _pwh,
+    secret: _sec,
+    salt: _salt,
+    token: _tok,
+    ...safe
+  } = user;
+  return safe as T;
+}
+
 const usersStore: Map<string, UserStoreItem> = new Map(
-  Object.entries(loadJsonFile<Record<string, UserStoreItem>>('users.json', {}))
+  Object.entries(loadJsonFile<Record<string, UserStoreItem>>('users.json', {})).map(([k, u]) => [
+    k,
+    sanitizeUserForClient(u),
+  ])
 );
+{
+  let strippedLegacyPasswords = false;
+  for (const [k, u] of usersStore.entries()) {
+    if (u && ('password' in u || 'passwordHash' in u)) {
+      usersStore.set(k, sanitizeUserForClient(u));
+      strippedLegacyPasswords = true;
+    }
+  }
+  if (strippedLegacyPasswords) {
+    saveJsonFile('users.json', Object.fromEntries(usersStore));
+  }
+}
 
 interface CompanyStoreItem {
   id: string;
@@ -802,6 +841,10 @@ const processedCashfreeEventsStore: Set<string> = new Set(
   loadJsonFile<string[]>('processed_cashfree_events.json', [])
 );
 
+const processedRazorpayEventsStore: Set<string> = new Set(
+  loadJsonFile<string[]>('processed_razorpay_events.json', [])
+);
+
 const STORE_ASSETS_PUBLIC_DIR = path.join(DATA_DIR, 'store_assets', 'public');
 const STORE_ASSETS_PRIVATE_DIR = path.join(DATA_DIR, 'store_assets', 'private');
 for (const dirPath of [STORE_ASSETS_PUBLIC_DIR, STORE_ASSETS_PRIVATE_DIR]) {
@@ -843,14 +886,73 @@ function enrichProductWithReviewStats(product: ServerPaidProduct): ServerPaidPro
   };
 }
 
-// Live Server-Sent Events client set for zero-latency cross-portal reactive updates
-const sseClients: Set<express.Response> = new Set();
+// Live Server-Sent Events client set scoped by verified user & admin status
+interface ScopedSseClient {
+  res: express.Response;
+  uid: string;
+  isAdmin: boolean;
+}
+const sseClients: Set<ScopedSseClient> = new Set();
 
-function broadcastEvent(eventType: string, data: any) {
-  const payload = `event: ${eventType}\ndata: ${JSON.stringify(data)}\n\n`;
+function stripLeaderboardEmails<T extends Record<string, any>>(entries: T[]): T[] {
+  return entries.map(({ userEmail: _omitEmail, ...rest }) => rest as T);
+}
+
+function broadcastEvent(
+  eventType: string,
+  data: any,
+  options?: { targetUid?: string; adminOnly?: boolean }
+) {
+  let safeData = data;
+  if (eventType === 'user_updated' && data && typeof data === 'object') {
+    safeData = sanitizeUserForClient(data);
+  } else if (eventType === 'purchases_updated' && data?.purchase) {
+    safeData = { ...data, purchase: sanitizePurchaseForClient(data.purchase, false) };
+  } else if (eventType === 'leaderboard_updated' && Array.isArray(data)) {
+    safeData = stripLeaderboardEmails(data);
+  } else if (eventType === 'submission_verified' && data && Array.isArray(data.leaderboard)) {
+    safeData = { ...data, leaderboard: stripLeaderboardEmails(data.leaderboard) };
+  }
+
+  let inferredTargetUid = options?.targetUid;
+  let inferredAdminOnly = Boolean(options?.adminOnly);
+
+  if (!inferredTargetUid && safeData && typeof safeData === 'object') {
+    if (eventType === 'user_updated') {
+      inferredTargetUid = safeData.uid;
+    } else if (eventType === 'submission_created' || eventType === 'submission_updated' || eventType === 'internship_updated') {
+      inferredTargetUid = safeData.userId;
+    } else if (eventType === 'submission_verified') {
+      inferredTargetUid = safeData.submission?.userId;
+    } else if (eventType === 'purchases_updated') {
+      inferredTargetUid = safeData.purchase?.userId;
+    } else if (eventType === 'issued_documents_updated') {
+      inferredTargetUid = safeData.document?.userId || safeData.userId;
+    } else if (eventType === 'shortlist_updated') {
+      inferredTargetUid = safeData.companyId;
+    } else if (eventType === 'shortlist_deleted') {
+      inferredAdminOnly = true;
+    } else if (eventType === 'application_updated') {
+      // Both company and student participate; handled in per-client loop below
+    } else if (eventType === 'company_updated' && safeData.verificationStatus !== 'approved') {
+      inferredTargetUid = safeData.userId || safeData.id;
+    } else if (eventType === 'opportunity_updated' && (safeData.approvalStatus !== 'approved' || safeData.isActive === false)) {
+      inferredTargetUid = safeData.companyId;
+    }
+  }
+
+  const payload = `event: ${eventType}\ndata: ${JSON.stringify(safeData)}\n\n`;
   for (const client of sseClients) {
+    if (!client.isAdmin) {
+      if (inferredAdminOnly) continue;
+      if (eventType === 'application_updated') {
+        if (safeData?.studentId !== client.uid && safeData?.companyId !== client.uid) continue;
+      } else if (inferredTargetUid && inferredTargetUid !== client.uid) {
+        continue;
+      }
+    }
     try {
-      client.write(payload);
+      client.res.write(payload);
     } catch {
       sseClients.delete(client);
     }
@@ -899,15 +1001,57 @@ interface VerifiedRequestUser {
   email: string;
   emailVerified: boolean;
   displayName?: string;
+  customClaims?: Record<string, any>;
 }
 
 const verifiedTokenCache = new Map<string, { user: VerifiedRequestUser; expiresAt: number }>();
 
-async function verifyFirebaseAuthRequest(req: express.Request): Promise<VerifiedRequestUser | null> {
+function decodeFirebaseJwtPayload(idToken: string): Record<string, any> | null {
+  try {
+    const parts = idToken.split('.');
+    if (parts.length !== 3 || !parts[1]) return null;
+    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4));
+    const json = Buffer.from(`${b64}${pad}`, 'base64').toString('utf8');
+    const parsed = JSON.parse(json);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function extractAuthToken(req: express.Request, allowQueryToken = false): string | null {
   const authHeader = req.headers.authorization || '';
-  if (!authHeader.startsWith('Bearer ')) return null;
-  const idToken = authHeader.slice(7).trim();
+  if (authHeader.startsWith('Bearer ')) {
+    const tok = authHeader.slice(7).trim();
+    if (tok) return tok;
+  }
+  if (allowQueryToken && typeof req.query?.token === 'string' && req.query.token.trim()) {
+    return req.query.token.trim();
+  }
+  return null;
+}
+
+async function verifyFirebaseAuthRequest(
+  req: express.Request,
+  options?: { allowQueryToken?: boolean }
+): Promise<VerifiedRequestUser | null> {
+  const idToken = extractAuthToken(req, Boolean(options?.allowQueryToken));
   if (!idToken) return null;
+
+  const jwtPayload = decodeFirebaseJwtPayload(idToken);
+  let tokenExpMs = Date.now() + 60_000;
+  if (jwtPayload) {
+    if (typeof jwtPayload.exp === 'number') {
+      tokenExpMs = jwtPayload.exp * 1000;
+      if (tokenExpMs <= Date.now()) {
+        return null;
+      }
+    }
+    if (jwtPayload.firebase?.sign_in_provider === 'anonymous') {
+      return null;
+    }
+  }
 
   const tokenKey = crypto.createHash('sha256').update(idToken).digest('hex');
   const cached = verifiedTokenCache.get(tokenKey);
@@ -927,14 +1071,28 @@ async function verifyFirebaseAuthRequest(req: express.Request): Promise<Verified
     if (!resp.ok) return null;
     const data: any = await resp.json();
     const acct = Array.isArray(data?.users) ? data.users[0] : null;
-    if (!acct?.localId) return null;
+    if (!acct?.localId || acct.disabled === true) return null;
+
+    let customClaims: Record<string, any> | undefined;
+    if (typeof acct.customAttributes === 'string' && acct.customAttributes.trim().startsWith('{')) {
+      try {
+        customClaims = JSON.parse(acct.customAttributes);
+      } catch {
+        customClaims = undefined;
+      }
+    }
+
     const user: VerifiedRequestUser = {
       uid: String(acct.localId),
       email: String(acct.email || ''),
       emailVerified: Boolean(acct.emailVerified),
       displayName: acct.displayName ? String(acct.displayName) : undefined,
+      customClaims,
     };
-    verifiedTokenCache.set(tokenKey, { user, expiresAt: Date.now() + 60_000 });
+    const cacheExpiry = Math.min(Date.now() + 60_000, tokenExpMs);
+    if (cacheExpiry > Date.now()) {
+      verifiedTokenCache.set(tokenKey, { user, expiresAt: cacheExpiry });
+    }
     return user;
   } catch {
     return null;
@@ -945,9 +1103,13 @@ const delegatedAdminCache = new Map<string, { isAdmin: boolean; expiresAt: numbe
 
 async function isServerAuthorizedAdminForRequest(
   req: express.Request,
-  authUser: VerifiedRequestUser | null
+  authUser: VerifiedRequestUser | null,
+  options?: { allowQueryToken?: boolean }
 ): Promise<boolean> {
   if (!authUser) return false;
+  if (authUser.customClaims?.admin === true || authUser.customClaims?.role === 'admin') {
+    return true;
+  }
   if (isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
     return true;
   }
@@ -955,8 +1117,7 @@ async function isServerAuthorizedAdminForRequest(
   if (cached && cached.expiresAt > Date.now()) {
     return cached.isAdmin;
   }
-  const authHeader = req.headers.authorization || '';
-  const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const idToken = extractAuthToken(req, Boolean(options?.allowQueryToken));
   if (!idToken) return false;
   try {
     const resp = await fetch(
@@ -987,10 +1148,102 @@ async function isServerAuthorizedAdminForRequest(
 }
 
 function extractBearerToken(req: express.Request): string | null {
-  const authHeader = req.headers.authorization || '';
-  if (!authHeader.startsWith('Bearer ')) return null;
-  const token = authHeader.slice(7).trim();
-  return token || null;
+  return extractAuthToken(req, false);
+}
+
+// Reusable Security Middleware & In-Memory Sliding Rate Limiter
+function createRateLimiter(options: { windowMs: number; max: number; keyPrefix: string }): express.RequestHandler {
+  const hits = new Map<string, { count: number; resetAt: number }>();
+  return (req, res, next) => {
+    const ip =
+      String(req.headers['x-forwarded-for'] || req.ip || req.socket?.remoteAddress || 'unknown')
+        .split(',')[0]
+        .trim() || 'unknown';
+    const key = `${options.keyPrefix}:${ip}`;
+    const now = Date.now();
+    const current = hits.get(key);
+    if (!current || current.resetAt <= now) {
+      hits.set(key, { count: 1, resetAt: now + options.windowMs });
+      res.setHeader('X-RateLimit-Limit', String(options.max));
+      res.setHeader('X-RateLimit-Remaining', String(Math.max(0, options.max - 1)));
+      if (hits.size > 5000) {
+        for (const [k, v] of hits.entries()) {
+          if (v.resetAt <= now) hits.delete(k);
+        }
+      }
+      return next();
+    }
+    current.count += 1;
+    const remaining = Math.max(0, options.max - current.count);
+    res.setHeader('X-RateLimit-Limit', String(options.max));
+    res.setHeader('X-RateLimit-Remaining', String(remaining));
+    if (current.count > options.max) {
+      const retrySec = Math.max(1, Math.ceil((current.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retrySec));
+      return res.status(429).json({
+        error: 'Too many requests. Please wait a moment and try again.',
+        retryAfterSeconds: retrySec,
+      });
+    }
+    return next();
+  };
+}
+
+const paymentRateLimiter = createRateLimiter({ windowMs: 60_000, max: 30, keyPrefix: 'payment' });
+const webhookRateLimiter = createRateLimiter({ windowMs: 60_000, max: 120, keyPrefix: 'webhook' });
+const lookupRateLimiter = createRateLimiter({ windowMs: 60_000, max: 30, keyPrefix: 'lookup' });
+const evalRateLimiter = createRateLimiter({ windowMs: 60_000, max: 20, keyPrefix: 'eval' });
+
+type AuthenticatedRequest = express.Request & {
+  authUser?: VerifiedRequestUser;
+  isAdminCaller?: boolean;
+};
+
+async function requireAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const authUser = await verifyFirebaseAuthRequest(req);
+  if (!authUser) {
+    return res.status(401).json({ error: 'Authentication required. Please sign in.' });
+  }
+  (req as AuthenticatedRequest).authUser = authUser;
+  (req as AuthenticatedRequest).isAdminCaller = await isServerAuthorizedAdminForRequest(req, authUser);
+  return next();
+}
+
+async function requireAdmin(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const authUser = await verifyFirebaseAuthRequest(req);
+  if (!authUser) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+  const isAdminCaller = await isServerAuthorizedAdminForRequest(req, authUser);
+  if (!isAdminCaller) {
+    return res.status(403).json({ error: 'Authorized administrator access required.' });
+  }
+  (req as AuthenticatedRequest).authUser = authUser;
+  (req as AuthenticatedRequest).isAdminCaller = true;
+  return next();
+}
+
+async function requireApprovedCompanyOrAdmin(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction
+) {
+  const authUser = await verifyFirebaseAuthRequest(req);
+  if (!authUser) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+  const isAdminCaller = await isServerAuthorizedAdminForRequest(req, authUser);
+  if (!isAdminCaller) {
+    const comp = companiesStore.get(authUser.uid);
+    if (!comp || comp.verificationStatus !== 'approved') {
+      return res.status(403).json({
+        error: 'Approved company partner verification or administrator access required.',
+      });
+    }
+  }
+  (req as AuthenticatedRequest).authUser = authUser;
+  (req as AuthenticatedRequest).isAdminCaller = isAdminCaller;
+  return next();
 }
 
 let cachedServiceAccountToken: { token: string; expiresAt: number } | null = null;
@@ -2114,28 +2367,40 @@ For each requirement in TASK REQUIREMENTS, output an item in "requirementResults
 // API ROUTES
 // -------------------------------------------------------------
 
-// SSE Live Events Stream for instant zero-delay updates across admin and student dashboards
-app.get('/api/live-events', (req, res) => {
+// SSE Live Events Stream scoped per authenticated user / admin
+app.get('/api/live-events', async (req, res) => {
+  const authUser = await verifyFirebaseAuthRequest(req, { allowQueryToken: true });
+  if (!authUser) {
+    return res.status(401).json({ error: 'Authentication required for live event stream.' });
+  }
+  const isAdminCaller = await isServerAuthorizedAdminForRequest(req, authUser, { allowQueryToken: true });
+
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
   res.flushHeaders?.();
 
-  sseClients.add(res);
-  res.write(`event: connected\ndata: ${JSON.stringify({ time: Date.now(), activeSubmissions: submissionsStore.size })}\n\n`);
+  const client: ScopedSseClient = { res, uid: authUser.uid, isAdmin: isAdminCaller };
+  sseClients.add(client);
+  res.write(
+    `event: connected\ndata: ${JSON.stringify({
+      time: Date.now(),
+      ...(isAdminCaller ? { activeSubmissions: submissionsStore.size } : {}),
+    })}\n\n`
+  );
 
   const keepAlive = setInterval(() => {
     try {
       res.write(': keepalive\n\n');
     } catch {
       clearInterval(keepAlive);
-      sseClients.delete(res);
+      sseClients.delete(client);
     }
   }, 15000);
 
   req.on('close', () => {
     clearInterval(keepAlive);
-    sseClients.delete(res);
+    sseClients.delete(client);
   });
 });
 
@@ -2225,21 +2490,32 @@ function reconcileInternshipWithSubmissions(internship: InternshipStoreItem): In
 }
 
 // GET & POST Internships for persistent server storage across sessions & refreshes
-app.get('/api/internships', (req, res) => {
+app.get('/api/internships', requireAuth, (req, res) => {
   try {
+    const authUser = (req as AuthenticatedRequest).authUser!;
+    const isAdminCaller = Boolean((req as AuthenticatedRequest).isAdminCaller);
     const { userId, domainId } = req.query;
     if (!userId) {
+      if (!isAdminCaller) {
+        const ownList = Array.from(internshipsStore.values())
+          .filter((i) => i.userId === authUser.uid)
+          .map(reconcileInternshipWithSubmissions);
+        return res.json({ success: true, internships: ownList });
+      }
       const list = Array.from(internshipsStore.values()).map(reconcileInternshipWithSubmissions);
       return res.json({ success: true, internships: list });
     }
     const uid = String(userId);
+    if (!isAdminCaller && uid !== authUser.uid) {
+      return res.status(403).json({ error: 'Cannot view another student internship record.' });
+    }
     const userInternships = Array.from(internshipsStore.values())
-      .filter(i => i.userId === uid)
+      .filter((i) => i.userId === uid)
       .map(reconcileInternshipWithSubmissions);
 
     if (domainId) {
       const did = String(domainId);
-      const matched = userInternships.find(i => i.domainId === did || serverIsSameDomain(i.domainId, did, i.domainName, did));
+      const matched = userInternships.find((i) => i.domainId === did || serverIsSameDomain(i.domainId, did, i.domainName, did));
       return res.json({ success: true, internship: matched || null });
     }
     const direct = internshipsStore.get(uid);
@@ -2250,25 +2526,50 @@ app.get('/api/internships', (req, res) => {
   }
 });
 
-app.post('/api/internships', (req, res) => {
+app.post('/api/internships', requireAuth, (req, res) => {
   try {
+    const authUser = (req as AuthenticatedRequest).authUser!;
+    const isAdminCaller = Boolean((req as AuthenticatedRequest).isAdminCaller);
     const internship = req.body;
-    if (!internship || !internship.userId) {
+    if (!internship || (!internship.userId && !isAdminCaller)) {
       return res.status(400).json({ error: 'Internship object with userId is required' });
     }
-    const uid = String(internship.userId);
+    const uid = String(internship.userId || authUser.uid);
+    if (!isAdminCaller && uid !== authUser.uid) {
+      return res.status(403).json({ error: 'Cannot modify another student internship record.' });
+    }
     const domId = String(internship.domainId || 'default');
     const key = `${uid}_${domId}`;
+    const existing = internshipsStore.get(key) || internshipsStore.get(uid);
+
+    const safePayload = isAdminCaller
+      ? internship
+      : (() => {
+          const {
+            progress: _p,
+            completedTasks: _ct,
+            task1VerificationCompleted: _t1,
+            capstoneApproved: _ca,
+            certificateEligible: _ce,
+            currentTask: _cur,
+            status: _st,
+            ...allowedFields
+          } = internship;
+          return {
+            ...(existing || {}),
+            ...allowedFields,
+          };
+        })();
 
     const rawNormalized: InternshipStoreItem = {
-      ...internship,
-      id: internship.id || key,
+      ...safePayload,
+      id: safePayload.id || key,
       userId: uid,
       domainId: domId,
-      progress: typeof internship.progress === 'number' ? internship.progress : 0,
-      currentTask: typeof internship.currentTask === 'number' ? internship.currentTask : 1,
-      completedTasks: Array.isArray(internship.completedTasks) ? internship.completedTasks : [],
-      task1VerificationCompleted: Boolean(internship.task1VerificationCompleted),
+      progress: typeof safePayload.progress === 'number' ? safePayload.progress : 0,
+      currentTask: typeof safePayload.currentTask === 'number' ? safePayload.currentTask : 1,
+      completedTasks: Array.isArray(safePayload.completedTasks) ? safePayload.completedTasks : [],
+      task1VerificationCompleted: Boolean(safePayload.task1VerificationCompleted),
       updatedAt: new Date().toISOString()
     };
 
@@ -2282,7 +2583,7 @@ app.post('/api/internships', (req, res) => {
     // Ensure student record exists in usersStore with active domain
     if (!usersStore.has(uid) && !isServerAuthorizedAdmin(uid, internship.userEmail)) {
       const nowIso = new Date().toISOString();
-      const email = String(internship.userEmail || '').trim().toLowerCase();
+      const email = String(internship.userEmail || authUser.email || '').trim().toLowerCase();
       const studentItem: UserStoreItem = {
         uid,
         name: internship.userName || (email ? email.split('@')[0] : 'Intern'),
@@ -2308,22 +2609,44 @@ app.post('/api/internships', (req, res) => {
 });
 
 // 1. Submit Task (Queued for Manual Admin Verification)
-app.post('/api/evaluations/submit-and-evaluate', async (req, res) => {
+app.post('/api/evaluations/submit-and-evaluate', requireAuth, async (req, res) => {
   try {
+    const authUser = (req as AuthenticatedRequest).authUser!;
+    const isAdminCaller = Boolean((req as AuthenticatedRequest).isAdminCaller);
     const { task, submission } = req.body || {};
     if (!task || !submission) {
       return res.status(400).json({ error: 'Both task and submission objects are required.' });
     }
 
-    const submissionId = String(submission.submissionId || submission.id || `sub_${Date.now()}`);
-    const userId = String(submission.userId || '');
+    const requestedUserId = String(submission.userId || authUser.uid);
+    if (!isAdminCaller && requestedUserId !== authUser.uid) {
+      return res.status(403).json({ error: 'Cannot submit task deliverables on behalf of another student.' });
+    }
+    const userId = isAdminCaller ? requestedUserId : authUser.uid;
+    const rawSubId = String(submission.submissionId || submission.id || '').trim();
+    const submissionId =
+      rawSubId && /^[a-zA-Z0-9_-]{1,128}$/.test(rawSubId) ? rawSubId : `sub_${crypto.randomUUID()}`;
     const storedUser = usersStore.get(userId);
-    const userName = String((submission.userName && submission.userName !== 'Intern' ? submission.userName : '') || storedUser?.name || 'Intern');
-    const userEmail = String(submission.userEmail || storedUser?.email || '');
+    const userName = String((submission.userName && submission.userName !== 'Intern' ? submission.userName : '') || storedUser?.name || authUser.displayName || 'Intern');
+    const userEmail = String(submission.userEmail || storedUser?.email || authUser.email || '');
     const taskId = String(task.taskId || task.id || `task-${task.taskNumber || 1}`);
     const taskNumber = Number(task.taskNumber || submission.taskNumber || 1);
     const domainId = String(task.domainId || submission.domainId || 'general');
     const domainName = String(task.domain || task.domainName || submission.domainName || 'Virtual Internship');
+
+    // Prevent overwriting an already approved submission for this task
+    for (const item of submissionsStore.values()) {
+      if (
+        item.userId === userId &&
+        Number(item.taskNumber) === taskNumber &&
+        serverIsSameDomain(item.domainId, domainId, item.domainName, domainName) &&
+        (item.status === 'approved' || item.status === 'passed')
+      ) {
+        return res.status(409).json({
+          error: `Task ${taskNumber} has already been approved and cannot be overwritten.`,
+        });
+      }
+    }
 
     // Clean up any older/previous submission for this exact user, taskNumber, and domain
     for (const [key, item] of submissionsStore.entries()) {
@@ -2468,12 +2791,17 @@ app.post('/api/evaluations/submit-and-evaluate', async (req, res) => {
   }
 });
 
-// GET All Submissions (For Admin Verification Queue and Intern Dashboard)
-app.get('/api/submissions', (req, res) => {
+// GET Submissions (Admins see all; students see only their own submissions)
+app.get('/api/submissions', requireAuth, (req, res) => {
   try {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    const authUser = (req as AuthenticatedRequest).authUser!;
+    const isAdminCaller = Boolean((req as AuthenticatedRequest).isAdminCaller);
     const { userId } = req.query;
-    let all = Array.from(submissionsStore.values()).map(s => {
+    if (!isAdminCaller && userId && String(userId) !== authUser.uid) {
+      return res.status(403).json({ error: 'Cannot view another student submissions.' });
+    }
+    let all = Array.from(submissionsStore.values()).map((s) => {
       const u = usersStore.get(s.userId);
       const id = (s as any).id || s.submissionId;
       return {
@@ -2486,8 +2814,10 @@ app.get('/api/submissions', (req, res) => {
         taskNumber: Number(s.taskNumber || 1)
       };
     });
-    if (userId) {
-      all = all.filter(s => s.userId === String(userId));
+    if (!isAdminCaller) {
+      all = all.filter((s) => s.userId === authUser.uid);
+    } else if (userId) {
+      all = all.filter((s) => s.userId === String(userId));
     }
     all.sort((a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime());
     return res.json({ success: true, submissions: all });
@@ -2497,10 +2827,10 @@ app.get('/api/submissions', (req, res) => {
 });
 
 // Dedicated Admin Queue Submissions Endpoint
-app.get('/api/admin/submissions', (_req, res) => {
+app.get('/api/admin/submissions', requireAdmin, (_req, res) => {
   try {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-    const all = Array.from(submissionsStore.values()).map(s => {
+    const all = Array.from(submissionsStore.values()).map((s) => {
       const u = usersStore.get(s.userId);
       const id = (s as any).id || s.submissionId;
       return {
@@ -2521,25 +2851,28 @@ app.get('/api/admin/submissions', (_req, res) => {
 });
 
 // Direct Submission Save Endpoint
-app.post('/api/submissions', (req, res) => {
+app.post('/api/submissions', requireAuth, (req, res) => {
   try {
+    const authUser = (req as AuthenticatedRequest).authUser!;
+    const isAdminCaller = Boolean((req as AuthenticatedRequest).isAdminCaller);
     const submission = req.body;
-    if (!submission || !submission.userId) {
+    if (!submission || (!submission.userId && !isAdminCaller)) {
       return res.status(400).json({ error: 'Submission payload with userId is required' });
     }
-    const submissionId = String(submission.submissionId || submission.id || `sub_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`);
-    const existing = submissionsStore.get(submissionId);
+    const targetUserId = String(submission.userId || authUser.uid);
+    if (!isAdminCaller && targetUserId !== authUser.uid) {
+      return res.status(403).json({ error: 'Cannot create or overwrite another student submission.' });
+    }
+    if (!isAdminCaller && submission.status && !['draft', 'submitted', 'pending_review'].includes(String(submission.status))) {
+      return res.status(403).json({ error: 'Students cannot self-assign review or approval status.' });
+    }
 
-    // Clean up older duplicate for this user, taskNumber, and domain
-    for (const [key, item] of submissionsStore.entries()) {
-      if (
-        item.userId === submission.userId &&
-        Number(item.taskNumber) === Number(submission.taskNumber) &&
-        serverIsSameDomain(item.domainId, submission.domainId, item.domainName, submission.domainName) &&
-        key !== submissionId
-      ) {
-        submissionsStore.delete(key);
-      }
+    const rawSubId = String(submission.submissionId || submission.id || '').trim();
+    const submissionId =
+      rawSubId && /^[a-zA-Z0-9_-]{1,128}$/.test(rawSubId) ? rawSubId : `sub_${crypto.randomUUID()}`;
+    const existing = submissionsStore.get(submissionId);
+    if (existing && existing.userId !== targetUserId && !isAdminCaller) {
+      return res.status(403).json({ error: 'Submission ID belongs to another student.' });
     }
 
     if (existing && (existing.status === 'approved' || existing.status === 'passed')) {
@@ -2548,34 +2881,77 @@ app.post('/api/submissions', (req, res) => {
       });
     }
 
-    const storedUser = usersStore.get(String(submission.userId));
-    const resolvedName = (submission.userName && submission.userName !== 'Intern' ? submission.userName : '') || existing?.userName || storedUser?.name || 'Intern';
-    const resolvedEmail = submission.userEmail || existing?.userEmail || storedUser?.email || '';
-    const isResubmitting = Boolean(existing && (!submission.status || submission.status === 'submitted' || submission.status === 'pending_review'));
+    // Clean up older duplicate for this user, taskNumber, and domain
+    for (const [key, item] of submissionsStore.entries()) {
+      if (
+        item.userId === targetUserId &&
+        Number(item.taskNumber) === Number(submission.taskNumber) &&
+        serverIsSameDomain(item.domainId, submission.domainId, item.domainName, submission.domainName) &&
+        key !== submissionId
+      ) {
+        if (item.status === 'approved' || item.status === 'passed') {
+          return res.status(409).json({
+            error: `Task ${item.taskNumber} has already been approved and cannot be overwritten.`,
+          });
+        }
+        submissionsStore.delete(key);
+      }
+    }
+
+    const storedUser = usersStore.get(targetUserId);
+    const resolvedName = (submission.userName && submission.userName !== 'Intern' ? submission.userName : '') || existing?.userName || storedUser?.name || authUser.displayName || 'Intern';
+    const resolvedEmail = submission.userEmail || existing?.userEmail || storedUser?.email || authUser.email || '';
+    const sanitizedIncoming = isAdminCaller
+      ? submission
+      : (() => {
+          const {
+            rubricScore: _rs,
+            adminFeedback: _af,
+            rubricFeedback: _rf,
+            decisionReason: _dr,
+            reviewedBy: _rb,
+            reviewedAt: _ra,
+            verifiedByAdminName: _vbn,
+            verifiedByAdminId: _vbi,
+            evaluationId: _eid,
+            isSuspicious: _isS,
+            suspiciousReason: _sr,
+            isManuallyVerified: _imv,
+            ...allowed
+          } = submission;
+          return allowed;
+        })();
+
+    const isResubmitting = Boolean(existing && (!sanitizedIncoming.status || sanitizedIncoming.status === 'submitted' || sanitizedIncoming.status === 'pending_review'));
     const nextAttempt = existing
-      ? Math.max(Number(submission.attemptNumber || 1), Number(existing.attemptNumber || 0) + 1)
-      : Number(submission.attemptNumber || 1);
+      ? Math.max(Number(sanitizedIncoming.attemptNumber || 1), Number(existing.attemptNumber || 0) + 1)
+      : Number(sanitizedIncoming.attemptNumber || 1);
     const subItem: any = {
       ...(existing || {}),
-      ...submission,
+      ...sanitizedIncoming,
+      userId: targetUserId,
       id: submissionId,
       submissionId,
       userName: resolvedName,
       userEmail: resolvedEmail,
-      taskNumber: Number(submission.taskNumber || existing?.taskNumber || 1),
+      taskNumber: Number(sanitizedIncoming.taskNumber || existing?.taskNumber || 1),
       attemptNumber: nextAttempt,
-      status: isResubmitting ? (submission.status || 'submitted') : (submission.status || existing?.status || 'submitted'),
-      submittedAt: submission.submittedAt || existing?.submittedAt || new Date().toISOString(),
-      updatedAt: submission.updatedAt || new Date().toISOString(),
-      isManuallyVerified: isResubmitting ? false : (existing?.isManuallyVerified ?? (typeof submission.isManuallyVerified === 'boolean' ? submission.isManuallyVerified : false))
+      status: isAdminCaller
+        ? (isResubmitting ? (sanitizedIncoming.status || 'submitted') : (sanitizedIncoming.status || existing?.status || 'submitted'))
+        : (sanitizedIncoming.status === 'draft' ? 'draft' : 'submitted'),
+      submittedAt: sanitizedIncoming.submittedAt || existing?.submittedAt || new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      isManuallyVerified: isAdminCaller
+        ? (isResubmitting ? false : (existing?.isManuallyVerified ?? (typeof sanitizedIncoming.isManuallyVerified === 'boolean' ? sanitizedIncoming.isManuallyVerified : false)))
+        : false,
     };
     submissionsStore.set(submissionId, subItem);
     saveJsonFile('submissions.json', Object.fromEntries(submissionsStore));
 
-    if (!storedUser && !isServerAuthorizedAdmin(String(submission.userId), resolvedEmail)) {
+    if (!storedUser && !isServerAuthorizedAdmin(targetUserId, resolvedEmail)) {
       const nowIso = new Date().toISOString();
       const newStudent: UserStoreItem = {
-        uid: String(submission.userId),
+        uid: targetUserId,
         name: resolvedName !== 'Intern' ? resolvedName : (resolvedEmail ? resolvedEmail.split('@')[0] : 'Intern'),
         email: resolvedEmail.toLowerCase().trim(),
         role: 'student',
@@ -2599,8 +2975,8 @@ app.post('/api/submissions', (req, res) => {
   }
 });
 
-// Merge submissions synced from Firestore / client session into server store without clobbering verified state
-app.post('/api/submissions/sync', (req, res) => {
+// Merge submissions synced from Firestore / client session into server store (Admin only)
+app.post('/api/submissions/sync', requireAdmin, (req, res) => {
   try {
     const incoming = Array.isArray(req.body?.submissions) ? req.body.submissions : [];
     let syncedCount = 0;
@@ -2636,10 +3012,10 @@ app.post('/api/submissions/sync', (req, res) => {
 });
 
 // Admin Manual Task Verification & Score Assignment Route
-app.post('/api/admin/verify-submission', (req, res) => {
+app.post('/api/admin/verify-submission', requireAdmin, (req, res) => {
   try {
+    const authUser = (req as AuthenticatedRequest).authUser!;
     const {
-      adminId,
       adminName,
       submissionId,
       score,
@@ -2647,9 +3023,11 @@ app.post('/api/admin/verify-submission', (req, res) => {
       feedback,
       difficulty
     } = req.body || {};
+    const adminId = authUser.uid;
+    const verifiedAdminName = String(adminName || authUser.displayName || authUser.email || adminId);
 
-    if (!adminId || !submissionId || score === undefined || !status) {
-      return res.status(400).json({ error: 'adminId, submissionId, score, and status are required.' });
+    if (!submissionId || score === undefined || !status) {
+      return res.status(400).json({ error: 'submissionId, score, and status are required.' });
     }
 
     let sub = submissionsStore.get(submissionId);
@@ -2705,7 +3083,7 @@ app.post('/api/admin/verify-submission', (req, res) => {
     sub.rubricScore = finalScore;
     (sub as any).level = taskDiff;
     sub.adminFeedback = feedback || (status === 'approved' ? 'Approved after manual admin verification.' : 'Revision required by admin mentor.');
-    sub.reviewedBy = adminName || adminId;
+    sub.reviewedBy = verifiedAdminName;
     sub.reviewedAt = new Date().toISOString();
     sub.isManuallyVerified = true;
     (sub as any).id = canonicalSubId;
@@ -2763,7 +3141,7 @@ app.post('/api/admin/verify-submission', (req, res) => {
 
     // Record Audit Log
     const auditLog: AuditLogStoreItem = {
-      id: `audit_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+      id: `audit_${crypto.randomUUID()}`,
       adminId,
       action: 'ADMIN_MANUAL_VERIFICATION',
       targetType: 'SUBMISSION',
@@ -2863,43 +3241,32 @@ app.post('/api/admin/verify-submission', (req, res) => {
   }
 });
 
-// Backward-compatible alias for existing code
-app.post('/api/gemini/evaluate-task', async (req, res) => {
+// Read-only AI Self-Check Preview (never mutates official submissions, evaluations, or leaderboard)
+app.post('/api/gemini/evaluate-task', evalRateLimiter, requireAuth, async (req, res) => {
   try {
+    const authUser = (req as AuthenticatedRequest).authUser!;
+    const isAdminCaller = Boolean((req as AuthenticatedRequest).isAdminCaller);
     const { task, submission } = req.body || {};
-    const evaluation = await performEvaluation(task, submission);
-
-    const subItem: SubmissionStoreItem = {
-      submissionId: evaluation.submissionId,
-      userId: evaluation.userId,
-      userName: evaluation.userName,
-      userEmail: evaluation.userEmail,
-      taskId: evaluation.taskId,
-      domainId: evaluation.domainId,
-      domainName: evaluation.domainName,
-      taskNumber: evaluation.taskNumber,
-      submittedAt: new Date().toISOString(),
-      submissionType: submission?.submissionType || 'all',
-      content: submission?.content || submission?.textResponse || '',
-      githubUrl: submission?.githubUrl || submission?.repositoryURL || '',
-      projectUrl: submission?.projectUrl || submission?.demoURL || '',
-      fileUrls: submission?.fileUrls || [],
-      attemptNumber: submission?.attemptNumber || 1,
-      status: evaluation.status === 'passed' ? 'passed' : 'revision_required',
-      evaluationId: evaluation.evaluationId
+    if (!task) {
+      return res.status(400).json({ error: 'Task payload is required.' });
+    }
+    if (!isAdminCaller && submission?.userId && String(submission.userId) !== authUser.uid) {
+      return res.status(403).json({ error: 'Cannot run evaluation preview for another student.' });
+    }
+    const scopedSubmission = {
+      ...(submission || {}),
+      userId: isAdminCaller ? String(submission?.userId || authUser.uid) : authUser.uid,
     };
-
-    submissionsStore.set(subItem.submissionId, subItem);
-    evaluationsStore.set(evaluation.evaluationId, evaluation);
-    recalculateLeaderboard();
+    const evaluation = await performEvaluation(task, scopedSubmission);
 
     return res.json({
       success: true,
+      previewOnly: true,
       evaluation: {
         ...evaluation,
         score: evaluation.totalScore,
         grade: evaluation.totalScore >= 90 ? 'A+' : evaluation.totalScore >= 80 ? 'A' : evaluation.totalScore >= 70 ? 'B+' : 'B',
-        summary: `Score: ${evaluation.totalScore}/100 • Status: ${evaluation.status.toUpperCase()} • Earned Points: ${evaluation.earnedPoints}`,
+        summary: `Score: ${evaluation.totalScore}/100 • Status: ${evaluation.status.toUpperCase()} • Estimated Points: ${evaluation.earnedPoints}`,
         breakdown: {
           codeArchitecture: evaluation.criteriaScores?.quality || Math.round(evaluation.totalScore * 0.2),
           deliverableCompleteness: evaluation.criteriaScores?.requirements || Math.round(evaluation.totalScore * 0.25),
@@ -2915,42 +3282,57 @@ app.post('/api/gemini/evaluate-task', async (req, res) => {
   }
 });
 
-// 2. Get All Evaluations (Admin) & Evaluations for a User
-app.get('/api/evaluations', (_req, res) => {
+// 2. Get All Evaluations (Admin) & Evaluations for a User (Owner or Admin)
+app.get('/api/evaluations', requireAdmin, (_req, res) => {
   const list = Array.from(evaluationsStore.values())
     .sort((a, b) => new Date(b.evaluatedAt).getTime() - new Date(a.evaluatedAt).getTime());
   return res.json({ success: true, evaluations: list });
 });
 
-app.get('/api/evaluations/user/:userId', (req, res) => {
+app.get('/api/evaluations/user/:userId', requireAuth, (req, res) => {
+  const authUser = (req as AuthenticatedRequest).authUser!;
+  const isAdminCaller = Boolean((req as AuthenticatedRequest).isAdminCaller);
   const { userId } = req.params;
+  if (!isAdminCaller && userId !== authUser.uid) {
+    return res.status(403).json({ error: 'Unauthorized evaluation access.' });
+  }
   const list = Array.from(evaluationsStore.values())
-    .filter(e => e.userId === userId)
+    .filter((e) => e.userId === userId)
     .sort((a, b) => new Date(b.evaluatedAt).getTime() - new Date(a.evaluatedAt).getTime());
   return res.json({ success: true, evaluations: list });
 });
 
-// 3. Get Evaluation by ID
-app.get('/api/evaluations/:evaluationId', (req, res) => {
-  const { evaluationId } = req.params;
+// 3. Get Evaluation by ID (Owner or Admin)
+app.get('/api/evaluations/:evaluationId', requireAuth, (req, res) => {
+  const authUser = (req as AuthenticatedRequest).authUser!;
+  const isAdminCaller = Boolean((req as AuthenticatedRequest).isAdminCaller);
+  const evaluationId = String(req.params.evaluationId || '');
   const evaluation = evaluationsStore.get(evaluationId);
   if (!evaluation) {
     return res.status(404).json({ error: 'Evaluation not found' });
   }
-  return res.json({ success: true, evaluation });
-});
-
-// 4. Get Evaluation by Submission ID
-app.get('/api/evaluations/submission/:submissionId', (req, res) => {
-  const { submissionId } = req.params;
-  const evaluation = Array.from(evaluationsStore.values()).find(e => e.submissionId === submissionId);
-  if (!evaluation) {
-    return res.status(404).json({ error: 'Evaluation for submission not found' });
+  if (!isAdminCaller && evaluation.userId !== authUser.uid) {
+    return res.status(403).json({ error: 'Unauthorized evaluation access.' });
   }
   return res.json({ success: true, evaluation });
 });
 
-// 5. Get Public Leaderboard with Filters (overall, weekly, monthly, domain)
+// 4. Get Evaluation by Submission ID (Owner or Admin)
+app.get('/api/evaluations/submission/:submissionId', requireAuth, (req, res) => {
+  const authUser = (req as AuthenticatedRequest).authUser!;
+  const isAdminCaller = Boolean((req as AuthenticatedRequest).isAdminCaller);
+  const { submissionId } = req.params;
+  const evaluation = Array.from(evaluationsStore.values()).find((e) => e.submissionId === submissionId);
+  if (!evaluation) {
+    return res.status(404).json({ error: 'Evaluation for submission not found' });
+  }
+  if (!isAdminCaller && evaluation.userId !== authUser.uid) {
+    return res.status(403).json({ error: 'Unauthorized evaluation access.' });
+  }
+  return res.json({ success: true, evaluation });
+});
+
+// 5. Get Public Leaderboard with Filters (overall, weekly, monthly, domain — zero PII emails)
 app.get('/api/leaderboard', (req, res) => {
   const filter = String(req.query.filter || 'overall'); // overall, weekly, monthly
   const domainId = String(req.query.domainId || '');
@@ -2958,30 +3340,34 @@ app.get('/api/leaderboard', (req, res) => {
   let entries = recalculateLeaderboard();
 
   if (domainId && domainId !== 'all') {
-    entries = entries.filter(e =>
+    entries = entries.filter((e) =>
       serverIsSameDomain(e.domainId, domainId, e.domainName, domainId)
     );
   }
 
   // Adjust score for weekly / monthly if filtered
   if (filter === 'weekly') {
-    entries = entries.map(e => ({
+    entries = entries.map((e) => ({
       ...e,
       totalPoints: e.weeklyPoints ?? 0
-    })).filter(e => e.totalPoints > 0).sort((a, b) => b.totalPoints - a.totalPoints);
+    })).filter((e) => e.totalPoints > 0).sort((a, b) => b.totalPoints - a.totalPoints);
   } else if (filter === 'monthly') {
-    entries = entries.map(e => ({
+    entries = entries.map((e) => ({
       ...e,
       totalPoints: e.monthlyPoints ?? e.totalPoints
-    })).filter(e => e.totalPoints > 0).sort((a, b) => b.totalPoints - a.totalPoints);
+    })).filter((e) => e.totalPoints > 0).sort((a, b) => b.totalPoints - a.totalPoints);
   }
 
-  // Re-index ranks
+  // Re-index ranks and strip emails before public response
   entries.forEach((e, idx) => {
     e.rank = idx + 1;
   });
 
-  return res.json({ success: true, leaderboard: entries, updatedAt: new Date().toISOString() });
+  return res.json({
+    success: true,
+    leaderboard: stripLeaderboardEmails(entries),
+    updatedAt: new Date().toISOString(),
+  });
 });
 
 // 5b. Get Authoritative Domain Cohort Leaderboard (real enrolled & verified students only)
@@ -3087,7 +3473,6 @@ app.get('/api/domain-leaderboard', (req, res) => {
         rank: 0,
         userId: stat.userId,
         userName: stat.userName,
-        userEmail: stat.userEmail,
         userPhoto: stat.userPhoto,
         domainId,
         domainName: stat.domainName || domainId,
@@ -3118,9 +3503,14 @@ app.get('/api/domain-leaderboard', (req, res) => {
   }
 });
 
-// 6. Get User Performance Metrics
-app.get('/api/performance/:userId', (req, res) => {
+// 6. Get User Performance Metrics (Owner or Admin)
+app.get('/api/performance/:userId', requireAuth, (req, res) => {
+  const authUser = (req as AuthenticatedRequest).authUser!;
+  const isAdminCaller = Boolean((req as AuthenticatedRequest).isAdminCaller);
   const { userId } = req.params;
+  if (!isAdminCaller && userId !== authUser.uid) {
+    return res.status(403).json({ error: 'Unauthorized performance metrics access.' });
+  }
   const leaderboard = recalculateLeaderboard();
   const userEntry = leaderboard.find(l => l.userId === userId);
 
@@ -3166,10 +3556,11 @@ app.get('/api/performance/:userId', (req, res) => {
 });
 
 // 7. Admin Override AI Score
-app.post('/api/admin/override-evaluation', (req, res) => {
+app.post('/api/admin/override-evaluation', requireAdmin, (req, res) => {
   try {
+    const authUser = (req as AuthenticatedRequest).authUser!;
+    const adminId = authUser.uid;
     const {
-      adminId,
       evaluationId,
       submissionId,
       newScore,
@@ -3177,13 +3568,13 @@ app.post('/api/admin/override-evaluation', (req, res) => {
       newStatus
     } = req.body || {};
 
-    if (!adminId || (!evaluationId && !submissionId) || newScore === undefined || !reason) {
-      return res.status(400).json({ error: 'adminId, evaluationId or submissionId, newScore, and reason are required.' });
+    if ((!evaluationId && !submissionId) || newScore === undefined || !reason) {
+      return res.status(400).json({ error: 'evaluationId or submissionId, newScore, and reason are required.' });
     }
 
     let evaluation = evaluationId ? evaluationsStore.get(evaluationId) : null;
     if (!evaluation && submissionId) {
-      evaluation = Array.from(evaluationsStore.values()).find(e => e.submissionId === submissionId) || null;
+      evaluation = Array.from(evaluationsStore.values()).find((e) => e.submissionId === submissionId) || null;
     }
 
     if (!evaluation) {
@@ -3218,7 +3609,7 @@ app.post('/api/admin/override-evaluation', (req, res) => {
       sub.rubricScore = finalScore;
       sub.adminFeedback = reason;
       sub.isManuallyVerified = true;
-      sub.reviewedBy = adminId;
+      sub.reviewedBy = authUser.displayName || authUser.email || adminId;
       sub.reviewedAt = new Date().toISOString();
       submissionsStore.set(sub.submissionId, sub);
       saveJsonFile('submissions.json', Object.fromEntries(submissionsStore));
@@ -3238,7 +3629,7 @@ app.post('/api/admin/override-evaluation', (req, res) => {
 
     // Record Audit Log
     const auditLog: AuditLogStoreItem = {
-      id: `audit_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+      id: `audit_${crypto.randomUUID()}`,
       adminId,
       action: 'ADMIN_SCORE_OVERRIDE',
       targetType: 'EVALUATION',
@@ -3265,7 +3656,7 @@ app.post('/api/admin/override-evaluation', (req, res) => {
       success: true,
       evaluation,
       auditLog,
-      leaderboard: updatedLeaderboard
+      leaderboard: stripLeaderboardEmails(updatedLeaderboard)
     });
   } catch (error: any) {
     console.error('Admin override error:', error);
@@ -3274,11 +3665,13 @@ app.post('/api/admin/override-evaluation', (req, res) => {
 });
 
 // 8. Admin Flag Suspicious Submission
-app.post('/api/admin/flag-submission', (req, res) => {
+app.post('/api/admin/flag-submission', requireAdmin, (req, res) => {
   try {
-    const { adminId, submissionId, reason } = req.body || {};
-    if (!adminId || !submissionId || !reason) {
-      return res.status(400).json({ error: 'adminId, submissionId, and reason are required.' });
+    const authUser = (req as AuthenticatedRequest).authUser!;
+    const adminId = authUser.uid;
+    const { submissionId, reason } = req.body || {};
+    if (!submissionId || !reason) {
+      return res.status(400).json({ error: 'submissionId and reason are required.' });
     }
 
     const sub = submissionsStore.get(submissionId);
@@ -3291,7 +3684,7 @@ app.post('/api/admin/flag-submission', (req, res) => {
 
     // Record Audit Log
     const auditLog: AuditLogStoreItem = {
-      id: `audit_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+      id: `audit_${crypto.randomUUID()}`,
       adminId,
       action: 'FLAG_SUSPICIOUS_SUBMISSION',
       targetType: 'SUBMISSION',
@@ -3310,87 +3703,135 @@ app.post('/api/admin/flag-submission', (req, res) => {
 });
 
 // 9. Admin Audit Logs
-app.get('/api/admin/audit-logs', (req, res) => {
+app.get('/api/admin/audit-logs', requireAdmin, (_req, res) => {
   return res.json({ success: true, logs: auditLogsStore });
 });
 
-// 10. User Management Endpoints (Persisted in usersStore)
-app.get('/api/users', (_req, res) => {
+// 10. User Management Endpoints (Persisted in usersStore, always sanitized)
+app.get('/api/users', requireAdmin, (_req, res) => {
   try {
-    const list = Array.from(usersStore.values());
+    const list = Array.from(usersStore.values()).map((u) => sanitizeUserForClient(u));
     return res.json({ success: true, users: list });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
   }
 });
 
-app.get('/api/admin/users', (_req, res) => {
+app.get('/api/admin/users', requireAdmin, (_req, res) => {
   try {
-    const list = Array.from(usersStore.values());
+    const list = Array.from(usersStore.values()).map((u) => sanitizeUserForClient(u));
     return res.json({ success: true, users: list });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
   }
 });
 
-app.get('/api/users/:uid', (req, res) => {
+app.get('/api/users/:uid', requireAuth, (req, res) => {
   try {
+    const authUser = (req as AuthenticatedRequest).authUser!;
+    const isAdminCaller = Boolean((req as AuthenticatedRequest).isAdminCaller);
     const uid = String(req.params.uid);
+    if (!isAdminCaller && uid !== authUser.uid) {
+      return res.status(403).json({ error: 'Cannot view another user profile.' });
+    }
     let user = usersStore.get(uid);
-    if (!user) {
+    if (!user && isAdminCaller) {
       const qEmail = req.query.email ? String(req.query.email).toLowerCase().trim() : '';
-      user = Array.from(usersStore.values()).find(u =>
+      user = Array.from(usersStore.values()).find((u) =>
         u.uid === uid || (qEmail && u.email && u.email.toLowerCase().trim() === qEmail)
       );
     }
-    return res.json({ success: true, user: user || null });
+    return res.json({ success: true, user: user ? sanitizeUserForClient(user) : null });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
   }
 });
 
-
-
-app.post('/api/users', (req, res) => {
+app.post('/api/users', requireAuth, (req, res) => {
   try {
+    const authUser = (req as AuthenticatedRequest).authUser!;
+    const isAdminCaller = Boolean((req as AuthenticatedRequest).isAdminCaller);
     const user = req.body;
-    if (!user || !user.uid) {
+    if (!user || (!user.uid && !isAdminCaller)) {
       return res.status(400).json({ error: 'User payload with uid is required' });
     }
-    const uid = String(user.uid);
-    const cleanEmail = user.email ? String(user.email).toLowerCase().trim() : '';
+    const uid = String(user.uid || authUser.uid);
+    if (!isAdminCaller && uid !== authUser.uid) {
+      return res.status(403).json({ error: 'Cannot modify another user profile.' });
+    }
+
+    const cleanEmail = isAdminCaller
+      ? (user.email ? String(user.email).toLowerCase().trim() : '')
+      : String(authUser.email || user.email || '').toLowerCase().trim();
     let existing = usersStore.get(uid);
-    if (!existing && cleanEmail) {
-      existing = Array.from(usersStore.values()).find(u => u.email && u.email.toLowerCase().trim() === cleanEmail);
+    if (!existing && cleanEmail && isAdminCaller) {
+      existing = Array.from(usersStore.values()).find((u) => u.email && u.email.toLowerCase().trim() === cleanEmail);
     }
     existing = existing || ({} as UserStoreItem);
 
-    // Enforce role authorization: Only the authorized admin ID can be admin!
-    let authoritativeRole: 'student' | 'company' | 'admin' = (user.role as any) || existing.role || 'student';
-    if (authoritativeRole === 'admin') {
-      if (!isServerAuthorizedAdmin(uid, user.email || existing.email)) {
-        authoritativeRole = user.companyId ? 'company' : 'student';
+    // Block privilege escalation: non-admins cannot grant themselves admin or tamper with paid/suspended/progress
+    let authoritativeRole: 'student' | 'company' | 'admin' = existing.role || 'student';
+    if (isAdminCaller) {
+      authoritativeRole = (user.role as any) || existing.role || 'student';
+      if (isServerAuthorizedAdmin(uid, cleanEmail || existing.email)) {
+        authoritativeRole = 'admin';
       }
-    } else if (isServerAuthorizedAdmin(uid, user.email || existing.email)) {
+    } else if (isServerAuthorizedAdmin(uid, authUser.email, authUser.emailVerified)) {
       authoritativeRole = 'admin';
+    } else if (user.role === 'admin') {
+      return res.status(403).json({ error: 'Cannot self-assign administrator role.' });
+    } else if (user.role === 'company' || user.role === 'student') {
+      authoritativeRole = existing.role === 'company' && user.role === 'student' ? 'company' : user.role;
     }
 
-    // Preserve real human name if incoming is empty or 'Student'
     let finalName = user.name && String(user.name).trim() && String(user.name).trim().toLowerCase() !== 'intern' && String(user.name).trim().toLowerCase() !== 'student'
       ? String(user.name).trim()
       : (existing.name && existing.name.trim().toLowerCase() !== 'intern' && existing.name.trim().toLowerCase() !== 'student'
         ? existing.name
         : (user.name || (cleanEmail ? cleanEmail.split('@')[0] : 'Student')));
 
-    const updated: UserStoreItem = {
+    const safePayload = isAdminCaller
+      ? sanitizeUserForClient(user)
+      : (() => {
+          const allowed: Record<string, any> = {};
+          const selfAllowedKeys = [
+            'photoURL',
+            'phone',
+            'bio',
+            'skills',
+            'selectedDomain',
+            'githubProfileUrl',
+            'linkedinProfileUrl',
+            'portfolioUrl',
+            'resumeUrl',
+            'consentShareProfile',
+            'consentShareResume',
+            'agreementAccepted',
+            'agreementAcceptedAt',
+            'agreementVersion',
+            'companyId',
+          ];
+          for (const key of selfAllowedKeys) {
+            if (user[key] !== undefined) allowed[key] = user[key];
+          }
+          if (!existing.referralCode && typeof user.referralCode === 'string' && user.referralCode.trim()) {
+            allowed.referralCode = user.referralCode.trim().slice(0, 32);
+          }
+          if (!existing.referredBy && typeof user.referredBy === 'string' && user.referredBy.trim()) {
+            allowed.referredBy = user.referredBy.trim().slice(0, 64);
+          }
+          return allowed;
+        })();
+
+    const updated: UserStoreItem = sanitizeUserForClient({
       ...existing,
-      ...user,
+      ...safePayload,
       uid,
       name: finalName,
       email: cleanEmail || existing.email || '',
       role: authoritativeRole,
       updatedAt: new Date().toISOString()
-    };
+    });
     usersStore.set(uid, updated);
     saveJsonFile('users.json', Object.fromEntries(usersStore));
     broadcastEvent('user_updated', updated);
@@ -3400,8 +3841,8 @@ app.post('/api/users', (req, res) => {
   }
 });
 
-// Bulk upsert users discovered from Firestore into Express store
-app.post('/api/users/sync', (req, res) => {
+// Bulk upsert users discovered from Firestore into Express store (Admin only)
+app.post('/api/users/sync', requireAdmin, (req, res) => {
   try {
     const incoming = Array.isArray(req.body?.users) ? req.body.users : [];
     let syncedCount = 0;
@@ -3416,14 +3857,17 @@ app.post('/api/users/sync', (req, res) => {
         const authoritativeRole: 'student' | 'company' | 'admin' = isServerAuthorizedAdmin(uid, cleanEmail)
           ? 'admin'
           : (raw.role === 'company' ? 'company' : 'student');
-        usersStore.set(uid, {
-          ...(existing || {}),
-          ...raw,
+        usersStore.set(
           uid,
-          email: cleanEmail,
-          role: authoritativeRole,
-          progress: Math.max(Number(raw.progress || 0), Number(existing?.progress || 0))
-        });
+          sanitizeUserForClient({
+            ...(existing || {}),
+            ...raw,
+            uid,
+            email: cleanEmail,
+            role: authoritativeRole,
+            progress: Math.max(Number(raw.progress || 0), Number(existing?.progress || 0))
+          })
+        );
         syncedCount++;
       }
     }
@@ -3436,113 +3880,20 @@ app.post('/api/users/sync', (req, res) => {
   }
 });
 
-// Authentication Routes (Reliable registration and login across dev/preview sandbox sessions)
-app.post('/api/auth/register', (req, res) => {
-  try {
-    const { name, email, password, role, referralCode, referredBy, uid: incomingUid } = req.body || {};
-    if (!email || !String(email).trim()) {
-      return res.status(400).json({ error: 'Valid email address is required' });
-    }
-    const cleanEmail = String(email).trim().toLowerCase();
-    let existingUser = Array.from(usersStore.values()).find(u => u.email && u.email.toLowerCase() === cleanEmail);
-
-    const resolvedName = (name && String(name).trim() && String(name).trim().toLowerCase() !== 'intern' && String(name).trim().toLowerCase() !== 'student')
-      ? String(name).trim()
-      : (existingUser?.name && existingUser.name.toLowerCase() !== 'intern' && existingUser.name.toLowerCase() !== 'student'
-        ? existingUser.name
-        : (cleanEmail.split('@')[0] || 'Student'));
-
-    const cleanRole: 'student' | 'company' | 'admin' = isServerAuthorizedAdmin(incomingUid || existingUser?.uid, cleanEmail)
-      ? 'admin'
-      : (role === 'company' ? 'company' : 'student');
-
-    const uid = incomingUid || existingUser?.uid || `usr_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-
-    const userItem: UserStoreItem = {
-      ...existingUser,
-      uid,
-      name: resolvedName,
-      email: cleanEmail,
-      role: cleanRole,
-      password: password || existingUser?.password,
-      referralCode: referralCode || existingUser?.referralCode || `VIR${Math.floor(100 + Math.random() * 900)}`,
-      referredBy: referredBy || existingUser?.referredBy,
-      internshipStatus: existingUser?.internshipStatus || 'none',
-      progress: typeof existingUser?.progress === 'number' ? existingUser?.progress : 0,
-      agreementAccepted: true,
-      agreementAcceptedAt: existingUser?.agreementAcceptedAt || new Date().toISOString(),
-      agreementVersion: 'v1.0-2026',
-      createdAt: existingUser?.createdAt || new Date().toISOString(),
-      updatedAt: new Date().toISOString()
-    };
-
-    usersStore.set(uid, userItem);
-    saveJsonFile('users.json', Object.fromEntries(usersStore));
-    broadcastEvent('user_updated', userItem);
-
-    return res.json({ success: true, user: userItem });
-  } catch (err: any) {
-    return res.status(500).json({ error: err.message || 'Registration failed' });
-  }
+// Disabled legacy plaintext password endpoints — Firebase Authentication is the sole authentication provider
+app.post('/api/auth/register', (_req, res) => {
+  return res.status(410).json({
+    error: 'Direct registration endpoint is disabled. Use Firebase Authentication.',
+  });
 });
 
-app.post('/api/auth/login', (req, res) => {
-  try {
-    const { email, password } = req.body || {};
-    if (!email || !String(email).trim()) {
-      return res.status(400).json({ error: 'Email is required' });
-    }
-    const cleanEmail = String(email).trim().toLowerCase();
-
-    // 1. Check in usersStore
-    let matchedUser = Array.from(usersStore.values()).find(u => u.email && u.email.toLowerCase() === cleanEmail);
-
-    // 2. Check in companiesStore if not in usersStore
-    if (!matchedUser) {
-      const matchedCompany = Array.from(companiesStore.values()).find(c => c.officialEmail && c.officialEmail.toLowerCase() === cleanEmail);
-      if (matchedCompany) {
-        matchedUser = {
-          uid: matchedCompany.userId || matchedCompany.id,
-          name: matchedCompany.name,
-          email: matchedCompany.officialEmail,
-          role: 'company',
-          companyId: matchedCompany.id,
-          referralCode: 'COMP' + Math.floor(100 + Math.random() * 900),
-          internshipStatus: 'none',
-          progress: 0,
-          createdAt: matchedCompany.createdAt || new Date().toISOString(),
-          updatedAt: matchedCompany.updatedAt || new Date().toISOString()
-        };
-        usersStore.set(matchedUser.uid, matchedUser);
-      }
-    }
-
-    if (!matchedUser) {
-      return res.status(404).json({ error: 'Account not found. Please register first.' });
-    }
-
-    // If password provided and user has password, check match
-    if (password && matchedUser.password && matchedUser.password !== password) {
-      return res.status(401).json({ error: 'Incorrect password. Please verify your credentials.' });
-    }
-
-    // Ensure role and human name are strictly populated without wiping real name
-    if (!matchedUser.role) {
-      matchedUser.role = isServerAuthorizedAdmin(matchedUser.uid, matchedUser.email) ? 'admin' : 'student';
-    }
-    if (!matchedUser.name || !matchedUser.name.trim() || matchedUser.name.toLowerCase() === 'intern') {
-      matchedUser.name = cleanEmail.split('@')[0] || 'Student';
-    }
-
-    return res.json({ success: true, user: matchedUser });
-  } catch (err: any) {
-    return res.status(500).json({ error: err.message || 'Login failed' });
-  }
+app.post('/api/auth/login', (_req, res) => {
+  return res.status(410).json({
+    error: 'Direct password login is disabled. Use Firebase Authentication.',
+  });
 });
 
-
-
-app.post('/api/admin/users/:uid/toggle-suspend', (req, res) => {
+app.post('/api/admin/users/:uid/toggle-suspend', requireAdmin, (req, res) => {
   try {
     const uid = String(req.params.uid);
     const user = usersStore.get(uid);
@@ -3553,19 +3904,16 @@ app.post('/api/admin/users/:uid/toggle-suspend', (req, res) => {
     user.updatedAt = new Date().toISOString();
     usersStore.set(uid, user);
     saveJsonFile('users.json', Object.fromEntries(usersStore));
-    broadcastEvent('user_updated', user);
-    return res.json({ success: true, user });
+    const safeUser = sanitizeUserForClient(user);
+    broadcastEvent('user_updated', safeUser);
+    return res.json({ success: true, user: safeUser });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
   }
 });
 
-app.post('/api/admin/users/:uid/toggle-paid', async (req, res) => {
+app.post('/api/admin/users/:uid/toggle-paid', requireAdmin, async (req, res) => {
   try {
-    const authUser = await verifyFirebaseAuthRequest(req);
-    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
-      return res.status(403).json({ error: 'Authorized administrator access required.' });
-    }
     const uid = String(req.params.uid);
     const user = usersStore.get(uid);
     if (!user) {
@@ -3578,8 +3926,9 @@ app.post('/api/admin/users/:uid/toggle-paid', async (req, res) => {
     user.updatedAt = new Date().toISOString();
     usersStore.set(uid, user);
     saveJsonFile('users.json', Object.fromEntries(usersStore));
-    broadcastEvent('user_updated', user);
-    return res.json({ success: true, user });
+    const safeUser = sanitizeUserForClient(user);
+    broadcastEvent('user_updated', safeUser);
+    return res.json({ success: true, user: safeUser });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
   }
@@ -3589,7 +3938,7 @@ app.post('/api/admin/users/:uid/toggle-paid', async (req, res) => {
 app.get('/api/companies', async (req, res) => {
   try {
     const authUser = await verifyFirebaseAuthRequest(req);
-    const isAdminCaller = Boolean(authUser && isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified));
+    const isAdminCaller = await isServerAuthorizedAdminForRequest(req, authUser);
     let list = Array.from(companiesStore.values());
     if (!isAdminCaller) {
       list = list.filter(
@@ -3617,7 +3966,7 @@ app.get('/api/companies/:id', async (req, res) => {
     if (!company) {
       return res.json({ success: true, company: null });
     }
-    const isAdminCaller = Boolean(authUser && isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified));
+    const isAdminCaller = await isServerAuthorizedAdminForRequest(req, authUser);
     const isOwner = Boolean(authUser && (company.userId === authUser.uid || company.id === authUser.uid));
     if (!isAdminCaller && !isOwner && company.verificationStatus !== 'approved') {
       return res.status(403).json({ error: 'Access denied to unverified company profile.' });
@@ -3628,12 +3977,8 @@ app.get('/api/companies/:id', async (req, res) => {
   }
 });
 
-app.post('/api/companies/sync', async (req, res) => {
+app.post('/api/companies/sync', requireAdmin, async (req, res) => {
   try {
-    const authUser = await verifyFirebaseAuthRequest(req);
-    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
-      return res.status(403).json({ error: 'Authorized administrator access required.' });
-    }
     const incoming = Array.isArray(req.body?.companies) ? req.body.companies : [];
     let syncedCount = 0;
     for (const raw of incoming) {
@@ -3746,7 +4091,7 @@ app.put('/api/companies/:id', async (req, res) => {
     if (!existing) {
       return res.status(404).json({ error: 'Company not found' });
     }
-    const isAdminCaller = isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified);
+    const isAdminCaller = await isServerAuthorizedAdminForRequest(req, authUser);
     if (!isAdminCaller && existing.userId !== authUser.uid) {
       return res.status(403).json({ error: 'Unauthorized company profile update.' });
     }
@@ -3779,12 +4124,9 @@ app.put('/api/companies/:id', async (req, res) => {
   }
 });
 
-app.post('/api/admin/companies/:id/verify', async (req, res) => {
+app.post('/api/admin/companies/:id/verify', requireAdmin, async (req, res) => {
   try {
-    const authUser = await verifyFirebaseAuthRequest(req);
-    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
-      return res.status(403).json({ error: 'Authorized administrator access required.' });
-    }
+    const authUser = (req as AuthenticatedRequest).authUser!;
     const id = String(req.params.id);
     const { status, rejectionReason, verificationNotes, reviewerName, companySnapshot } = req.body || {};
     if (!['pending', 'pending_verification', 'approved', 'rejected', 'suspended'].includes(status)) {
@@ -3845,8 +4187,8 @@ app.post('/api/admin/companies/:id/verify', async (req, res) => {
   }
 });
 
-// 12. Talent Discovery Candidates Endpoint
-app.get('/api/candidates', (req, res) => {
+// 12. Talent Discovery Candidates Endpoint (Approved Company Partners or Admins ONLY)
+app.get('/api/candidates', requireApprovedCompanyOrAdmin, (req, res) => {
   try {
     const { domain, search, minScore, status } = req.query;
 
@@ -3944,13 +4286,20 @@ app.get('/api/candidates', (req, res) => {
   }
 });
 
-// 13. Shortlist Management Endpoints
-app.get('/api/shortlists', (req, res) => {
+// 13. Shortlist Management Endpoints (Tenant-Isolated to Owning Approved Company or Admin)
+app.get('/api/shortlists', requireApprovedCompanyOrAdmin, (req, res) => {
   try {
+    const authUser = (req as AuthenticatedRequest).authUser!;
+    const isAdminCaller = Boolean((req as AuthenticatedRequest).isAdminCaller);
     const { companyId } = req.query;
     let list = Array.from(shortlistsStore.values());
-    if (companyId) {
-      list = list.filter(s => s.companyId === String(companyId));
+    if (!isAdminCaller) {
+      if (companyId && String(companyId) !== authUser.uid) {
+        return res.status(403).json({ error: 'Cannot view shortlists belonging to another company.' });
+      }
+      list = list.filter((s) => s.companyId === authUser.uid);
+    } else if (companyId) {
+      list = list.filter((s) => s.companyId === String(companyId));
     }
     return res.json({ success: true, shortlists: list });
   } catch (err: any) {
@@ -3958,27 +4307,26 @@ app.get('/api/shortlists', (req, res) => {
   }
 });
 
-app.post('/api/shortlists', async (req, res) => {
+app.post('/api/shortlists', requireApprovedCompanyOrAdmin, async (req, res) => {
   try {
-    const authUser = await verifyFirebaseAuthRequest(req);
-    if (!authUser) return res.status(401).json({ error: 'Authentication required.' });
-    const isAdminCaller = isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified);
+    const authUser = (req as AuthenticatedRequest).authUser!;
+    const isAdminCaller = Boolean((req as AuthenticatedRequest).isAdminCaller);
     const data = req.body;
-    if (!data.companyId || !data.studentId) {
+    if (!data?.companyId || !data?.studentId) {
       return res.status(400).json({ error: 'companyId and studentId are required' });
     }
-    if (!isAdminCaller) {
-      const comp = companiesStore.get(authUser.uid);
-      if (String(data.companyId) !== authUser.uid || !comp || comp.verificationStatus !== 'approved') {
-        return res.status(403).json({ error: 'Company verification approval is required before shortlisting candidates.' });
-      }
+    if (!isAdminCaller && String(data.companyId) !== authUser.uid) {
+      return res.status(403).json({ error: 'Company UID mismatch for shortlist creation.' });
     }
     const id = data.id || `shortlist_${data.companyId}_${data.studentId}`;
-    const now = new Date().toISOString();
     const existing = shortlistsStore.get(id);
+    if (existing && !isAdminCaller && existing.companyId !== authUser.uid) {
+      return res.status(403).json({ error: 'Cannot overwrite another company shortlist entry.' });
+    }
+    const now = new Date().toISOString();
     const item: ShortlistStoreItem = {
       id,
-      companyId: String(data.companyId),
+      companyId: isAdminCaller ? String(data.companyId) : authUser.uid,
       companyName: String(data.companyName || 'Verified Partner'),
       studentId: String(data.studentId),
       studentName: String(data.studentName || 'Student Candidate'),
@@ -3999,17 +4347,25 @@ app.post('/api/shortlists', async (req, res) => {
   }
 });
 
-app.put('/api/shortlists/:id', (req, res) => {
+app.put('/api/shortlists/:id', requireApprovedCompanyOrAdmin, (req, res) => {
   try {
+    const authUser = (req as AuthenticatedRequest).authUser!;
+    const isAdminCaller = Boolean((req as AuthenticatedRequest).isAdminCaller);
     const id = String(req.params.id);
     const existing = shortlistsStore.get(id);
     if (!existing) {
       return res.status(404).json({ error: 'Shortlist entry not found' });
     }
+    if (!isAdminCaller && existing.companyId !== authUser.uid) {
+      return res.status(403).json({ error: 'Cannot update another company shortlist entry.' });
+    }
+    const { companyId: _c, studentId: _s, id: _i, ...allowedUpdates } = req.body || {};
     const updated: ShortlistStoreItem = {
       ...existing,
-      ...req.body,
+      ...allowedUpdates,
       id,
+      companyId: existing.companyId,
+      studentId: existing.studentId,
       updatedAt: new Date().toISOString(),
     };
     shortlistsStore.set(id, updated);
@@ -4021,9 +4377,18 @@ app.put('/api/shortlists/:id', (req, res) => {
   }
 });
 
-app.delete('/api/shortlists/:id', (req, res) => {
+app.delete('/api/shortlists/:id', requireApprovedCompanyOrAdmin, (req, res) => {
   try {
+    const authUser = (req as AuthenticatedRequest).authUser!;
+    const isAdminCaller = Boolean((req as AuthenticatedRequest).isAdminCaller);
     const id = String(req.params.id);
+    const existing = shortlistsStore.get(id);
+    if (!existing) {
+      return res.status(404).json({ error: 'Shortlist entry not found' });
+    }
+    if (!isAdminCaller && existing.companyId !== authUser.uid) {
+      return res.status(403).json({ error: 'Cannot delete another company shortlist entry.' });
+    }
     shortlistsStore.delete(id);
     saveJsonFile('shortlists.json', Object.fromEntries(shortlistsStore));
     broadcastEvent('shortlist_deleted', { id });
@@ -4034,17 +4399,32 @@ app.delete('/api/shortlists/:id', (req, res) => {
 });
 
 // 14. Recruitment Opportunities Endpoints
-app.get('/api/opportunities', (req, res) => {
+app.get('/api/opportunities', async (req, res) => {
   try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    const isAdminCaller = await isServerAuthorizedAdminForRequest(req, authUser);
     const { companyId, approvedOnly } = req.query;
     let list = Array.from(opportunitiesStore.values());
     if (companyId) {
-      list = list.filter(o => o.companyId === String(companyId));
+      list = list.filter((o) => o.companyId === String(companyId));
     }
-    if (approvedOnly === 'true') {
-      list = list.filter(o => o.approvalStatus === 'approved' && o.isActive !== false);
+    if (!isAdminCaller) {
+      list = list.filter(
+        (o) =>
+          (o.approvalStatus === 'approved' && o.isActive !== false) ||
+          (authUser && o.companyId === authUser.uid && approvedOnly !== 'true')
+      );
+    } else if (approvedOnly === 'true') {
+      list = list.filter((o) => o.approvalStatus === 'approved' && o.isActive !== false);
     }
-    return res.json({ success: true, opportunities: list });
+    const sanitized = list.map((o) => {
+      if (isAdminCaller || (authUser && o.companyId === authUser.uid)) {
+        return o;
+      }
+      const { adminNotes: _n, reviewedByUid: _ru, reviewedBy: _rb, ...publicOpp } = o;
+      return publicOpp;
+    });
+    return res.json({ success: true, opportunities: sanitized });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
   }
@@ -4054,7 +4434,7 @@ app.post('/api/opportunities', async (req, res) => {
   try {
     const authUser = await verifyFirebaseAuthRequest(req);
     if (!authUser) return res.status(401).json({ error: 'Authentication required.' });
-    const isAdminCaller = isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified);
+    const isAdminCaller = await isServerAuthorizedAdminForRequest(req, authUser);
     const data = req.body || {};
     if (!data.companyId || !data.title || !data.description) {
       return res.status(400).json({ error: 'companyId, title, and description are required' });
@@ -4064,7 +4444,7 @@ app.post('/api/opportunities', async (req, res) => {
       if (String(data.companyId) !== authUser.uid) {
         return res.status(403).json({ error: 'Company UID mismatch for job posting submission.' });
       }
-      if (comp && comp.verificationStatus !== 'approved') {
+      if (!comp || comp.verificationStatus !== 'approved') {
         return res.status(403).json({ error: 'Company verification approval is required before posting opportunities.' });
       }
     }
@@ -4081,7 +4461,7 @@ app.post('/api/opportunities', async (req, res) => {
     const requestedId = typeof data.id === 'string' && /^[a-zA-Z0-9_\-]{1,128}$/.test(data.id.trim())
       ? data.id.trim()
       : '';
-    const id = requestedId || `opp_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+    const id = requestedId || `opp_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
     const now = new Date().toISOString();
     const toList = (val: any): string[] =>
       Array.isArray(val) ? val.map((v) => String(v).trim()).filter(Boolean).slice(0, 30) : [];
@@ -4146,7 +4526,7 @@ app.put('/api/opportunities/:id', async (req, res) => {
     const id = String(req.params.id);
     const existing = opportunitiesStore.get(id);
     if (!existing) return res.status(404).json({ error: 'Opportunity not found' });
-    const isAdminCaller = isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified);
+    const isAdminCaller = await isServerAuthorizedAdminForRequest(req, authUser);
     if (!isAdminCaller && existing.companyId !== authUser.uid) {
       return res.status(403).json({ error: 'Only the owning company or an administrator can edit this opportunity.' });
     }
@@ -4203,12 +4583,9 @@ app.put('/api/opportunities/:id', async (req, res) => {
   }
 });
 
-app.post('/api/opportunities/sync', async (req, res) => {
+app.post('/api/opportunities/sync', requireAdmin, async (req, res) => {
   try {
-    const authUser = await verifyFirebaseAuthRequest(req);
-    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
-      return res.status(403).json({ error: 'Authorized administrator access required.' });
-    }
+    const authUser = (req as AuthenticatedRequest).authUser!;
     const incoming = Array.isArray(req.body?.opportunities) ? req.body.opportunities : [];
     let syncedCount = 0;
     for (const raw of incoming) {
@@ -4235,12 +4612,9 @@ app.post('/api/opportunities/sync', async (req, res) => {
   }
 });
 
-app.post('/api/admin/opportunities/:id/review', async (req, res) => {
+app.post('/api/admin/opportunities/:id/review', requireAdmin, async (req, res) => {
   try {
-    const authUser = await verifyFirebaseAuthRequest(req);
-    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
-      return res.status(403).json({ error: 'Authorized administrator access required.' });
-    }
+    const authUser = (req as AuthenticatedRequest).authUser!;
     const id = String(req.params.id);
     const { status, adminNotes, reviewerName, opportunitySnapshot } = req.body || {};
     let opp = opportunitiesStore.get(id);
@@ -4276,12 +4650,8 @@ app.post('/api/admin/opportunities/:id/review', async (req, res) => {
   }
 });
 
-app.delete('/api/admin/opportunities/:id', async (req, res) => {
+app.delete('/api/admin/opportunities/:id', requireAdmin, async (req, res) => {
   try {
-    const authUser = await verifyFirebaseAuthRequest(req);
-    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
-      return res.status(403).json({ error: 'Authorized administrator access required.' });
-    }
     const id = String(req.params.id);
     const existing = opportunitiesStore.get(id);
     if (existing) {
@@ -4300,7 +4670,7 @@ app.get('/api/applications', async (req, res) => {
   try {
     const authUser = await verifyFirebaseAuthRequest(req);
     if (!authUser) return res.status(401).json({ error: 'Authentication required.' });
-    const isAdminCaller = isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified);
+    const isAdminCaller = await isServerAuthorizedAdminForRequest(req, authUser);
     const { studentId, companyId, opportunityId } = req.query;
 
     let list = Array.from(applicationsStore.values());
@@ -4317,7 +4687,7 @@ app.get('/api/applications', async (req, res) => {
     // Company owner query
     if (companyId && String(companyId) === authUser.uid) {
       const comp = companiesStore.get(authUser.uid);
-      if (comp && comp.verificationStatus !== 'approved') {
+      if (!comp || comp.verificationStatus !== 'approved') {
         return res.status(403).json({ error: 'Approved company verification required to view applicant records.' });
       }
       return res.json({
@@ -4417,7 +4787,7 @@ app.post('/api/applications/sync', async (req, res) => {
   try {
     const authUser = await verifyFirebaseAuthRequest(req);
     if (!authUser) return res.status(401).json({ error: 'Authentication required.' });
-    const isAdminCaller = isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified);
+    const isAdminCaller = await isServerAuthorizedAdminForRequest(req, authUser);
     const incoming = Array.isArray(req.body?.applications) ? req.body.applications : [];
     let syncedCount = 0;
     for (const raw of incoming) {
@@ -4428,10 +4798,12 @@ app.post('/api/applications/sync', async (req, res) => {
       const rawTime = Date.parse(raw.updatedAt || raw.appliedAt || '') || 0;
       const existingTime = existing ? Date.parse(existing.updatedAt || existing.appliedAt || '') || 0 : -1;
       if (!existing || rawTime > existingTime) {
+        const canUpdateStatus = isAdminCaller || raw.companyId === authUser.uid;
         applicationsStore.set(id, {
           ...(existing || {}),
           ...raw,
           id,
+          status: canUpdateStatus ? raw.status || existing?.status || 'Applied' : existing?.status || 'Applied',
         });
         syncedCount++;
       }
@@ -4450,7 +4822,7 @@ app.post('/api/applications/:id/status', async (req, res) => {
     const authUser = await verifyFirebaseAuthRequest(req);
     if (!authUser) return res.status(401).json({ error: 'Authentication required.' });
     const id = String(req.params.id);
-    const isAdminCaller = isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified);
+    const isAdminCaller = await isServerAuthorizedAdminForRequest(req, authUser);
     const { status, companyNotes, interviewDetails, interviewScheduledAt, reviewerName, applicationSnapshot } = req.body || {};
 
     let appItem = applicationsStore.get(id);
@@ -4497,7 +4869,7 @@ app.get('/api/document-templates', async (req, res) => {
   try {
     const authUser = await verifyFirebaseAuthRequest(req);
     const isAdminCaller = Boolean(
-      authUser && isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)
+      authUser && (await isServerAuthorizedAdminForRequest(req, authUser))
     );
     const activeOnly = String(req.query.activeOnly || '').toLowerCase() === 'true';
 
@@ -4516,12 +4888,9 @@ app.get('/api/document-templates', async (req, res) => {
   }
 });
 
-app.post('/api/document-templates', async (req, res) => {
+app.post('/api/document-templates', requireAdmin, async (req, res) => {
   try {
-    const authUser = await verifyFirebaseAuthRequest(req);
-    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
-      return res.status(403).json({ error: 'Administrator privileges required to manage document templates.' });
-    }
+    const authUser = (req as AuthenticatedRequest).authUser!;
 
     const validation = validateDocumentTemplateInput(req.body || {});
     if (validation.ok === false) {
@@ -4572,7 +4941,7 @@ app.post('/api/document-templates', async (req, res) => {
     saveJsonFile('document_templates.json', Object.fromEntries(documentTemplatesStore));
 
     auditLogsStore.unshift({
-      id: `audit_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      id: `audit_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
       adminId: authUser.uid,
       action: existing ? 'DOCUMENT_TEMPLATE_UPDATED' : 'DOCUMENT_TEMPLATE_CREATED',
       targetType: 'TEMPLATE' as any,
@@ -4594,12 +4963,9 @@ app.post('/api/document-templates', async (req, res) => {
   }
 });
 
-app.patch('/api/document-templates/:templateId/status', async (req, res) => {
+app.patch('/api/document-templates/:templateId/status', requireAdmin, async (req, res) => {
   try {
-    const authUser = await verifyFirebaseAuthRequest(req);
-    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
-      return res.status(403).json({ error: 'Administrator privileges required.' });
-    }
+    const authUser = (req as AuthenticatedRequest).authUser!;
     const templateId = String(req.params.templateId || '').trim();
     const existing = documentTemplatesStore.get(templateId);
     if (!existing) {
@@ -4619,7 +4985,7 @@ app.patch('/api/document-templates/:templateId/status', async (req, res) => {
     saveJsonFile('document_templates.json', Object.fromEntries(documentTemplatesStore));
 
     auditLogsStore.unshift({
-      id: `audit_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      id: `audit_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
       adminId: authUser.uid,
       action: isActive ? 'DOCUMENT_TEMPLATE_ACTIVATED' : 'DOCUMENT_TEMPLATE_DEACTIVATED',
       targetType: 'TEMPLATE' as any,
@@ -4636,12 +5002,8 @@ app.patch('/api/document-templates/:templateId/status', async (req, res) => {
   }
 });
 
-app.post('/api/document-templates/seed-domain', async (req, res) => {
+app.post('/api/document-templates/seed-domain', requireAdmin, async (req, res) => {
   try {
-    const authUser = await verifyFirebaseAuthRequest(req);
-    if (!authUser || !isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
-      return res.status(403).json({ error: 'Administrator privileges required.' });
-    }
 
     const domainId = String(req.body?.domainId || '').trim();
     const domainName = String(req.body?.domainName || '').trim();
@@ -5225,7 +5587,7 @@ app.post('/api/documents/:documentId/reissue', async (req, res) => {
     }
 
     auditLogsStore.unshift({
-      id: `audit_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      id: `audit_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
       adminId: authUser.uid,
       action: 'DOCUMENT_REISSUED',
       targetType: 'DOCUMENT' as any,
@@ -5243,7 +5605,7 @@ app.post('/api/documents/:documentId/reissue', async (req, res) => {
   }
 });
 
-app.get('/api/documents/verify/:documentId', async (req, res) => {
+app.get('/api/documents/verify/:documentId', lookupRateLimiter, async (req, res) => {
   try {
     const rawId = normalizeVerificationId(req.params.documentId);
     if (!rawId) {
@@ -5260,7 +5622,7 @@ app.get('/api/documents/verify/:documentId', async (req, res) => {
 });
 
 // Public Legacy Certificate Lookup (zero PII)
-app.get('/api/certificates/:certificateId', async (req, res) => {
+app.get('/api/certificates/:certificateId', lookupRateLimiter, async (req, res) => {
   try {
     const rawId = normalizeVerificationId(req.params.certificateId);
     if (!rawId) {
@@ -5273,8 +5635,8 @@ app.get('/api/certificates/:certificateId', async (req, res) => {
         (c) => c?.certificateId && String(c.certificateId).toLowerCase() === lowerId
       );
     if (cert) {
-      const { userEmail: _omitEmail, ...safeCert } = cert;
-      return res.json({ success: true, certificate: safeCert });
+      const { userEmail: _omitEmail, userId: _omitUid, ...safeCert } = cert;
+      return res.json({ success: true, certificate: { ...safeCert, userId: '' } });
     }
     const verified = await lookupPublicVerificationAcrossStores(rawId, req);
     if (!verified) {
@@ -5933,7 +6295,7 @@ app.get('/api/store/purchases/:purchaseId/access', async (req, res) => {
 });
 
 // Guest / Unregistered Customer Order Access Retrieval (Requires matching verified Order ID + Customer Email)
-app.post('/api/store/orders/retrieve-access', async (req, res) => {
+app.post('/api/store/orders/retrieve-access', lookupRateLimiter, async (req, res) => {
   try {
     const orderId = String(req.body?.orderId || '').trim();
     const customerEmail = String(req.body?.customerEmail || '').trim().toLowerCase();
@@ -6270,7 +6632,7 @@ app.delete('/api/offers/:id', async (req, res) => {
   }
 });
 
-app.post('/api/offers/validate', async (req, res) => {
+app.post('/api/offers/validate', lookupRateLimiter, async (req, res) => {
   try {
     const { productId, couponCode } = req.body || {};
     const requestedProductKey = String(productId || '').trim();
@@ -6309,13 +6671,21 @@ app.get('/api/purchases', async (req, res) => {
       list = list.filter((p) => p.userId === authUser.uid);
     }
     list.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
-    return res.json({ success: true, purchases: list });
+    return res.json({
+      success: true,
+      purchases: list.map((p) =>
+        sanitizePurchaseForClient(
+          p,
+          isAdminCaller || (p.status === 'successful' && p.accessStatus === 'granted')
+        )
+      ),
+    });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
   }
 });
 
-app.post('/api/payments/cashfree/create-order', async (req, res) => {
+app.post('/api/payments/cashfree/create-order', paymentRateLimiter, async (req, res) => {
   try {
     const authUser = await verifyFirebaseAuthRequest(req);
     const { productId, couponCode, userName, customerEmail, customerPhone, returnTab } = req.body || {};
@@ -6549,7 +6919,7 @@ app.post('/api/payments/cashfree/create-order', async (req, res) => {
   }
 });
 
-app.post('/api/payments/cashfree/verify', async (req, res) => {
+app.post('/api/payments/cashfree/verify', paymentRateLimiter, async (req, res) => {
   try {
     const authUser = await verifyFirebaseAuthRequest(req);
     const { purchaseId, orderId, customerEmail } = req.body || {};
@@ -6687,7 +7057,7 @@ app.post('/api/payments/cashfree/verify', async (req, res) => {
   }
 });
 
-app.post('/api/payments/cashfree/fail', async (req, res) => {
+app.post('/api/payments/cashfree/fail', paymentRateLimiter, async (req, res) => {
   try {
     const authUser = await verifyFirebaseAuthRequest(req);
     const { purchaseId, orderId, customerEmail, failureReason } = req.body || {};
@@ -6726,7 +7096,7 @@ app.post('/api/payments/cashfree/fail', async (req, res) => {
   }
 });
 
-app.post('/api/payments/cashfree/webhook', async (req, res) => {
+app.post('/api/payments/cashfree/webhook', webhookRateLimiter, async (req, res) => {
   try {
     const cf = getCashfreeConfig();
     const timestamp = String(req.headers['x-webhook-timestamp'] || '');
@@ -6843,7 +7213,7 @@ app.post('/api/payments/cashfree/webhook', async (req, res) => {
 // =========================================================================
 // RAZORPAY STANDARD CHECKOUT ENDPOINTS (INDEPENDENT OF CASHFREE)
 // =========================================================================
-app.post('/api/razorpay/create-order', async (req, res) => {
+app.post('/api/razorpay/create-order', paymentRateLimiter, async (req, res) => {
   try {
     const authUser = await verifyFirebaseAuthRequest(req);
     if (!authUser) {
@@ -7140,7 +7510,7 @@ app.post('/api/razorpay/create-order', async (req, res) => {
   }
 });
 
-app.post('/api/razorpay/verify-payment', async (req, res) => {
+app.post('/api/razorpay/verify-payment', paymentRateLimiter, async (req, res) => {
   try {
     const authUser = await verifyFirebaseAuthRequest(req);
     if (!authUser) {
@@ -7375,7 +7745,7 @@ app.post('/api/razorpay/verify-payment', async (req, res) => {
   }
 });
 
-app.post('/api/razorpay/fail', async (req, res) => {
+app.post('/api/razorpay/fail', paymentRateLimiter, async (req, res) => {
   try {
     const authUser = await verifyFirebaseAuthRequest(req);
     if (!authUser) {
@@ -7426,6 +7796,132 @@ app.post('/api/razorpay/fail', async (req, res) => {
     return res.json({ success: true, purchase: sanitizePurchaseForClient(purchase, false) });
   } catch (err: any) {
     return res.status(500).json({ error: err?.message || 'Failed to update payment status.' });
+  }
+});
+
+app.post('/api/razorpay/webhook', webhookRateLimiter, async (req, res) => {
+  try {
+    const rzp = getRazorpayConfig();
+    const webhookSecret = (process.env.RAZORPAY_WEBHOOK_SECRET || rzp.keySecret || '').trim();
+    const signature = String(req.headers['x-razorpay-signature'] || '').trim();
+    const rawBody = String((req as any).rawBody || '');
+
+    if (!webhookSecret || !signature || !rawBody) {
+      return res.status(401).json({
+        error: 'Razorpay webhook secret or signature header missing.',
+      });
+    }
+
+    if (!verifyRazorpayWebhookSignature({ rawBody, signature, webhookSecret })) {
+      return res.status(401).json({ error: 'Invalid Razorpay webhook signature.' });
+    }
+
+    const eventType = String(req.body?.event || '').trim().toLowerCase();
+    const paymentEntity = req.body?.payload?.payment?.entity || {};
+    const orderEntity = req.body?.payload?.order?.entity || {};
+    const refundEntity = req.body?.payload?.refund?.entity || {};
+
+    const razorpayOrderId = String(paymentEntity.order_id || orderEntity.id || '').trim();
+    const razorpayPaymentId = String(paymentEntity.id || refundEntity.payment_id || '').trim();
+    const refundId = String(refundEntity.id || '').trim();
+    const eventIdHeader = String(req.headers['x-razorpay-event-id'] || '').trim();
+    const idempotencyKey =
+      eventIdHeader || `${eventType}:${razorpayOrderId}:${razorpayPaymentId || refundId}`;
+
+    if (idempotencyKey && processedRazorpayEventsStore.has(idempotencyKey)) {
+      return res.json({ received: true, duplicate: true });
+    }
+
+    const target = Array.from(purchasesStore.values()).find(
+      (p) =>
+        (razorpayOrderId && (p.razorpayOrderId === razorpayOrderId || p.orderId === razorpayOrderId)) ||
+        (razorpayPaymentId && p.razorpayPaymentId === razorpayPaymentId)
+    );
+
+    if (target) {
+      const now = new Date().toISOString();
+      if (eventType === 'payment.captured' || eventType === 'order.paid') {
+        const expectedPaise = convertInrToPaise(target.finalAmount);
+        const webhookAmountPaise = Number(
+          paymentEntity.amount ?? orderEntity.amount_paid ?? orderEntity.amount
+        );
+        const webhookCurrency = String(
+          paymentEntity.currency || orderEntity.currency || 'INR'
+        ).toUpperCase();
+
+        if (
+          webhookCurrency === 'INR' &&
+          Number.isFinite(webhookAmountPaise) &&
+          webhookAmountPaise === expectedPaise
+        ) {
+          finalizeVerifiedPurchase(target, {
+            razorpayOrderId: razorpayOrderId || target.razorpayOrderId,
+            razorpayPaymentId: razorpayPaymentId || target.razorpayPaymentId,
+            gatewaySignature: signature,
+          });
+        } else {
+          target.status = 'failed';
+          target.accessStatus = 'none';
+          target.failureReason = `Razorpay webhook amount/currency mismatch (${webhookAmountPaise} ${webhookCurrency} vs ${expectedPaise} INR).`;
+          target.updatedAt = now;
+          purchasesStore.set(target.id, target);
+          saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
+          broadcastEvent('purchases_updated', { purchase: sanitizePurchaseForClient(target, false) });
+        }
+      } else if (eventType === 'payment.failed') {
+        if (target.status === 'pending') {
+          target.status = 'failed';
+          target.accessStatus = 'none';
+          if (razorpayPaymentId) {
+            target.razorpayPaymentId = razorpayPaymentId;
+            target.transactionId = razorpayPaymentId;
+          }
+          target.failureReason = String(
+            paymentEntity.error_description || 'Razorpay payment failed.'
+          ).slice(0, 500);
+          target.updatedAt = now;
+          purchasesStore.set(target.id, target);
+          saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
+          broadcastEvent('purchases_updated', { purchase: sanitizePurchaseForClient(target, false) });
+        }
+      } else if (eventType === 'refund.processed') {
+        target.status = 'refunded';
+        target.accessStatus = 'revoked';
+        target.revokedReason = String(
+          refundEntity?.notes?.reason || 'Refund processed by Razorpay'
+        ).slice(0, 300);
+        target.updatedAt = now;
+        purchasesStore.set(target.id, target);
+        saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
+
+        const stillHasActive = Array.from(purchasesStore.values()).some(
+          (p) => p.userId === target.userId && p.status === 'successful' && p.accessStatus === 'granted'
+        );
+        const u = usersStore.get(target.userId);
+        if (u) {
+          u.hasPaidPackage = stillHasActive;
+          u.updatedAt = now;
+          usersStore.set(target.userId, u);
+          saveJsonFile('users.json', Object.fromEntries(usersStore));
+          broadcastEvent('user_updated', u);
+        }
+        broadcastEvent('purchases_updated', { purchase: sanitizePurchaseForClient(target, false) });
+      }
+    }
+
+    if (idempotencyKey) {
+      processedRazorpayEventsStore.add(idempotencyKey);
+      const trimmedEvents = Array.from(processedRazorpayEventsStore).slice(-2000);
+      if (trimmedEvents.length !== processedRazorpayEventsStore.size) {
+        processedRazorpayEventsStore.clear();
+        trimmedEvents.forEach((k) => processedRazorpayEventsStore.add(k));
+      }
+      saveJsonFile('processed_razorpay_events.json', trimmedEvents);
+    }
+
+    return res.json({ received: true });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Razorpay webhook processing failed.' });
   }
 });
 
@@ -7589,8 +8085,8 @@ app.post('/api/admin/purchases/grant-direct', async (req, res) => {
       timestamp: now,
     });
     saveJsonFile('audit_logs.json', auditLogsStore.slice(0, 500));
-    broadcastEvent('purchases_updated', { purchase });
-    return res.json({ success: true, purchase });
+    broadcastEvent('purchases_updated', { purchase: sanitizePurchaseForClient(purchase, false) });
+    return res.json({ success: true, purchase: sanitizePurchaseForClient(purchase, true) });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
   }
@@ -7661,7 +8157,8 @@ function startServer() {
   });
 }
 
-if (!isServerlessRuntime) {
+const isTestRuntime = Boolean(process.env.NODE_TEST_CONTEXT || process.env.VIRINTERN_TEST_NO_LISTEN === '1');
+if (!isServerlessRuntime && !isTestRuntime) {
   startServer();
 }
 

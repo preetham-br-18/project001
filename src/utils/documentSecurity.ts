@@ -32,6 +32,22 @@ export function buildPrivacySafeStudentIdentifier(uid: string): string {
   return `VI-INT-${new Date().getFullYear()}-${suffix}`;
 }
 
+function secureRandomInt(minInclusive: number, maxExclusive: number): number {
+  const range = maxExclusive - minInclusive;
+  const cryptoObj = typeof globalThis !== 'undefined' ? globalThis.crypto : undefined;
+  if (!cryptoObj || typeof cryptoObj.getRandomValues !== 'function') {
+    throw new Error('Cryptographically secure random generator unavailable.');
+  }
+  const maxUnbiased = Math.floor(0xffffffff / range) * range;
+  const buf = new Uint32Array(1);
+  let value = 0;
+  do {
+    cryptoObj.getRandomValues(buf);
+    value = buf[0];
+  } while (value >= maxUnbiased);
+  return minInclusive + (value % range);
+}
+
 export function generateUniqueDocumentId(
   type: IssuedDocumentType,
   codePrefix: string,
@@ -41,7 +57,7 @@ export function generateUniqueDocumentId(
     .replace(/[^a-zA-Z0-9]/g, '')
     .toUpperCase()
     .slice(0, 5) || 'VI';
-  const rand = Math.floor(100000 + Math.random() * 900000);
+  const rand = secureRandomInt(100000, 1000000);
   const tag =
     type === 'offer_letter'
       ? 'OFF'

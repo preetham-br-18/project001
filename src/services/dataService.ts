@@ -1047,6 +1047,8 @@ class DataService {
   private broadcastChannel: BroadcastChannel | null = null;
   private sseSource: EventSource | null = null;
   private sseActive = false;
+  private sseConnecting = false;
+  private sseUid: string | null = null;
   private sharedFsListeners = new Map<string, SharedFsEntry>();
   private inFlightCompanySaves = new Map<string, Promise<CompanyProfile>>();
 
@@ -1104,14 +1106,66 @@ class DataService {
     }
   }
 
-  public ensureLiveEvents(): void {
+  public ensureLiveEvents(forceReconnect = false): void {
     if (typeof window === 'undefined' || typeof window.EventSource === 'undefined') return;
-    if (this.sseSource && this.sseSource.readyState !== EventSource.CLOSED) return;
+    const currentUser = auth?.currentUser;
+    if (!currentUser) {
+      if (this.sseSource) {
+        try {
+          this.sseSource.close();
+        } catch {}
+        this.sseSource = null;
+        this.sseActive = false;
+        this.sseUid = null;
+      }
+      return;
+    }
 
+    if (
+      !forceReconnect &&
+      this.sseUid === currentUser.uid &&
+      (this.sseConnecting || (this.sseSource && this.sseSource.readyState !== EventSource.CLOSED))
+    ) {
+      return;
+    }
+
+    if (this.sseSource) {
+      try {
+        this.sseSource.close();
+      } catch {}
+      this.sseSource = null;
+      this.sseActive = false;
+    }
+
+    this.sseConnecting = true;
+    this.sseUid = currentUser.uid;
+
+    currentUser
+      .getIdToken()
+      .then((token) => {
+        if (!token || auth?.currentUser?.uid !== currentUser.uid) {
+          this.sseConnecting = false;
+          return;
+        }
+        try {
+          const es = new EventSource(`/api/live-events?token=${encodeURIComponent(token)}`);
+          this.sseSource = es;
+          this.sseActive = true;
+          this.sseConnecting = false;
+          this.attachSseListeners(es);
+        } catch {
+          this.sseActive = false;
+          this.sseConnecting = false;
+        }
+      })
+      .catch(() => {
+        this.sseActive = false;
+        this.sseConnecting = false;
+      });
+  }
+
+  private attachSseListeners(es: EventSource): void {
     try {
-      const es = new EventSource('/api/live-events');
-      this.sseSource = es;
-      this.sseActive = true;
 
       const parsePayload = (evt: MessageEvent) => {
         try {
@@ -1614,6 +1668,15 @@ class DataService {
   }
 
   public clearSession(): void {
+    if (this.sseSource) {
+      try {
+        this.sseSource.close();
+      } catch {}
+      this.sseSource = null;
+    }
+    this.sseActive = false;
+    this.sseConnecting = false;
+    this.sseUid = null;
     this.disposeAllSharedFirestoreListeners();
     this.verifiedAdminUids.clear();
     // Clear user-specific keys while preserving global configuration
@@ -2183,7 +2246,8 @@ class DataService {
       const url = domainId
         ? `/api/internships?userId=${encodeURIComponent(userId)}&domainId=${encodeURIComponent(domainId)}`
         : `/api/internships?userId=${encodeURIComponent(userId)}`;
-      const res = await fetch(url);
+      const headers = await this.getAuthHeaders();
+      const res = await fetch(url, { headers });
       if (res.ok) {
         const json = await res.json();
         if (json.internship) {
@@ -2270,11 +2334,15 @@ class DataService {
     } catch {}
 
     // Immediately post clean 0% record to server /api/internships
-    fetch('/api/internships', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(record)
-    }).catch(() => {});
+    this.getAuthHeaders()
+      .then((headers) =>
+        fetch('/api/internships', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(record),
+        })
+      )
+      .catch(() => {});
 
     // Save to user profile as well
     const updatedUser: UserProfile = {
@@ -2510,7 +2578,8 @@ class DataService {
         const url = userId
           ? `/api/submissions?userId=${encodeURIComponent(userId)}`
           : '/api/submissions';
-        const res = await fetchWithTimeout(url, { cache: 'no-store' }, 3000);
+        const headers = await this.getAuthHeaders();
+        const res = await fetchWithTimeout(url, { cache: 'no-store', headers }, 3000);
         if (res.ok) {
           const data = await res.json();
           serverFetchOk = true;
@@ -2791,11 +2860,12 @@ class DataService {
         submittedAt: nowIso,
         updatedAt: nowIso,
       });
+      const headers = await this.getAuthHeaders();
       const res = await fetchWithTimeout(
         '/api/submissions',
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers,
           body: JSON.stringify(backendPayload),
         },
         6000
@@ -3106,36 +3176,44 @@ class DataService {
 
     if (savedInFirestore) {
       // Mirror Firestore-confirmed submission to Express server store
-      fetchWithTimeout(
-        '/api/submissions',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(authoritativeSub),
-        },
-        2500
-      ).catch(() => {});
+      this.getAuthHeaders()
+        .then((headers) =>
+          fetchWithTimeout(
+            '/api/submissions',
+            {
+              method: 'POST',
+              headers,
+              body: JSON.stringify(authoritativeSub),
+            },
+            2500
+          )
+        )
+        .catch(() => {});
     }
 
     // Optional non-blocking evaluation sync
-    fetchWithTimeout(
-      '/api/evaluations/submit-and-evaluate',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          task: {
-            taskId: taskDetails?.taskId || taskDetails?.id || authoritativeSub.taskId,
-            domainId: taskDetails?.domainId || authoritativeSub.domainId,
-            domain: taskDetails?.domain || authoritativeSub.domainName,
-            taskNumber: taskNum,
-            title: taskDetails?.title || authoritativeSub.projectTitle,
+    this.getAuthHeaders()
+      .then((headers) =>
+        fetchWithTimeout(
+          '/api/evaluations/submit-and-evaluate',
+          {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              task: {
+                taskId: taskDetails?.taskId || taskDetails?.id || authoritativeSub.taskId,
+                domainId: taskDetails?.domainId || authoritativeSub.domainId,
+                domain: taskDetails?.domain || authoritativeSub.domainName,
+                taskNumber: taskNum,
+                title: taskDetails?.title || authoritativeSub.projectTitle,
+              },
+              submission: authoritativeSub,
+            }),
           },
-          submission: authoritativeSub,
-        }),
-      },
-      2500
-    ).catch(() => {});
+          2500
+        )
+      )
+      .catch(() => {});
 
     this.emit(`submissions_${authoritativeSub.userId}`, filteredUserSubs);
     this.emit('submissions', filteredAll);
@@ -3174,7 +3252,8 @@ class DataService {
     const serverPromise = (async (): Promise<TaskEvaluationRecord[]> => {
       try {
         const url = userId ? `/api/evaluations/user/${encodeURIComponent(userId)}` : '/api/evaluations';
-        const res = await fetch(url);
+        const headers = await this.getAuthHeaders();
+        const res = await fetch(url, { headers });
         if (res.ok) {
           const data = await res.json();
           if (Array.isArray(data.evaluations)) return data.evaluations;
@@ -3261,7 +3340,8 @@ class DataService {
 
   public async getEvaluation(evaluationId: string): Promise<TaskEvaluationRecord | null> {
     try {
-      const res = await fetch(`/api/evaluations/${evaluationId}`);
+      const headers = await this.getAuthHeaders();
+      const res = await fetch(`/api/evaluations/${evaluationId}`, { headers });
       if (res.ok) {
         const data = await res.json();
         if (data.evaluation) return data.evaluation;
@@ -3281,7 +3361,8 @@ class DataService {
 
   public async getEvaluationForSubmission(submissionId: string): Promise<TaskEvaluationRecord | null> {
     try {
-      const res = await fetch(`/api/evaluations/submission/${submissionId}`);
+      const headers = await this.getAuthHeaders();
+      const res = await fetch(`/api/evaluations/submission/${submissionId}`, { headers });
       if (res.ok) {
         const data = await res.json();
         if (data.evaluation) return data.evaluation;
@@ -3538,7 +3619,8 @@ class DataService {
 
   public async getUserPerformance(userId: string): Promise<any> {
     try {
-      const res = await fetch(`/api/performance/${userId}`);
+      const headers = await this.getAuthHeaders();
+      const res = await fetch(`/api/performance/${userId}`, { headers });
       if (res.ok) {
         const data = await res.json();
         if (data.performance && data.performance.tasksCompleted > 0) return data.performance;
@@ -3577,9 +3659,10 @@ class DataService {
     newStatus?: 'passed' | 'revision_required'
   ): Promise<any> {
     try {
+      const headers = await this.getAuthHeaders();
       const res = await fetch('/api/admin/override-evaluation', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           adminId,
           evaluationId,
@@ -3624,9 +3707,10 @@ class DataService {
 
   public async flagSubmission(adminId: string, submissionId: string, reason: string): Promise<any> {
     try {
+      const headers = await this.getAuthHeaders();
       const res = await fetch('/api/admin/flag-submission', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({ adminId, submissionId, reason })
       });
       const subRef = safeDoc('submissions', submissionId);
@@ -3648,7 +3732,8 @@ class DataService {
   public async getAuditLogs(): Promise<AuditLogRecord[]> {
     const serverPromise = (async (): Promise<AuditLogRecord[]> => {
       try {
-        const res = await fetch('/api/admin/audit-logs');
+        const headers = await this.getAuthHeaders();
+        const res = await fetch('/api/admin/audit-logs', { headers });
         if (res.ok) {
           const data = await res.json();
           if (Array.isArray(data.logs)) return data.logs;
@@ -4106,11 +4191,15 @@ class DataService {
         await this.saveUser(userProfile);
       }
 
-      fetch('/api/internships', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(internship)
-      }).catch(() => {});
+      this.getAuthHeaders()
+        .then((headers) =>
+          fetch('/api/internships', {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(internship),
+          })
+        )
+        .catch(() => {});
     }
 
     // 4. Persist verified decision to Firestore (when service enabled) AND Express server backend
@@ -4128,11 +4217,12 @@ class DataService {
 
     // Always sync Express verification backend
     try {
+      const headers = await this.getAuthHeaders();
       const serverRes = await fetchWithTimeout(
         '/api/admin/verify-submission',
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers,
           body: JSON.stringify({
             adminId: activeAdminUid,
             adminName: reviewedBy,
@@ -5246,7 +5336,8 @@ class DataService {
 
     const serverPromise = (async (): Promise<UserProfile[]> => {
       try {
-        const res = await fetch('/api/admin/users', { cache: 'no-store' });
+        const headers = await this.getAuthHeaders();
+        const res = await fetch('/api/admin/users', { cache: 'no-store', headers });
         if (res.ok) {
           const data = await res.json();
           if (Array.isArray(data.users)) return data.users;
@@ -5283,11 +5374,15 @@ class DataService {
         const serverUids = new Set(serverUsers.map(u => u.uid));
         const missingOnServer = fsUsers.filter(u => u.uid && !serverUids.has(u.uid));
         if (missingOnServer.length > 0) {
-          fetch('/api/users/sync', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ users: missingOnServer })
-          }).catch(() => {});
+          this.getAuthHeaders()
+            .then((headers) =>
+              fetch('/api/users/sync', {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({ users: missingOnServer }),
+              })
+            )
+            .catch(() => {});
         }
       }
 
@@ -5330,7 +5425,8 @@ class DataService {
 
     const serverTask = (async (): Promise<UserProfile | null> => {
       try {
-        const res = await fetchWithTimeout(`/api/users/${encodeURIComponent(uid)}`, { cache: 'no-store' }, 2500);
+        const headers = await this.getAuthHeaders();
+        const res = await fetchWithTimeout(`/api/users/${encodeURIComponent(uid)}`, { cache: 'no-store', headers }, 2500);
         if (res.ok) {
           const data = await res.json();
           if (data?.user) return data.user as UserProfile;
@@ -5423,11 +5519,15 @@ class DataService {
         callback(merged);
 
         if (fsUsers.length > 0) {
-          fetch('/api/users/sync', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ users: fsUsers })
-          }).catch(() => {});
+          this.getAuthHeaders()
+            .then((headers) =>
+              fetch('/api/users/sync', {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({ users: fsUsers }),
+              })
+            )
+            .catch(() => {});
         }
       }
     );
@@ -5468,11 +5568,19 @@ class DataService {
     this.emit('all_users', all);
 
     // Non-blocking background sync to Express store
-    fetchWithTimeout('/api/users', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(user)
-    }, 3000).catch(() => {});
+    this.getAuthHeaders()
+      .then((headers) =>
+        fetchWithTimeout(
+          '/api/users',
+          {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(user),
+          },
+          3000
+        )
+      )
+      .catch(() => {});
   }
 
   public async saveUser(user: UserProfile): Promise<void> {
@@ -5497,13 +5605,21 @@ class DataService {
     this.emit('all_users', all);
 
     // Persist to server backend and Firestore in parallel with strict timeouts so login/UI never hang
-    const serverWrite = fetchWithTimeout('/api/users', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(user)
-    }, 3000).catch((err) => {
-      console.warn('[AUTH] Backend /api/users sync warning:', err?.message || err);
-    });
+    const serverWrite = this.getAuthHeaders()
+      .then((headers) =>
+        fetchWithTimeout(
+          '/api/users',
+          {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(user),
+          },
+          3000
+        )
+      )
+      .catch((err) => {
+        console.warn('[AUTH] Backend /api/users sync warning:', err?.message || err);
+      });
 
     const firestoreWrite = (async () => {
       try {
@@ -5609,7 +5725,8 @@ class DataService {
       this.emit(`user_${uid}`, u);
       this.emit('all_users', all);
       try {
-        await fetch(`/api/admin/users/${uid}/toggle-suspend`, { method: 'POST' });
+        const headers = await this.getAuthHeaders();
+        await fetch(`/api/admin/users/${uid}/toggle-suspend`, { method: 'POST', headers });
       } catch {}
       try {
         await updateDoc(doc(db, 'users', uid), { isSuspended: u.isSuspended });
@@ -6746,7 +6863,8 @@ class DataService {
       if (filters?.minScore) q.set('minScore', String(filters.minScore));
       if (filters?.status) q.set('status', filters.status);
 
-      const res = await fetch(`/api/candidates?${q.toString()}`);
+      const headers = await this.getAuthHeaders();
+      const res = await fetch(`/api/candidates?${q.toString()}`, { headers });
       if (res.ok) {
         const data = await res.json();
         if (data.candidates) {
@@ -6827,7 +6945,8 @@ class DataService {
   public async getShortlists(companyId?: string): Promise<ShortlistRecord[]> {
     try {
       const url = companyId ? `/api/shortlists?companyId=${companyId}` : '/api/shortlists';
-      const res = await fetch(url);
+      const headers = await this.getAuthHeaders();
+      const res = await fetch(url, { headers });
       if (res.ok) {
         const data = await res.json();
         if (data.shortlists) {
@@ -8463,7 +8582,7 @@ class DataService {
   // =========================================================================
   // DYNAMIC PRICING, PAID PRODUCTS, OFFERS & VERIFIED PURCHASES
   // =========================================================================
-  private async getAuthHeaders(): Promise<Record<string, string>> {
+  public async getAuthHeaders(): Promise<Record<string, string>> {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     try {
       const token = await auth?.currentUser?.getIdToken();

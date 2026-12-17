@@ -101,6 +101,18 @@ function delegatedAdminDb() {
     .firestore();
 }
 
+function customClaimAdminDb() {
+  return testEnv
+    .authenticatedContext('custom-claim-admin-009', {
+      email: 'claims.admin@virintern.org',
+      email_verified: true,
+      admin: true,
+      role: 'admin',
+      firebase: { sign_in_provider: 'google.com' },
+    })
+    .firestore();
+}
+
 describe('VirIntern Production Firestore Security Rules', () => {
   before(async () => {
     setLogLevel('error');
@@ -314,6 +326,20 @@ describe('VirIntern Production Firestore Security Rules', () => {
       })
     );
     await assertFails(
+      updateDoc(doc(db, 'users', INTERN_A_UID), {
+        hasPaidPackage: true,
+      })
+    );
+    await assertFails(
+      setDoc(doc(db, 'users', INTERN_A_UID), {
+        uid: INTERN_A_UID,
+        name: 'Intern Alpha',
+        email: 'intern.a@example.com',
+        role: 'student',
+        hasPaidPackage: true,
+      })
+    );
+    await assertFails(
       setDoc(doc(db, 'adminUsers', INTERN_A_UID), {
         uid: INTERN_A_UID,
         email: 'intern.a@example.com',
@@ -323,8 +349,8 @@ describe('VirIntern Production Firestore Security Rules', () => {
     await assertFails(getDocs(collection(db, 'adminUsers')));
   });
 
-  it('allows verified /adminUsers/{uid} allowlist admin and primary admin UID full review access', async () => {
-    for (const db of [adminDb(), allowlistAdminDb(), delegatedAdminDb()]) {
+  it('allows verified /adminUsers/{uid} allowlist admin, custom-claim admin, and primary admin UID full review access', async () => {
+    for (const db of [adminDb(), allowlistAdminDb(), delegatedAdminDb(), customClaimAdminDb()]) {
       await assertSucceeds(getDocs(collection(db, 'users')));
       await assertSucceeds(getDocs(collection(db, 'submissions')));
       await assertSucceeds(getDocs(collection(db, 'auditLogs')));
@@ -1130,7 +1156,12 @@ describe('VirIntern Production Firestore Security Rules', () => {
         companyId: COMPANY_UID,
         companyName: 'Acme Corp',
         title: 'Software Intern',
+        description: 'Build production React and TypeScript features.',
+        locationType: 'Remote',
+        deadline: '2027-01-31',
         approvalStatus: 'pending',
+        createdAt: NOW_ISO,
+        updatedAt: NOW_ISO,
       })
     );
   });
@@ -1363,6 +1394,95 @@ describe('VirIntern Production Firestore Security Rules', () => {
         authenticityVerified: false,
         revokedReason: 'Integrity audit',
         updatedAt: NOW_ISO,
+      })
+    );
+
+    // Other authenticated students CANNOT read another student's private certificates doc directly
+    await assertFails(getDoc(doc(dbB, 'certificates', certId)));
+    await assertSucceeds(getDoc(doc(dbA, 'certificates', certId)));
+  });
+
+  // =========================================================================
+  // 8. SHORTLIST PRIVACY & REFERRAL REWARD INTEGRITY
+  // =========================================================================
+  it('isolates company shortlists (privateNotes) from students and locks referral reward tampering', async () => {
+    const COMPANY_UID = 'company_shortlist_1';
+    const UNAPPROVED_COMPANY_UID = 'company_unapproved_2';
+    const compDb = testEnv.authenticatedContext(COMPANY_UID, { email: 'talent@acme.test', email_verified: true }).firestore();
+    const unapprovedDb = testEnv.authenticatedContext(UNAPPROVED_COMPANY_UID, { email: 'fake@unapproved.test', email_verified: true }).firestore();
+    const dbA = internADb();
+
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(doc(ctx.firestore(), 'companies', COMPANY_UID), {
+        id: COMPANY_UID,
+        userId: COMPANY_UID,
+        name: 'Acme Talent Corp',
+        officialEmail: 'talent@acme.test',
+        verificationStatus: 'approved',
+        talentDiscoveryEnabled: true,
+        createdAt: NOW_ISO,
+        updatedAt: NOW_ISO,
+      });
+    });
+
+    const shortlistId = `shortlist_${COMPANY_UID}_${INTERN_A_UID}`;
+    await assertFails(
+      setDoc(doc(unapprovedDb, 'shortlists', `shortlist_${UNAPPROVED_COMPANY_UID}_${INTERN_A_UID}`), {
+        id: `shortlist_${UNAPPROVED_COMPANY_UID}_${INTERN_A_UID}`,
+        companyId: UNAPPROVED_COMPANY_UID,
+        companyName: 'Unapproved Org',
+        studentId: INTERN_A_UID,
+        studentName: 'Intern Alpha',
+        roleOrOpportunityTitle: 'Frontend Intern',
+        status: 'shortlisted',
+        privateNotes: 'Internal salary expectation note',
+        createdAt: NOW_ISO,
+        updatedAt: NOW_ISO,
+      })
+    );
+
+    await assertSucceeds(
+      setDoc(doc(compDb, 'shortlists', shortlistId), {
+        id: shortlistId,
+        companyId: COMPANY_UID,
+        companyName: 'Acme Talent Corp',
+        studentId: INTERN_A_UID,
+        studentName: 'Intern Alpha',
+        roleOrOpportunityTitle: 'Frontend Intern',
+        status: 'shortlisted',
+        privateNotes: 'Strong TypeScript architecture in Task 3',
+        createdAt: NOW_ISO,
+        updatedAt: NOW_ISO,
+      })
+    );
+
+    // Student MUST NOT read company shortlist privateNotes
+    await assertFails(getDoc(doc(dbA, 'shortlists', shortlistId)));
+
+    // Student CANNOT forge referral with rewardAmount > 0 or status: 'purchased'
+    await assertFails(
+      setDoc(doc(dbA, 'referrals', 'ref_forged_1'), {
+        id: 'ref_forged_1',
+        referrerUid: INTERN_B_UID,
+        referrerCode: 'VIRBETA',
+        referredUid: INTERN_A_UID,
+        status: 'purchased',
+        rewardAmount: 999,
+        rewardPaid: true,
+        createdAt: NOW_ISO,
+      })
+    );
+
+    await assertSucceeds(
+      setDoc(doc(dbA, 'referrals', 'ref_valid_1'), {
+        id: 'ref_valid_1',
+        referrerUid: INTERN_B_UID,
+        referrerCode: 'VIRBETA',
+        referredUid: INTERN_A_UID,
+        status: 'signed_up',
+        rewardAmount: 0,
+        rewardPaid: false,
+        createdAt: NOW_ISO,
       })
     );
   });

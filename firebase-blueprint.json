@@ -508,6 +508,104 @@
         "updatedAt": { "type": "string", "maxLength": 64 }
       },
       "required": ["documentId", "documentType", "documentTypeLabel", "studentName", "studentIdentifier", "domainId", "domainName", "roleTitle", "issueDate", "durationLabel", "status", "templateVersion", "authenticityVerified"]
+    },
+    "EAgreement": {
+      "title": "EAgreement",
+      "description": "Student virtual internship e-agreement acceptance record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "userName": { "type": "string", "maxLength": 150 },
+        "userEmail": { "type": "string", "format": "email", "maxLength": 254 },
+        "agreementVersion": { "type": "string", "maxLength": 64 },
+        "agreementAccepted": { "type": "boolean" },
+        "acceptedAt": { "type": "string", "maxLength": 64 },
+        "ipAddress": { "type": "string", "maxLength": 128 },
+        "termsSummary": { "type": "string", "maxLength": 1000 }
+      },
+      "required": ["id", "userId", "userName", "userEmail", "agreementVersion", "agreementAccepted", "acceptedAt", "termsSummary"]
+    },
+    "TaskAssignment": {
+      "title": "TaskAssignment",
+      "description": "Randomized or admin-assigned milestone task allocation record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "studentId": { "type": "string", "maxLength": 128 },
+        "domainId": { "type": "string", "maxLength": 128 },
+        "taskId": { "type": "string", "maxLength": 128 },
+        "taskNumber": { "type": "number" },
+        "assignedAt": { "type": "string", "maxLength": 64 },
+        "assignmentSource": { "type": "string", "enum": ["random_engine", "manual_admin"] },
+        "status": { "type": "string", "enum": ["assigned", "submitted", "approved", "revision_required", "rejected"] }
+      },
+      "required": ["id", "studentId", "domainId", "taskId", "taskNumber", "assignedAt", "assignmentSource", "status"]
+    },
+    "CapstoneProject": {
+      "title": "CapstoneProject",
+      "description": "Student final integrated capstone submission and review record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "studentId": { "type": "string", "maxLength": 128 },
+        "domainId": { "type": "string", "maxLength": 128 },
+        "taskId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["pending", "under_review", "approved", "revision_required", "rejected"] },
+        "rubricScore": { "type": "number" },
+        "submittedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "domainId", "taskId", "status", "submittedAt"]
+    },
+    "ReferralRecord": {
+      "title": "ReferralRecord",
+      "description": "Student referral tracking and server/admin-verified reward state",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "referrerUid": { "type": "string", "maxLength": 128 },
+        "referrerCode": { "type": "string", "maxLength": 64 },
+        "referredUid": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["signed_up", "registered", "purchased"] },
+        "rewardAmount": { "type": "number" },
+        "rewardPaid": { "type": "boolean" },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "referrerCode", "status", "rewardAmount", "rewardPaid", "createdAt"]
+    },
+    "ShortlistRecord": {
+      "title": "ShortlistRecord",
+      "description": "Corporate partner private candidate shortlist and internal hiring notes",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "companyId": { "type": "string", "maxLength": 128 },
+        "companyName": { "type": "string", "maxLength": 200 },
+        "studentId": { "type": "string", "maxLength": 128 },
+        "studentName": { "type": "string", "maxLength": 150 },
+        "studentEmail": { "type": "string", "format": "email", "maxLength": 254 },
+        "studentDomain": { "type": "string", "maxLength": 160 },
+        "roleOrOpportunityTitle": { "type": "string", "maxLength": 200 },
+        "status": { "type": "string", "enum": ["shortlisted", "under_review", "contacted", "rejected"] },
+        "privateNotes": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "companyId", "companyName", "studentId", "studentName", "roleOrOpportunityTitle", "status", "createdAt", "updatedAt"]
+    },
+    "EmailLog": {
+      "title": "EmailLog",
+      "description": "Append-only outbound email delivery audit log",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "recipientEmail": { "type": "string", "maxLength": 254 },
+        "subject": { "type": "string", "maxLength": 300 },
+        "status": { "type": "string", "maxLength": 64 },
+        "timestamp": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "timestamp"]
     }
   },
   "firestore": {
@@ -519,6 +617,10 @@
       "schema": { "$ref": "#/entities/UserProfile" },
       "description": "User profile documents"
     },
+    "/e_agreements/{userId}": {
+      "schema": { "$ref": "#/entities/EAgreement" },
+      "description": "Signed student internship e-agreements scoped by userId"
+    },
     "/domains/{domainId}": {
       "schema": { "$ref": "#/entities/DomainItem" },
       "description": "Virtual internship tracks"
@@ -526,6 +628,14 @@
     "/internships/{internshipId}": {
       "schema": { "$ref": "#/entities/InternshipRecord" },
       "description": "Student internship enrollment and milestone progress"
+    },
+    "/assignments/{assignmentId}": {
+      "schema": { "$ref": "#/entities/TaskAssignment" },
+      "description": "Randomized task allocation records"
+    },
+    "/capstones/{capstoneId}": {
+      "schema": { "$ref": "#/entities/CapstoneProject" },
+      "description": "Integrated capstone project submissions"
     },
     "/submissions/{submissionId}": {
       "schema": { "$ref": "#/entities/TaskSubmission" },
@@ -547,9 +657,17 @@
       "schema": { "$ref": "#/entities/AppNotification" },
       "description": "In-app notifications scoped to userId"
     },
+    "/referrals/{referralId}": {
+      "schema": { "$ref": "#/entities/ReferralRecord" },
+      "description": "Student referral tracking with admin/server-controlled rewards"
+    },
     "/auditLogs/{logId}": {
       "schema": { "$ref": "#/entities/AuditLog" },
       "description": "Append-only admin action audit trail"
+    },
+    "/emailLogs/{logId}": {
+      "schema": { "$ref": "#/entities/EmailLog" },
+      "description": "Append-only admin outbound email log"
     },
     "/paidProducts/{productId}": {
       "schema": { "$ref": "#/entities/PaidProduct" },
@@ -578,6 +696,10 @@
     "/applications/{applicationId}": {
       "schema": { "$ref": "#/entities/JobApplication" },
       "description": "Student job applications isolated to owning student, owning approved company, and admins"
+    },
+    "/shortlists/{shortlistId}": {
+      "schema": { "$ref": "#/entities/ShortlistRecord" },
+      "description": "Approved company candidate shortlists with private hiring notes isolated from students"
     },
     "/documentTemplates/{templateId}": {
       "schema": { "$ref": "#/entities/DocumentTemplate" },

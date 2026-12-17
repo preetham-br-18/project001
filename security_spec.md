@@ -2,7 +2,7 @@
 
 **Firebase Project ID:** `virintern-a327c`  
 **Rules Engine:** Cloud Firestore Rules v2 (`rules_version = '2'`)  
-**Admin Identity Source of Truth:** Verified `/adminUsers/{uid}` (`active == true`), Firebase UIDs `'fEzJGHdgeASWWwE86wkUqhJ2Vs92'` / `'5zMyE0jJrHM55OVfCYCShOOS1hx1'`, or verified token email (`request.auth.token.email_verified == true && request.auth.token.email.lower() in ['preethamirl@gmail.com', 'preethu1845@gmail.com']`) — **never** the user-editable `users/{uid}.role` field.
+**Admin Identity Source of Truth:** Trusted Firebase custom claims (`admin == true` or `role == 'admin'`), verified `/adminUsers/{uid}` (`active == true`), bootstrap UIDs `'fEzJGHdgeASWWwE86wkUqhJ2Vs92'` / `'5zMyE0jJrHM55OVfCYCShOOS1hx1'`, or verified token email (`request.auth.token.email_verified == true && request.auth.token.email.lower() in ['preethamirl@gmail.com', 'preethu1845@gmail.com']`) — **never** the user-editable `users/{uid}.role` field.
 
 ---
 
@@ -26,7 +26,7 @@
    - Only `isAdmin()` may advance `internships` fields (`progress`, `currentTask`, `completedTasks`, `task1VerificationCompleted`, `capstoneApproved`, `certificateEligible`, `status == 'completed'`). Interns may only create/reset at `0%` (`progress == 0`, `currentTask == 1`, `completedTasks == []`) or update metadata (`updatedAt`, `capstoneSubmitted`, `capstoneId`) without inflating progress.
    - `auditLogs`: readable and creatable strictly by `isAdmin()`; `update` and `delete` are permanently forbidden (`if false`).
 7. **Certificates & Public Verification Split-Collection Protection:**
-   - No unauthenticated reads on `certificates` or `issuedDocuments` (`certificates` requires `isAuthenticated()` for `get`; `issuedDocuments` requires `isAdmin()` or `resource.data.userId == request.auth.uid`).
+   - No unauthenticated or cross-student reads on `certificates` or `issuedDocuments` (both `certificates` and `issuedDocuments` require `isAdmin()` or `resource.data.userId == request.auth.uid`).
    - Unauthenticated public verification reads ONLY `publicVerifications/{documentId}` via single-document `get` (with `allow list: if false` to prevent bulk scraping) containing strictly non-PII credential fields (`studentName`, `studentIdentifier`, `domainName`, `roleTitle`, `issueDate`, `status`, `issuingOrganization` — zero emails, phones, UIDs, or internal notes).
    - Certificate/verification creation by a non-admin requires matching ownership in `issuedDocuments` or `certificates` and verified `100%` internship completion for certificates; updates/revocations/deletions are strictly `isAdmin()`.
 8. **Strict Schema & Size Validation:**
@@ -57,4 +57,6 @@
 | 16 | Intern A (`student`) | Read active/visible `paidProducts` & active `offers`, create own `'pending'` purchase record, or read own `purchases` | **ALLOW** |
 | 17 | Company User | Create own `companies/{uid}` with `verificationStatus: 'pending'`, `talentDiscoveryEnabled: false`, read own `companies/{uid}` | **ALLOW** |
 | 18 | Company User | Create/update `companies/{id}` with `verificationStatus: 'approved'` or `talentDiscoveryEnabled: true` or modify `reviewedBy`/`rejectionReason` or create opportunities/shortlists before approval | **DENY** (`PERMISSION_DENIED`) |
+| 19 | Intern A (`student`) | Set `users/{internA}.hasPaidPackage: true` on create/update, read Intern B's `certificates/{certId}`, read `shortlists` containing company `privateNotes`, or forge `referrals` with `rewardAmount > 0` / `status: 'purchased'` | **DENY** (`PERMISSION_DENIED`) |
+| 20 | Custom-claim Admin (`admin: true` or `role: 'admin'`) | Perform admin reads/writes across protected collections | **ALLOW** |
 

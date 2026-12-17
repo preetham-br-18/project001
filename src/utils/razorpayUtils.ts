@@ -171,6 +171,39 @@ export function verifyRazorpayPaymentSignature(params: {
   return crypto.timingSafeEqual(sigBuf, expBuf);
 }
 
+/**
+ * Verifies Razorpay Webhook X-Razorpay-Signature header against raw JSON request body:
+ * expected = hex(HMAC_SHA256(webhookSecret, rawBody))
+ */
+export function verifyRazorpayWebhookSignature(params: {
+  rawBody: string;
+  signature: string;
+  webhookSecret: string;
+}): boolean {
+  const rawBody = String(params.rawBody || '');
+  const signature = String(params.signature || '').trim().toLowerCase();
+  const secret = String(params.webhookSecret || '').trim();
+
+  if (!rawBody || !signature || !secret) {
+    return false;
+  }
+  if (!/^[a-f0-9]{64}$/.test(signature)) {
+    return false;
+  }
+
+  const expected = crypto
+    .createHmac('sha256', secret)
+    .update(rawBody)
+    .digest('hex');
+
+  const sigBuf = Buffer.from(signature, 'utf8');
+  const expBuf = Buffer.from(expected, 'utf8');
+  if (sigBuf.length !== expBuf.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(sigBuf, expBuf);
+}
+
 export interface RazorpayReconcileResult {
   outcome: 'paid' | 'pending' | 'failed';
   razorpayOrderId?: string;
