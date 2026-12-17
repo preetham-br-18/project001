@@ -29,6 +29,13 @@ import {
   isStoreProduct,
 } from '../utils/pricingUtils';
 import { StoreProductCover } from './StoreProductCover';
+import {
+  clearPendingRazorpayVerification,
+  loadRazorpaySdk,
+  readPendingRazorpayVerification,
+  savePendingRazorpayVerification,
+  StoredRazorpayVerificationPayload,
+} from '../utils/razorpayClient';
 
 declare global {
   interface Window {
@@ -66,6 +73,7 @@ function loadCashfreeSdk(): Promise<boolean> {
 }
 
 interface PaymentResultBanner {
+  gateway?: 'cashfree' | 'razorpay';
   status: 'successful' | 'pending' | 'failed';
   title: string;
   message: string;
@@ -73,6 +81,7 @@ interface PaymentResultBanner {
   purchaseId?: string;
   transactionId?: string;
   amountLabel?: string;
+  razorpayPayload?: StoredRazorpayVerificationPayload;
 }
 
 export const StudentMonetizationSection: React.FC = () => {
@@ -85,6 +94,15 @@ export const StudentMonetizationSection: React.FC = () => {
     env: 'SANDBOX' | 'PRODUCTION';
     mode: 'sandbox' | 'production';
   }>({ configured: false, env: 'SANDBOX', mode: 'sandbox' });
+  const [razorpayStatus, setRazorpayStatus] = useState<{
+    configured: boolean;
+    env: 'TEST' | 'LIVE';
+    mode: 'sandbox' | 'production';
+    keyId?: string;
+  }>({ configured: false, env: 'TEST', mode: 'sandbox' });
+  const [selectedGateway, setSelectedGateway] = useState<'cashfree' | 'razorpay'>('cashfree');
+  const [pendingRzpVerify, setPendingRzpVerify] =
+    useState<StoredRazorpayVerificationPayload | null>(() => readPendingRazorpayVerification());
 
   const [couponInputs, setCouponInputs] = useState<Record<string, string>>({});
   const [couponResults, setCouponResults] = useState<Record<string, CouponValidationResult>>({});
@@ -110,6 +128,7 @@ export const StudentMonetizationSection: React.FC = () => {
       if (res.status === 'successful') {
         await refreshUser();
         setPaymentResult({
+          gateway: 'cashfree',
           status: 'successful',
           title: 'Payment Verified & Access Unlocked',
           message: res.message,
@@ -120,6 +139,7 @@ export const StudentMonetizationSection: React.FC = () => {
         });
       } else if (res.status === 'pending') {
         setPaymentResult({
+          gateway: 'cashfree',
           status: 'pending',
           title: 'Payment Verification Pending',
           message: res.message,
@@ -129,6 +149,7 @@ export const StudentMonetizationSection: React.FC = () => {
         });
       } else {
         setPaymentResult({
+          gateway: 'cashfree',
           status: 'failed',
           title: 'Payment Failed or Cancelled',
           message: res.message,
@@ -139,6 +160,7 @@ export const StudentMonetizationSection: React.FC = () => {
       }
     } catch (err: any) {
       setPaymentResult({
+        gateway: 'cashfree',
         status: 'failed',
         title: 'Unable to Verify Payment',
         message: err?.message || 'Cashfree verification failed. Click Retry Verification if payment succeeded.',
@@ -150,18 +172,100 @@ export const StudentMonetizationSection: React.FC = () => {
     }
   };
 
+  const runRazorpayVerification = async (payload: StoredRazorpayVerificationPayload) => {
+    const key = payload.razorpay_order_id || payload.purchaseId || 'rzp_verify';
+    setVerifyingOrderId(key);
+    savePendingRazorpayVerification(payload);
+    setPendingRzpVerify(payload);
+    try {
+      const res = await dataService.verifyRazorpayPayment({
+        razorpay_payment_id: payload.razorpay_payment_id,
+        razorpay_order_id: payload.razorpay_order_id,
+        razorpay_signature: payload.razorpay_signature,
+        purchaseId: payload.purchaseId,
+      });
+      if (res.status === 'successful') {
+        clearPendingRazorpayVerification();
+        setPendingRzpVerify(null);
+        await refreshUser();
+        setPaymentResult({
+          gateway: 'razorpay',
+          status: 'successful',
+          title: 'Razorpay Payment Verified & Access Unlocked',
+          message: res.message,
+          orderId: res.purchase.razorpayOrderId || res.purchase.orderId,
+          purchaseId: res.purchase.id,
+          transactionId: res.purchase.razorpayPaymentId || res.purchase.transactionId,
+          amountLabel: formatCurrency(res.purchase.finalAmount, res.purchase.currency),
+        });
+      } else if (res.status === 'pending') {
+        setPaymentResult({
+          gateway: 'razorpay',
+          status: 'pending',
+          title: 'Razorpay Verification Pending',
+          message: res.message,
+          orderId: res.purchase.razorpayOrderId || res.purchase.orderId,
+          purchaseId: res.purchase.id,
+          transactionId: payload.razorpay_payment_id,
+          amountLabel: formatCurrency(res.purchase.finalAmount, res.purchase.currency),
+          razorpayPayload: payload,
+        });
+      } else {
+        clearPendingRazorpayVerification();
+        setPendingRzpVerify(null);
+        setPaymentResult({
+          gateway: 'razorpay',
+          status: 'failed',
+          title: 'Razorpay Payment Verification Failed',
+          message: res.message,
+          orderId: res.purchase.razorpayOrderId || res.purchase.orderId,
+          purchaseId: res.purchase.id,
+          transactionId: payload.razorpay_payment_id,
+          amountLabel: formatCurrency(res.purchase.finalAmount, res.purchase.currency),
+        });
+      }
+    } catch (err: any) {
+      setPaymentResult({
+        gateway: 'razorpay',
+        status: 'failed',
+        title: 'Unable to Verify Razorpay Payment',
+        message:
+          err?.message ||
+          'Razorpay verification failed. If payment was debited, click Retry Verification below.',
+        orderId: payload.razorpay_order_id,
+        purchaseId: payload.purchaseId,
+        transactionId: payload.razorpay_payment_id,
+        razorpayPayload: payload,
+      });
+    } finally {
+      setVerifyingOrderId(null);
+    }
+  };
+
   useEffect(() => {
     const unsubProd = dataService.subscribePaidProducts(setProducts, false);
     const unsubOffers = dataService.subscribeOffers(setOffers, false);
     dataService
       .getGatewayStatus()
-      .then((s) =>
+      .then((s) => {
+        const cf = s.cashfree || s;
         setGatewayStatus({
-          configured: Boolean(s.configured),
-          env: s.env || 'SANDBOX',
-          mode: s.mode || 'sandbox',
-        })
-      )
+          configured: Boolean(cf.configured),
+          env: cf.env || 'SANDBOX',
+          mode: cf.mode || 'sandbox',
+        });
+        if (s.razorpay) {
+          setRazorpayStatus({
+            configured: Boolean(s.razorpay.configured),
+            env: s.razorpay.env || 'TEST',
+            mode: s.razorpay.mode || 'sandbox',
+            keyId: s.razorpay.keyId,
+          });
+          if (!cf.configured && s.razorpay.configured) {
+            setSelectedGateway('razorpay');
+          }
+        }
+      })
       .catch(() => {});
 
     let unsubPurchases: (() => void) | null = null;
@@ -233,6 +337,152 @@ export const StudentMonetizationSection: React.FC = () => {
     setCouponResults((prev) => ({ ...prev, [product.id]: res }));
   };
 
+  const handleCashfreePurchase = async (product: PaidProduct, couponCode?: string) => {
+    if (!user) return;
+    const orderRes = await dataService.createPaymentOrder({
+      productId: product.id,
+      couponCode: couponCode || undefined,
+      userName: user.name,
+      customerPhone: customerPhone.trim() || undefined,
+    });
+
+    const loaded = await loadCashfreeSdk();
+    if (!loaded || !window.Cashfree) {
+      await dataService.recordPaymentFailure(
+        orderRes.purchase.id,
+        'Cashfree JS SDK v3 could not be loaded.'
+      );
+      setStatusNotice({
+        type: 'error',
+        text: 'Unable to load Cashfree Checkout SDK. Please check your network and retry.',
+      });
+      return;
+    }
+
+    const cashfree = window.Cashfree({ mode: orderRes.mode || gatewayStatus.mode || 'sandbox' });
+    const result = await cashfree.checkout({
+      paymentSessionId: orderRes.paymentSessionId,
+      redirectTarget: '_modal',
+    });
+
+    if (result?.error) {
+      await runServerPaymentVerification({
+        orderId: orderRes.orderId,
+        purchaseId: orderRes.purchase.id,
+      });
+    } else if (result?.redirect) {
+      setStatusNotice({
+        type: 'info',
+        text: 'Redirecting to Cashfree secure checkout...',
+      });
+    } else {
+      // Modal closed or payment finished — verify strictly on backend with Cashfree Order/Payments API
+      await runServerPaymentVerification({
+        orderId: orderRes.orderId,
+        purchaseId: orderRes.purchase.id,
+      });
+    }
+  };
+
+  const handleRazorpayPurchase = async (product: PaidProduct, couponCode?: string) => {
+    if (!user) return;
+    const orderRes = await dataService.createRazorpayOrder({
+      productId: product.id,
+      couponCode: couponCode || undefined,
+      userName: user.name,
+      customerEmail: user.email,
+    });
+
+    const loaded = await loadRazorpaySdk();
+    if (!loaded || !window.Razorpay) {
+      await dataService.recordRazorpayFailure(
+        orderRes.purchaseId,
+        'Razorpay Standard Checkout SDK could not be loaded.',
+        { orderId: orderRes.orderId }
+      );
+      setStatusNotice({
+        type: 'error',
+        text: 'Unable to load Razorpay Checkout SDK. Please check your network and retry.',
+      });
+      return;
+    }
+
+    let settled = false;
+    const rzp = new window.Razorpay({
+      key: orderRes.keyId,
+      amount: orderRes.amount,
+      currency: orderRes.currency || 'INR',
+      name: 'VirIntern',
+      description: product.name,
+      order_id: orderRes.orderId,
+      prefill: {
+        name: user.name || '',
+        email: user.email || '',
+        contact: customerPhone.trim() || undefined,
+      },
+      notes: {
+        purchaseId: orderRes.purchaseId,
+        productId: product.id,
+      },
+      theme: { color: '#0A66C2' },
+      handler: async (response) => {
+        settled = true;
+        await runRazorpayVerification({
+          purchaseId: orderRes.purchaseId,
+          razorpay_order_id: response.razorpay_order_id,
+          razorpay_payment_id: response.razorpay_payment_id,
+          razorpay_signature: response.razorpay_signature,
+          productName: product.name,
+          customerEmail: user.email,
+        });
+      },
+      modal: {
+        ondismiss: async () => {
+          if (settled) return;
+          settled = true;
+          await dataService.recordRazorpayFailure(
+            orderRes.purchaseId,
+            'Checkout dismissed before completing Razorpay payment.',
+            { orderId: orderRes.orderId }
+          );
+          setPaymentResult({
+            gateway: 'razorpay',
+            status: 'failed',
+            title: 'Payment Cancelled',
+            message: 'Razorpay checkout was closed before completion. Access has not been unlocked.',
+            orderId: orderRes.orderId,
+            purchaseId: orderRes.purchaseId,
+            amountLabel: formatCurrency(orderRes.amountInr, orderRes.currency),
+          });
+        },
+      },
+    });
+
+    rzp.on('payment.failed', async (failEvent) => {
+      if (settled) return;
+      settled = true;
+      const reason =
+        failEvent?.error?.description ||
+        failEvent?.error?.reason ||
+        'Razorpay payment was declined or failed.';
+      await dataService.recordRazorpayFailure(orderRes.purchaseId, reason, {
+        orderId: orderRes.orderId,
+      });
+      setPaymentResult({
+        gateway: 'razorpay',
+        status: 'failed',
+        title: 'Razorpay Payment Failed',
+        message: reason,
+        orderId: orderRes.orderId,
+        purchaseId: orderRes.purchaseId,
+        transactionId: failEvent?.error?.metadata?.payment_id,
+        amountLabel: formatCurrency(orderRes.amountInr, orderRes.currency),
+      });
+    });
+
+    rzp.open();
+  };
+
   const handlePurchase = async (product: PaidProduct) => {
     if (!user) return;
     setCheckingOutId(product.id);
@@ -246,53 +496,17 @@ export const StudentMonetizationSection: React.FC = () => {
           ? applied.offer.couponCode
           : couponInputs[product.id]?.trim();
 
-      const orderRes = await dataService.createPaymentOrder({
-        productId: product.id,
-        couponCode: couponCode || undefined,
-        userName: user.name,
-        customerPhone: customerPhone.trim() || undefined,
-      });
-
-      const loaded = await loadCashfreeSdk();
-      if (!loaded || !window.Cashfree) {
-        await dataService.recordPaymentFailure(
-          orderRes.purchase.id,
-          'Cashfree JS SDK v3 could not be loaded.'
-        );
-        setStatusNotice({
-          type: 'error',
-          text: 'Unable to load Cashfree Checkout SDK. Please check your network and retry.',
-        });
-        return;
-      }
-
-      const cashfree = window.Cashfree({ mode: orderRes.mode || gatewayStatus.mode || 'sandbox' });
-      const result = await cashfree.checkout({
-        paymentSessionId: orderRes.paymentSessionId,
-        redirectTarget: '_modal',
-      });
-
-      if (result?.error) {
-        await runServerPaymentVerification({
-          orderId: orderRes.orderId,
-          purchaseId: orderRes.purchase.id,
-        });
-      } else if (result?.redirect) {
-        setStatusNotice({
-          type: 'info',
-          text: 'Redirecting to Cashfree secure checkout...',
-        });
+      if (selectedGateway === 'razorpay') {
+        await handleRazorpayPurchase(product, couponCode);
       } else {
-        // Modal closed or payment finished — verify strictly on backend with Cashfree Order/Payments API
-        await runServerPaymentVerification({
-          orderId: orderRes.orderId,
-          purchaseId: orderRes.purchase.id,
-        });
+        await handleCashfreePurchase(product, couponCode);
       }
     } catch (err: any) {
       setStatusNotice({
         type: 'error',
-        text: err?.message || 'Unable to start Cashfree checkout right now.',
+        text:
+          err?.message ||
+          `Unable to start ${selectedGateway === 'razorpay' ? 'Razorpay' : 'Cashfree'} checkout right now.`,
       });
     } finally {
       setCheckingOutId(null);
@@ -332,22 +546,37 @@ export const StudentMonetizationSection: React.FC = () => {
             </div>
 
             <div className="flex items-center gap-2">
-              {paymentResult.status !== 'successful' && (paymentResult.orderId || paymentResult.purchaseId) && (
-                <button
-                  type="button"
-                  disabled={Boolean(verifyingOrderId)}
-                  onClick={() =>
-                    runServerPaymentVerification({
-                      orderId: paymentResult.orderId,
-                      purchaseId: paymentResult.purchaseId,
-                    })
-                  }
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-current text-xs font-semibold cursor-pointer disabled:opacity-50"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${verifyingOrderId ? 'animate-spin' : ''}`} />
-                  {verifyingOrderId ? 'Verifying...' : 'Re-check Status'}
-                </button>
-              )}
+              {paymentResult.status !== 'successful' &&
+                paymentResult.gateway === 'razorpay' &&
+                paymentResult.razorpayPayload && (
+                  <button
+                    type="button"
+                    disabled={Boolean(verifyingOrderId)}
+                    onClick={() => runRazorpayVerification(paymentResult.razorpayPayload!)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-current text-xs font-semibold cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${verifyingOrderId ? 'animate-spin' : ''}`} />
+                    {verifyingOrderId ? 'Verifying...' : 'Retry Verification'}
+                  </button>
+                )}
+              {paymentResult.status !== 'successful' &&
+                paymentResult.gateway !== 'razorpay' &&
+                (paymentResult.orderId || paymentResult.purchaseId) && (
+                  <button
+                    type="button"
+                    disabled={Boolean(verifyingOrderId)}
+                    onClick={() =>
+                      runServerPaymentVerification({
+                        orderId: paymentResult.orderId,
+                        purchaseId: paymentResult.purchaseId,
+                      })
+                    }
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-current text-xs font-semibold cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${verifyingOrderId ? 'animate-spin' : ''}`} />
+                    {verifyingOrderId ? 'Verifying...' : 'Re-check Status'}
+                  </button>
+                )}
               <button
                 type="button"
                 onClick={() => setPaymentResult(null)}
@@ -415,7 +644,7 @@ export const StudentMonetizationSection: React.FC = () => {
               Paid Career Packages & Premium Offerings
             </h2>
             <p className="text-xs text-slate-600 mt-0.5">
-              Secured by Cashfree Payment Gateway ({gatewayStatus.env}) — instant access unlocked after server verification
+              Secured by Cashfree ({gatewayStatus.env}) &amp; Razorpay ({razorpayStatus.env}) — instant access unlocked after server verification
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2.5">
@@ -423,13 +652,13 @@ export const StudentMonetizationSection: React.FC = () => {
               type="tel"
               value={customerPhone}
               onChange={(e) => setCustomerPhone(e.target.value)}
-              placeholder="Phone for Cashfree (optional, 10 digits)"
+              placeholder="Phone for checkout (optional, 10 digits)"
               className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-xs text-slate-900 w-56 focus:outline-none focus:border-[#0A66C2]"
             />
-            {!gatewayStatus.configured && (
+            {!gatewayStatus.configured && !razorpayStatus.configured && (
               <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-3 py-1.5 rounded-lg">
                 <Lock className="w-3.5 h-3.5" />
-                Cashfree keys pending (Admin grants supported)
+                Gateway keys pending (Admin grants supported)
               </span>
             )}
           </div>
@@ -551,7 +780,7 @@ export const StudentMonetizationSection: React.FC = () => {
                     )}
                   </div>
 
-                  {/* Coupon & Cashfree Checkout Controls */}
+                  {/* Coupon & Dual-Gateway Checkout Controls */}
                   <div className="pt-3 border-t border-slate-100 space-y-3">
                     {pStatus.state === 'purchased' ? (
                       <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-[#057642] flex items-center justify-between gap-2">
@@ -609,24 +838,85 @@ export const StudentMonetizationSection: React.FC = () => {
                         {pStatus.state === 'pending' && pStatus.record && (
                           <div className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-[11px] font-semibold text-amber-800">
                             <span>
-                              Order {pStatus.record.orderId} is pending Cashfree confirmation.
+                              Order {pStatus.record.orderId} is pending{' '}
+                              {pStatus.record.paymentGateway === 'razorpay' ? 'Razorpay' : 'Cashfree'}{' '}
+                              confirmation.
                             </span>
-                            <button
-                              type="button"
-                              disabled={verifyingOrderId === pStatus.record.orderId}
-                              onClick={() =>
-                                runServerPaymentVerification({
-                                  orderId: pStatus.record!.orderId,
-                                  purchaseId: pStatus.record!.id,
-                                })
-                              }
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-white border border-amber-300 text-amber-900 cursor-pointer"
-                            >
-                              <RefreshCw className="w-3 h-3" />
-                              Verify
-                            </button>
+                            {pStatus.record.paymentGateway === 'razorpay' ? (
+                              pendingRzpVerify &&
+                              (pendingRzpVerify.purchaseId === pStatus.record.id ||
+                                pendingRzpVerify.razorpay_order_id === pStatus.record.orderId) ? (
+                                <button
+                                  type="button"
+                                  disabled={verifyingOrderId === pStatus.record.orderId}
+                                  onClick={() => runRazorpayVerification(pendingRzpVerify)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-white border border-amber-300 text-amber-900 cursor-pointer"
+                                >
+                                  <RefreshCw className="w-3 h-3" />
+                                  Retry Verify
+                                </button>
+                              ) : null
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={verifyingOrderId === pStatus.record.orderId}
+                                onClick={() =>
+                                  runServerPaymentVerification({
+                                    orderId: pStatus.record!.orderId,
+                                    purchaseId: pStatus.record!.id,
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-white border border-amber-300 text-amber-900 cursor-pointer"
+                              >
+                                <RefreshCw className="w-3 h-3" />
+                                Verify
+                              </button>
+                            )}
                           </div>
                         )}
+
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between text-[11px] font-semibold text-slate-600">
+                            <span>Payment Gateway</span>
+                            <span>
+                              {selectedGateway === 'razorpay'
+                                ? `Razorpay (${razorpayStatus.env})`
+                                : `Cashfree (${gatewayStatus.env})`}
+                            </span>
+                          </div>
+                          <div
+                            role="radiogroup"
+                            aria-label="Select payment gateway"
+                            className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-100 border border-slate-200"
+                          >
+                            <button
+                              type="button"
+                              role="radio"
+                              aria-checked={selectedGateway === 'cashfree'}
+                              onClick={() => setSelectedGateway('cashfree')}
+                              className={`py-1.5 px-3 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                                selectedGateway === 'cashfree'
+                                  ? 'bg-white text-[#0A66C2] shadow-xs border border-slate-200'
+                                  : 'text-slate-600 hover:text-slate-900'
+                              }`}
+                            >
+                              Cashfree
+                            </button>
+                            <button
+                              type="button"
+                              role="radio"
+                              aria-checked={selectedGateway === 'razorpay'}
+                              onClick={() => setSelectedGateway('razorpay')}
+                              className={`py-1.5 px-3 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                                selectedGateway === 'razorpay'
+                                  ? 'bg-white text-[#0A66C2] shadow-xs border border-slate-200'
+                                  : 'text-slate-600 hover:text-slate-900'
+                              }`}
+                            >
+                              Razorpay
+                            </button>
+                          </div>
+                        </div>
 
                         <button
                           type="button"
@@ -636,8 +926,11 @@ export const StudentMonetizationSection: React.FC = () => {
                         >
                           <CreditCard className="w-4 h-4" />
                           {checkingOutId === product.id
-                            ? 'Opening Cashfree Checkout...'
-                            : `Pay with Cashfree (${formatCurrency(finalPayable, product.currency)})`}
+                            ? `Opening ${selectedGateway === 'razorpay' ? 'Razorpay' : 'Cashfree'} Checkout...`
+                            : `Pay with ${selectedGateway === 'razorpay' ? 'Razorpay' : 'Cashfree'} (${formatCurrency(
+                                finalPayable,
+                                product.currency
+                              )})`}
                         </button>
                       </>
                     )}
@@ -662,68 +955,96 @@ export const StudentMonetizationSection: React.FC = () => {
                 <tr className="border-b border-slate-200 text-slate-500">
                   <th className="py-2 pr-3 font-semibold">Offering</th>
                   <th className="py-2 px-3 font-semibold">Price Snapshot</th>
-                  <th className="py-2 px-3 font-semibold">Cashfree Order / Ref</th>
+                  <th className="py-2 px-3 font-semibold">Gateway &amp; Order Ref</th>
                   <th className="py-2 px-3 font-semibold">Status</th>
                   <th className="py-2 pl-3 font-semibold">Date</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {purchases.map((pur) => (
-                  <tr key={pur.id}>
-                    <td className="py-2.5 pr-3">
-                      <p className="font-semibold text-[#191919]">{pur.productName}</p>
-                      <p className="text-[#666666]">{pur.accessDuration}</p>
-                    </td>
-                    <td className="py-2.5 px-3 tabular-nums">
-                      <p className="font-bold text-[#191919]">
-                        {formatCurrency(pur.finalAmount, pur.currency)}
-                      </p>
-                      <p className="text-[11px] text-[#666666]">
-                        List {formatCurrency(pur.sellingPriceAtPurchase, pur.currency)}
-                        {pur.couponCode
-                          ? ` • ${pur.couponCode} (-${formatCurrency(pur.offerDiscount, pur.currency)})`
-                          : ''}
-                      </p>
-                    </td>
-                    <td className="py-2.5 px-3 font-mono text-[11px] text-[#666666]">
-                      <div>{pur.orderId}</div>
-                      {pur.transactionId && <div>Pay: {pur.transactionId}</div>}
-                    </td>
-                    <td className="py-2.5 px-3">
-                      <div className="flex items-center gap-2">
-                        <span
-                          className={`px-2 py-0.5 rounded text-[11px] font-bold uppercase ${
-                            pur.status === 'successful' && pur.accessStatus === 'granted'
-                              ? 'bg-emerald-50 text-[#057642]'
-                              : pur.status === 'pending'
-                              ? 'bg-amber-50 text-amber-800'
-                              : 'bg-red-50 text-red-700'
-                          }`}
-                        >
-                          {pur.accessStatus === 'revoked' ? 'revoked' : pur.status}
-                        </span>
-                        {pur.status === 'pending' && pur.paymentGateway === 'cashfree' && (
-                          <button
-                            type="button"
-                            disabled={verifyingOrderId === pur.orderId}
-                            onClick={() =>
-                              runServerPaymentVerification({
-                                orderId: pur.orderId,
-                                purchaseId: pur.id,
-                              })
-                            }
-                            className="text-[11px] font-semibold text-[#0A66C2] hover:underline cursor-pointer"
-                          >
-                            Verify
-                          </button>
+                {purchases.map((pur) => {
+                  const retryRzp =
+                    pur.paymentGateway === 'razorpay'
+                      ? readPendingRazorpayVerification(pur.id) ||
+                        readPendingRazorpayVerification(pur.orderId)
+                      : null;
+                  return (
+                    <tr key={pur.id}>
+                      <td className="py-2.5 pr-3">
+                        <p className="font-semibold text-[#191919]">{pur.productName}</p>
+                        <p className="text-[#666666]">{pur.accessDuration}</p>
+                      </td>
+                      <td className="py-2.5 px-3 tabular-nums">
+                        <p className="font-bold text-[#191919]">
+                          {formatCurrency(pur.finalAmount, pur.currency)}
+                        </p>
+                        <p className="text-[11px] text-[#666666]">
+                          List {formatCurrency(pur.sellingPriceAtPurchase, pur.currency)}
+                          {pur.couponCode
+                            ? ` • ${pur.couponCode} (-${formatCurrency(pur.offerDiscount, pur.currency)})`
+                            : ''}
+                        </p>
+                      </td>
+                      <td className="py-2.5 px-3 font-mono text-[11px] text-[#666666]">
+                        <div className="font-sans text-[10px] font-bold uppercase text-slate-500">
+                          {pur.paymentGateway === 'razorpay'
+                            ? 'Razorpay'
+                            : pur.paymentGateway === 'admin_grant'
+                            ? 'Admin Grant'
+                            : 'Cashfree'}
+                        </div>
+                        <div>{pur.razorpayOrderId || pur.orderId}</div>
+                        {(pur.razorpayPaymentId || pur.transactionId) && (
+                          <div>Pay: {pur.razorpayPaymentId || pur.transactionId}</div>
                         )}
-                      </div>
-                    </td>
-                    <td className="py-2.5 pl-3 text-[#666666] tabular-nums">
-                      {new Date(pur.createdAt).toLocaleDateString()}
-                    </td>
-                  </tr>
-                ))}
+                      </td>
+                      <td className="py-2.5 px-3">
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={`px-2 py-0.5 rounded text-[11px] font-bold uppercase ${
+                              pur.status === 'successful' && pur.accessStatus === 'granted'
+                                ? 'bg-emerald-50 text-[#057642]'
+                                : pur.status === 'pending'
+                                ? 'bg-amber-50 text-amber-800'
+                                : 'bg-red-50 text-red-700'
+                            }`}
+                          >
+                            {pur.accessStatus === 'revoked' ? 'revoked' : pur.status}
+                          </span>
+                          {pur.status === 'pending' && pur.paymentGateway === 'cashfree' && (
+                            <button
+                              type="button"
+                              disabled={verifyingOrderId === pur.orderId}
+                              onClick={() =>
+                                runServerPaymentVerification({
+                                  orderId: pur.orderId,
+                                  purchaseId: pur.id,
+                                })
+                              }
+                              className="text-[11px] font-semibold text-[#0A66C2] hover:underline cursor-pointer"
+                            >
+                              Verify
+                            </button>
+                          )}
+                          {pur.status === 'pending' &&
+                            pur.paymentGateway === 'razorpay' &&
+                            retryRzp && (
+                              <button
+                                type="button"
+                                disabled={verifyingOrderId === pur.orderId}
+                                onClick={() => runRazorpayVerification(retryRzp)}
+                                className="text-[11px] font-semibold text-[#0A66C2] hover:underline cursor-pointer"
+                              >
+                                Retry Verify
+                              </button>
+                            )}
+                        </div>
+                      </td>
+                      <td className="py-2.5 pl-3 text-[#666666] tabular-nums">
+                        {new Date(pur.createdAt).toLocaleDateString()}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

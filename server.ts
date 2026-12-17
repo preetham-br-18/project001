@@ -5,12 +5,20 @@ import { GoogleGenAI, Type } from '@google/genai';
 import dotenv from 'dotenv';
 import fs from 'fs';
 import crypto from 'crypto';
+import Razorpay from 'razorpay';
 import {
   determineCashfreeOrderOutcome,
   getCashfreeConfig,
   sanitizeCustomerPhone,
   verifyCashfreeWebhookSignature,
 } from './src/utils/cashfreeUtils.ts';
+import {
+  buildRazorpayReceipt,
+  convertInrToPaise,
+  determineRazorpayPaymentOutcome,
+  getRazorpayConfig,
+  verifyRazorpayPaymentSignature,
+} from './src/utils/razorpayUtils.ts';
 import {
   buildDeterministicApplicationId,
   normalizeAndValidateExternalUrl,
@@ -634,8 +642,11 @@ interface ServerPurchaseRecord {
   orderId: string;
   cfOrderId?: string;
   paymentSessionId?: string;
+  razorpayOrderId?: string;
+  razorpayPaymentId?: string;
+  razorpaySignature?: string;
   transactionId?: string;
-  paymentGateway: 'cashfree' | 'admin_grant' | 'none';
+  paymentGateway: 'cashfree' | 'razorpay' | 'admin_grant' | 'none';
   gatewaySignature?: string;
   userId: string;
   userName: string;
@@ -5358,9 +5369,16 @@ function resolvePurchaseDriveTarget(purchase: ServerPurchaseRecord): {
   };
 }
 
-function finalizeVerifiedCashfreePurchase(
+function finalizeVerifiedPurchase(
   purchase: ServerPurchaseRecord,
-  details: { cfOrderId?: string; cfPaymentId?: string; gatewaySignature?: string }
+  details: {
+    cfOrderId?: string;
+    cfPaymentId?: string;
+    razorpayOrderId?: string;
+    razorpayPaymentId?: string;
+    razorpaySignature?: string;
+    gatewaySignature?: string;
+  }
 ): boolean {
   if (purchase.status === 'successful' && purchase.accessStatus === 'granted') {
     return false;
@@ -5369,6 +5387,15 @@ function finalizeVerifiedCashfreePurchase(
   const now = new Date().toISOString();
   if (details.cfOrderId) purchase.cfOrderId = details.cfOrderId;
   if (details.cfPaymentId) purchase.transactionId = details.cfPaymentId;
+  if (details.razorpayOrderId) purchase.razorpayOrderId = details.razorpayOrderId;
+  if (details.razorpayPaymentId) {
+    purchase.razorpayPaymentId = details.razorpayPaymentId;
+    purchase.transactionId = details.razorpayPaymentId;
+  }
+  if (details.razorpaySignature) {
+    purchase.razorpaySignature = details.razorpaySignature;
+    purchase.gatewaySignature = details.razorpaySignature;
+  }
   if (details.gatewaySignature) purchase.gatewaySignature = details.gatewaySignature;
   purchase.failureReason = undefined;
   purchase.status = 'successful';
@@ -5406,13 +5433,32 @@ function finalizeVerifiedCashfreePurchase(
   return true;
 }
 
+function finalizeVerifiedCashfreePurchase(
+  purchase: ServerPurchaseRecord,
+  details: { cfOrderId?: string; cfPaymentId?: string; gatewaySignature?: string }
+): boolean {
+  return finalizeVerifiedPurchase(purchase, details);
+}
+
 app.get('/api/payments/gateway-status', (_req, res) => {
   const cf = getCashfreeConfig();
+  const rzp = getRazorpayConfig();
   return res.json({
     gateway: 'cashfree',
     configured: cf.configured,
     env: cf.env,
     mode: cf.mode,
+    cashfree: {
+      configured: cf.configured,
+      env: cf.env,
+      mode: cf.mode,
+    },
+    razorpay: {
+      configured: rzp.configured,
+      env: rzp.env,
+      mode: rzp.mode,
+      keyId: rzp.configured ? rzp.keyId : undefined,
+    },
   });
 });
 
@@ -6731,6 +6777,479 @@ app.post('/api/payments/cashfree/webhook', async (req, res) => {
     return res.json({ received: true });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
+  }
+});
+
+// =========================================================================
+// RAZORPAY STANDARD CHECKOUT ENDPOINTS (INDEPENDENT OF CASHFREE)
+// =========================================================================
+app.post('/api/razorpay/create-order', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser) {
+      return res.status(401).json({
+        error: 'Authentication required. Please sign in to start Razorpay checkout.',
+      });
+    }
+
+    const { productId, couponCode, userName, customerEmail } = req.body || {};
+    const requestedProductKey = String(productId || '').trim();
+    if (!requestedProductKey) {
+      return res.status(400).json({ error: 'productId is required.' });
+    }
+
+    const fsAuth = await resolveFirestoreRestAuth(req);
+    let product = paidProductsStore.get(requestedProductKey);
+    if (!product && fsAuth) {
+      const isAdminCaller = await isServerAuthorizedAdminForRequest(req, authUser);
+      product =
+        (await fetchSingleFirestorePaidProduct(
+          requestedProductKey,
+          fsAuth.token,
+          fsAuth.isServiceAccount || isAdminCaller
+        )) || undefined;
+    }
+    if (!product) {
+      return res.status(404).json({ error: 'Selected paid product was not found.' });
+    }
+
+    if (fsAuth && couponCode) {
+      await syncOffersFromFirestoreRest(fsAuth.token, fsAuth.isServiceAccount);
+    }
+
+    if (!isProductActiveForPurchaseServer(product)) {
+      return res.status(400).json({
+        error: 'This offering is inactive, unpublished, or its promotional window has expired.',
+      });
+    }
+
+    const requestedEmail = String(customerEmail || authUser.email || '')
+      .trim()
+      .toLowerCase();
+    if (!isValidCustomerEmail(requestedEmail)) {
+      return res.status(400).json({
+        error: 'A valid customer email address is required for order confirmation.',
+      });
+    }
+
+    const effectiveUid = authUser.uid;
+    const effectiveName = String(
+      userName || authUser.displayName || requestedEmail.split('@')[0] || 'VirIntern Student'
+    )
+      .trim()
+      .slice(0, 100);
+
+    // Prevent duplicate purchase if user already owns active granted access for this product
+    const existingActivePurchase = Array.from(purchasesStore.values()).find(
+      (p) =>
+        p.productId === product!.id &&
+        p.status === 'successful' &&
+        p.accessStatus === 'granted' &&
+        (p.userId === effectiveUid || p.userEmail.trim().toLowerCase() === requestedEmail)
+    );
+    if (existingActivePurchase) {
+      return res.status(409).json({
+        error: `Active access for "${product.name}" has already been unlocked for ${requestedEmail}.`,
+        purchase: sanitizePurchaseForClient(existingActivePurchase, true),
+      });
+    }
+
+    const evaluation = evaluateCouponOnServer(product, couponCode);
+    if (couponCode && !evaluation.valid) {
+      return res.status(400).json({ error: evaluation.reason || 'Coupon validation failed.' });
+    }
+
+    const amountPaise = convertInrToPaise(evaluation.finalAmount);
+    if (amountPaise < 100) {
+      return res.status(400).json({
+        error:
+          'Payable total is below the Razorpay minimum (100 paise / INR 1.00). Contact an administrator for zero-cost access.',
+      });
+    }
+
+    const rzp = getRazorpayConfig();
+    if (!rzp.configured) {
+      return res.status(503).json({
+        gateway: 'razorpay',
+        gatewayConfigured: false,
+        error:
+          'Razorpay Payment Gateway is not configured yet. Set RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET, and RAZORPAY_ENV on the server.',
+      });
+    }
+
+    const now = new Date().toISOString();
+    const purchaseId = `pur_${effectiveUid}_${Date.now()}`;
+    const receipt = buildRazorpayReceipt(purchaseId);
+
+    const parsedDrive = product.googleDriveUrl
+      ? parseGoogleDriveProductUrl(product.googleDriveUrl)
+      : null;
+    const resolvedDriveId =
+      (product.googleDriveFileId && isValidGoogleDriveFileId(product.googleDriveFileId)
+        ? product.googleDriveFileId
+        : undefined) || (parsedDrive && parsedDrive.ok ? parsedDrive.fileId : undefined);
+    const resolvedDriveAccessUrl = resolvedDriveId
+      ? buildGoogleDriveAccessUrl(resolvedDriveId, {
+          isFolder: parsedDrive && parsedDrive.ok ? parsedDrive.isFolder : false,
+          originalUrl: product.googleDriveUrl,
+        })
+      : undefined;
+
+    let razorpayOrder: any;
+    try {
+      const razorpayClient = new Razorpay({
+        key_id: rzp.keyId,
+        key_secret: rzp.keySecret,
+      });
+      razorpayOrder = await razorpayClient.orders.create({
+        amount: amountPaise,
+        currency: 'INR',
+        receipt,
+        notes: {
+          purchaseId,
+          productId: product.id,
+          userId: effectiveUid,
+          customerEmail: requestedEmail,
+          couponCode: evaluation.offer?.couponCode || '',
+        },
+      });
+    } catch (apiErr: any) {
+      const safeMsg =
+        apiErr?.error?.description ||
+        apiErr?.description ||
+        'Unable to create Razorpay payment order. Please check Razorpay API configuration and try again.';
+      const statusCode = apiErr?.statusCode === 401 ? 502 : 502;
+      return res.status(statusCode).json({
+        gateway: 'razorpay',
+        gatewayConfigured: true,
+        error: safeMsg,
+      });
+    }
+
+    if (!razorpayOrder?.id) {
+      return res.status(502).json({
+        gateway: 'razorpay',
+        gatewayConfigured: true,
+        error: 'Razorpay returned an unexpected empty order response.',
+      });
+    }
+
+    const rzpOrderId = String(razorpayOrder.id);
+    const pendingPurchase: ServerPurchaseRecord = {
+      id: purchaseId,
+      orderId: rzpOrderId,
+      razorpayOrderId: rzpOrderId,
+      paymentGateway: 'razorpay',
+      userId: effectiveUid,
+      userName: effectiveName,
+      userEmail: requestedEmail,
+      productId: product.id,
+      productName: product.name,
+      productCategory: product.category,
+      accessDuration: product.accessDuration || 'Lifetime',
+      catalogScopeSnapshot: product.catalogScope || ('career_kit' as const),
+      productThumbnailSnapshot: product.thumbnailUrl || undefined,
+      digitalFileIdSnapshot: product.digitalFileId || undefined,
+      digitalFileNameSnapshot: product.digitalFileName || undefined,
+      digitalFormatSnapshot: product.digitalFormat || undefined,
+      googleDriveUrlSnapshot: resolvedDriveAccessUrl,
+      googleDriveFileIdSnapshot: resolvedDriveId,
+      originalPrice: product.originalPrice,
+      sellingPriceAtPurchase: product.sellingPrice,
+      offerId: evaluation.offer?.id,
+      couponCode: evaluation.offer?.couponCode,
+      offerTitle: evaluation.offer?.title,
+      offerDiscount: evaluation.discountAmount,
+      finalAmount: evaluation.finalAmount,
+      currency: 'INR',
+      status: 'pending',
+      accessStatus: 'none',
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    purchasesStore.set(purchaseId, pendingPurchase);
+    saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
+    if (fsAuth?.token) {
+      await upsertFirestoreDocRest('purchases', purchaseId, pendingPurchase, fsAuth.token).catch(
+        () => {}
+      );
+    }
+
+    const safePending = sanitizePurchaseForClient(pendingPurchase, false);
+    broadcastEvent('purchases_updated', { purchase: safePending });
+
+    return res.json({
+      success: true,
+      gateway: 'razorpay',
+      gatewayConfigured: true,
+      env: rzp.env,
+      keyId: rzp.keyId,
+      orderId: rzpOrderId,
+      amount: amountPaise,
+      amountInr: evaluation.finalAmount,
+      currency: 'INR',
+      receipt,
+      purchaseId,
+      purchase: safePending,
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      error: err?.message || 'Unable to initiate Razorpay payment order.',
+    });
+  }
+});
+
+app.post('/api/razorpay/verify-payment', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser) {
+      return res.status(401).json({
+        error: 'Authentication required to verify Razorpay payment.',
+      });
+    }
+
+    const {
+      razorpay_payment_id,
+      razorpay_order_id,
+      razorpay_signature,
+      purchaseId,
+    } = req.body || {};
+
+    const cleanPaymentId = String(razorpay_payment_id || '').trim();
+    const cleanOrderId = String(razorpay_order_id || '').trim();
+    const cleanSignature = String(razorpay_signature || '').trim();
+    const cleanPurchaseId = String(purchaseId || '').trim();
+
+    if (!cleanPaymentId || !cleanOrderId || !cleanSignature || !cleanPurchaseId) {
+      return res.status(400).json({
+        error:
+          'razorpay_payment_id, razorpay_order_id, razorpay_signature, and purchaseId are all required.',
+      });
+    }
+
+    const rzp = getRazorpayConfig();
+    if (!rzp.configured) {
+      return res.status(503).json({
+        error: 'Razorpay gateway credentials are not configured on the server.',
+      });
+    }
+
+    const isAdminCaller = await isServerAuthorizedAdminForRequest(req, authUser);
+    const fsAuth = await resolveFirestoreRestAuth(req);
+    let purchase = purchasesStore.get(cleanPurchaseId);
+    if (!purchase && fsAuth) {
+      purchase =
+        (await fetchFirestorePurchaseToStore(
+          { purchaseId: cleanPurchaseId, orderId: cleanOrderId },
+          fsAuth.token,
+          fsAuth.isServiceAccount || isAdminCaller
+        )) || undefined;
+    }
+
+    if (!purchase) {
+      return res.status(404).json({ error: 'Matching purchase record was not found.' });
+    }
+
+    if (purchase.userId !== authUser.uid && !isAdminCaller) {
+      return res.status(403).json({
+        error: 'You are not authorized to verify a purchase belonging to another account.',
+      });
+    }
+
+    if (purchase.paymentGateway !== 'razorpay') {
+      return res.status(400).json({
+        error: 'Purchase record does not belong to the Razorpay payment gateway.',
+      });
+    }
+
+    const expectedOrderId = purchase.razorpayOrderId || purchase.orderId;
+    if (!expectedOrderId || expectedOrderId !== cleanOrderId) {
+      return res.status(400).json({
+        error: 'Razorpay order ID does not match the recorded purchase order.',
+      });
+    }
+
+    // Strict timing-safe HMAC-SHA256 verification before any processing
+    const signatureValid = verifyRazorpayPaymentSignature({
+      orderId: cleanOrderId,
+      paymentId: cleanPaymentId,
+      signature: cleanSignature,
+      keySecret: rzp.keySecret,
+    });
+    if (!signatureValid) {
+      return res.status(400).json({
+        error: 'Invalid Razorpay payment signature.',
+      });
+    }
+
+    // Idempotent shortcut if already finalized for this order/payment
+    if (purchase.status === 'successful' && purchase.accessStatus === 'granted') {
+      if (purchase.razorpayPaymentId && purchase.razorpayPaymentId !== cleanPaymentId) {
+        return res.status(409).json({
+          error: 'This purchase has already been completed with a different payment transaction.',
+        });
+      }
+      const accessPayload = buildPurchaseAccessResponse(purchase);
+      return res.json({
+        success: true,
+        alreadyVerified: true,
+        status: 'successful',
+        message: 'Razorpay payment already verified and digital access unlocked.',
+        purchase: accessPayload.purchase,
+        googleDriveAccessUrl: accessPayload.googleDriveAccessUrl,
+      });
+    }
+
+    // Confirm authoritative payment status, order linkage, currency, and amount from Razorpay API
+    const expectedPaise = convertInrToPaise(purchase.finalAmount);
+    const razorpayClient = new Razorpay({
+      key_id: rzp.keyId,
+      key_secret: rzp.keySecret,
+    });
+
+    let paymentDetails: any;
+    try {
+      paymentDetails = await razorpayClient.payments.fetch(cleanPaymentId);
+    } catch (apiErr: any) {
+      const safeMsg =
+        apiErr?.error?.description ||
+        apiErr?.description ||
+        'Could not verify payment status with Razorpay API. Please retry.';
+      return res.status(502).json({ error: safeMsg });
+    }
+
+    let outcome = determineRazorpayPaymentOutcome(paymentDetails, cleanOrderId, expectedPaise);
+
+    // If payment was authorized but not yet captured, capture via Razorpay API cleanly
+    if (outcome.outcome === 'paid' && outcome.needsCapture) {
+      try {
+        const captured = await razorpayClient.payments.capture(
+          cleanPaymentId,
+          expectedPaise,
+          'INR'
+        );
+        outcome = determineRazorpayPaymentOutcome(captured, cleanOrderId, expectedPaise);
+      } catch (captureErr: any) {
+        return res.status(502).json({
+          error:
+            captureErr?.error?.description ||
+            'Razorpay payment was authorized but capture failed. Please retry verification.',
+        });
+      }
+    }
+
+    if (outcome.outcome === 'paid' && !outcome.needsCapture) {
+      const newlyFinalized = finalizeVerifiedPurchase(purchase, {
+        razorpayOrderId: cleanOrderId,
+        razorpayPaymentId: cleanPaymentId,
+        razorpaySignature: cleanSignature,
+      });
+      if (fsAuth?.token && (fsAuth.isServiceAccount || isAdminCaller)) {
+        await upsertFirestoreDocRest('purchases', purchase.id, purchase, fsAuth.token).catch(
+          () => {}
+        );
+      }
+      const accessPayload = buildPurchaseAccessResponse(purchase);
+      return res.json({
+        success: true,
+        alreadyVerified: !newlyFinalized,
+        status: 'successful',
+        message: `Razorpay payment verified for "${purchase.productName}". Access unlocked!`,
+        purchase: accessPayload.purchase,
+        googleDriveAccessUrl: accessPayload.googleDriveAccessUrl,
+      });
+    }
+
+    if (outcome.outcome === 'pending') {
+      purchase.razorpayPaymentId = cleanPaymentId;
+      purchase.transactionId = cleanPaymentId;
+      purchase.updatedAt = new Date().toISOString();
+      purchasesStore.set(purchase.id, purchase);
+      saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
+      return res.json({
+        success: false,
+        status: 'pending',
+        message: outcome.reason || 'Razorpay payment is still pending confirmation.',
+        purchase: sanitizePurchaseForClient(purchase, false),
+      });
+    }
+
+    purchase.status = 'failed';
+    purchase.accessStatus = 'none';
+    purchase.razorpayPaymentId = cleanPaymentId;
+    purchase.transactionId = cleanPaymentId;
+    purchase.failureReason = outcome.reason || 'Razorpay payment verification failed.';
+    purchase.updatedAt = new Date().toISOString();
+    purchasesStore.set(purchase.id, purchase);
+    saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
+    const safeFailed = sanitizePurchaseForClient(purchase, false);
+    broadcastEvent('purchases_updated', { purchase: safeFailed });
+    return res.status(400).json({
+      success: false,
+      status: 'failed',
+      error: purchase.failureReason,
+      message: purchase.failureReason,
+      purchase: safeFailed,
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      error: err?.message || 'Razorpay payment verification failed.',
+    });
+  }
+});
+
+app.post('/api/razorpay/fail', async (req, res) => {
+  try {
+    const authUser = await verifyFirebaseAuthRequest(req);
+    if (!authUser) {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+    const { purchaseId, orderId, failureReason } = req.body || {};
+    const cleanPurchaseId = String(purchaseId || '').trim();
+    const cleanOrderId = String(orderId || '').trim();
+
+    let purchase = cleanPurchaseId ? purchasesStore.get(cleanPurchaseId) : undefined;
+    if (!purchase && cleanOrderId) {
+      purchase = Array.from(purchasesStore.values()).find(
+        (p) => p.razorpayOrderId === cleanOrderId || p.orderId === cleanOrderId
+      );
+    }
+    if (!purchase) {
+      const fsAuth = await resolveFirestoreRestAuth(req);
+      if (fsAuth) {
+        purchase =
+          (await fetchFirestorePurchaseToStore(
+            { purchaseId: cleanPurchaseId || undefined, orderId: cleanOrderId || undefined },
+            fsAuth.token,
+            fsAuth.isServiceAccount
+          )) || undefined;
+      }
+    }
+    if (!purchase) {
+      return res.status(404).json({ error: 'Purchase not found.' });
+    }
+    if (purchase.userId !== authUser.uid) {
+      return res.status(403).json({ error: 'Unauthorized order update.' });
+    }
+    if (purchase.paymentGateway !== 'razorpay') {
+      return res.status(400).json({ error: 'Purchase gateway mismatch.' });
+    }
+
+    if (purchase.status === 'pending') {
+      purchase.status = 'failed';
+      purchase.accessStatus = 'none';
+      purchase.failureReason = String(
+        failureReason || 'Checkout cancelled or payment failed at Razorpay.'
+      ).slice(0, 500);
+      purchase.updatedAt = new Date().toISOString();
+      purchasesStore.set(purchase.id, purchase);
+      saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
+      broadcastEvent('purchases_updated', { purchase: sanitizePurchaseForClient(purchase, false) });
+    }
+    return res.json({ success: true, purchase: sanitizePurchaseForClient(purchase, false) });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to update payment status.' });
   }
 });
 

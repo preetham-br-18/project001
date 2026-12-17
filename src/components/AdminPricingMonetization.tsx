@@ -188,10 +188,17 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
     configured: boolean;
     env?: 'SANDBOX' | 'PRODUCTION';
     mode?: 'sandbox' | 'production';
+    razorpay?: {
+      configured: boolean;
+      env?: 'TEST' | 'LIVE';
+      mode?: 'sandbox' | 'production';
+      keyId?: string;
+    };
   }>({
     configured: false,
     env: 'SANDBOX',
     mode: 'sandbox',
+    razorpay: { configured: false, env: 'TEST', mode: 'sandbox' },
   });
 
   const [toast, setToast] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
@@ -914,7 +921,7 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
 
           <div className="mt-3 pt-3 border-t border-slate-200 px-3 pb-1 space-y-2">
             <div className="flex items-center justify-between text-[11px]">
-              <span className="text-slate-600 font-medium">Payment Gateway</span>
+              <span className="text-slate-600 font-medium">Cashfree</span>
               <span
                 className={`font-bold ${
                   gatewayStatus.configured ? 'text-[#057642]' : 'text-amber-700'
@@ -925,11 +932,30 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                   : 'Keys Required'}
               </span>
             </div>
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="text-slate-600 font-medium">Razorpay</span>
+              <span
+                className={`font-bold ${
+                  gatewayStatus.razorpay?.configured ? 'text-[#057642]' : 'text-amber-700'
+                }`}
+              >
+                {gatewayStatus.razorpay?.configured
+                  ? `Razorpay (${gatewayStatus.razorpay?.env || 'TEST'})`
+                  : 'Keys Required'}
+              </span>
+            </div>
             {!gatewayStatus.configured && (
               <p className="text-[10px] text-slate-500 leading-snug">
-                Configure <code className="font-mono">CASHFREE_APP_ID</code>,{' '}
-                <code className="font-mono">CASHFREE_SECRET_KEY</code> &{' '}
+                Cashfree env: <code className="font-mono">CASHFREE_APP_ID</code>,{' '}
+                <code className="font-mono">CASHFREE_SECRET_KEY</code>,{' '}
                 <code className="font-mono">CASHFREE_ENV</code>.
+              </p>
+            )}
+            {!gatewayStatus.razorpay?.configured && (
+              <p className="text-[10px] text-slate-500 leading-snug">
+                Razorpay env: <code className="font-mono">RAZORPAY_KEY_ID</code>,{' '}
+                <code className="font-mono">RAZORPAY_KEY_SECRET</code>,{' '}
+                <code className="font-mono">RAZORPAY_ENV</code>.
               </p>
             )}
           </div>

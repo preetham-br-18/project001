@@ -255,9 +255,14 @@ export function normalizePurchaseFromFirestoreDoc(
     id: String(raw.id),
     orderId: String(raw.orderId),
     paymentGateway:
-      raw.paymentGateway === 'cashfree' || raw.paymentGateway === 'admin_grant'
+      raw.paymentGateway === 'cashfree' ||
+      raw.paymentGateway === 'razorpay' ||
+      raw.paymentGateway === 'admin_grant'
         ? raw.paymentGateway
         : 'none',
+    ...(raw.razorpayOrderId ? { razorpayOrderId: String(raw.razorpayOrderId) } : {}),
+    ...(raw.razorpayPaymentId ? { razorpayPaymentId: String(raw.razorpayPaymentId) } : {}),
+    ...(raw.razorpaySignature ? { razorpaySignature: String(raw.razorpaySignature) } : {}),
     userId: String(raw.userId),
     userName: String(raw.userName || 'Student'),
     userEmail: String(raw.userEmail || '').toLowerCase(),

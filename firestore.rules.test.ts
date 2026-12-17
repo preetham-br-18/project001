@@ -771,6 +771,49 @@ describe('VirIntern Production Firestore Security Rules', () => {
       })
     );
 
+    // Student can create pending Razorpay purchase without verified payment signature/access
+    await assertSucceeds(
+      setDoc(doc(aDb, 'purchases', `pur_${INTERN_A_UID}_rzp_1`), {
+        id: `pur_${INTERN_A_UID}_rzp_1`,
+        orderId: 'order_RzpTest001',
+        razorpayOrderId: 'order_RzpTest001',
+        paymentGateway: 'razorpay',
+        userId: INTERN_A_UID,
+        productId: 'prod_career_kit',
+        productName: 'Career Accelerator Kit',
+        originalPrice: 999,
+        sellingPriceAtPurchase: 199,
+        finalAmount: 199,
+        currency: 'INR',
+        status: 'pending',
+        accessStatus: 'none',
+        createdAt: NOW_ISO,
+        updatedAt: NOW_ISO,
+      })
+    );
+
+    // Student cannot spoof razorpayPaymentId or razorpaySignature on create or update
+    await assertFails(
+      setDoc(doc(aDb, 'purchases', `pur_${INTERN_A_UID}_rzp_spoof`), {
+        id: `pur_${INTERN_A_UID}_rzp_spoof`,
+        orderId: 'order_RzpSpoof',
+        razorpayOrderId: 'order_RzpSpoof',
+        razorpayPaymentId: 'pay_Spoofed',
+        razorpaySignature: 'abc123',
+        paymentGateway: 'razorpay',
+        userId: INTERN_A_UID,
+        productId: 'prod_career_kit',
+        productName: 'Career Accelerator Kit',
+        originalPrice: 999,
+        sellingPriceAtPurchase: 199,
+        finalAmount: 199,
+        status: 'pending',
+        accessStatus: 'none',
+        createdAt: NOW_ISO,
+        updatedAt: NOW_ISO,
+      })
+    );
+
     // Admin can publish a VirIntern Store digital product with chapters, FAQ & private deliverable metadata
     await assertSucceeds(
       setDoc(doc(admDb, 'paidProducts', 'store_ebook_interview_1'), {

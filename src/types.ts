@@ -870,8 +870,11 @@ export interface PurchaseRecord {
   orderId: string;
   cfOrderId?: string;
   paymentSessionId?: string;
+  razorpayOrderId?: string;
+  razorpayPaymentId?: string;
+  razorpaySignature?: string;
   transactionId?: string;
-  paymentGateway: 'cashfree' | 'admin_grant' | 'none';
+  paymentGateway: 'cashfree' | 'razorpay' | 'admin_grant' | 'none';
   gatewaySignature?: string;
   userId: string;
   userName: string;

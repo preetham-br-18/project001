@@ -440,7 +440,8 @@ service cloud.firestore {
           'originalPrice', 'sellingPriceAtPurchase', 'finalAmount', 'status', 'accessStatus'
         ]) &&
         data.keys().hasOnly([
-          'id', 'orderId', 'cfOrderId', 'paymentSessionId', 'transactionId', 'paymentGateway', 'gatewaySignature',
+          'id', 'orderId', 'cfOrderId', 'paymentSessionId', 'razorpayOrderId', 'razorpayPaymentId', 'razorpaySignature',
+          'transactionId', 'paymentGateway', 'gatewaySignature',
           'userId', 'userName', 'userEmail', 'productId', 'productName',
           'productCategory', 'accessDuration',
           'catalogScopeSnapshot', 'productThumbnailSnapshot', 'digitalFileIdSnapshot', 'digitalFileNameSnapshot', 'digitalFormatSnapshot',
@@ -455,6 +456,9 @@ service cloud.firestore {
         data.orderId is string && data.orderId.size() >= 1 && data.orderId.size() <= 128 &&
         (!('cfOrderId' in data) || (data.cfOrderId is string && data.cfOrderId.size() <= 128)) &&
         (!('paymentSessionId' in data) || (data.paymentSessionId is string && data.paymentSessionId.size() <= 512)) &&
+        (!('razorpayOrderId' in data) || (data.razorpayOrderId is string && data.razorpayOrderId.size() <= 128)) &&
+        (!('razorpayPaymentId' in data) || (data.razorpayPaymentId is string && data.razorpayPaymentId.size() <= 128)) &&
+        (!('razorpaySignature' in data) || (data.razorpaySignature is string && data.razorpaySignature.size() <= 256)) &&
         data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
         data.productId is string && data.productId.size() >= 1 && data.productId.size() <= 128 &&
         data.productName is string && data.productName.size() >= 1 && data.productName.size() <= 200 &&
@@ -477,7 +481,7 @@ service cloud.firestore {
         (!('driveRevokedAt' in data) || (data.driveRevokedAt is string && data.driveRevokedAt.size() <= 64)) &&
         (!('driveGrantError' in data) || (data.driveGrantError is string && data.driveGrantError.size() <= 500)) &&
         (!('offerDiscount' in data) || (data.offerDiscount is number && data.offerDiscount >= 0)) &&
-        (!('paymentGateway' in data) || (data.paymentGateway is string && data.paymentGateway in ['cashfree', 'admin_grant', 'none'])) &&
+        (!('paymentGateway' in data) || (data.paymentGateway is string && data.paymentGateway in ['cashfree', 'razorpay', 'admin_grant', 'none'])) &&
         (!('transactionId' in data) || (data.transactionId is string && data.transactionId.size() <= 128)) &&
         (!('gatewaySignature' in data) || (data.gatewaySignature is string && data.gatewaySignature.size() <= 256)) &&
         (!('userName' in data) || (data.userName is string && data.userName.size() <= 150)) &&
@@ -922,7 +926,9 @@ service cloud.firestore {
           !('verifiedAt' in incoming()) &&
           !('grantedByAdminId' in incoming()) &&
           !('grantedByAdminEmail' in incoming()) &&
-          !('gatewaySignature' in incoming())
+          !('gatewaySignature' in incoming()) &&
+          !('razorpayPaymentId' in incoming()) &&
+          !('razorpaySignature' in incoming())
         )
       );
       allow update: if isAuthenticated() && isValidId(purchaseId) && isValidPurchase(incoming(), purchaseId) && (
