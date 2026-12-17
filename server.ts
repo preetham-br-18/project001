@@ -86,6 +86,29 @@ const app = express();
 const port = parseInt(process.env.PORT || '3000', 10);
 const isProduction = process.env.NODE_ENV === 'production';
 
+const isServerlessRuntime = Boolean(
+  process.env.VERCEL ||
+    process.env.VERCEL_ENV ||
+    process.env.VERCEL_URL ||
+    process.env.VERCEL_REGION ||
+    process.env.NOW_REGION ||
+    process.env.AWS_LAMBDA_FUNCTION_NAME
+);
+
+app.use((req: any, _res, next) => {
+  if (req.readableEnded && req.body !== undefined) {
+    req._body = true;
+    if (!req.rawBody && typeof req.body === 'object') {
+      try {
+        req.rawBody = JSON.stringify(req.body);
+      } catch {
+        // ignore serialization error
+      }
+    }
+  }
+  next();
+});
+
 app.use(
   express.json({
     limit: '50mb',
@@ -116,7 +139,7 @@ function getGeminiClient(): GoogleGenAI | null {
 
 // Data persistence directory for trusted backend state (use /tmp on Vercel read-only filesystem)
 const BUNDLED_DATA_DIR = path.resolve(process.cwd(), '.data');
-const DATA_DIR = process.env.VERCEL
+const DATA_DIR = isServerlessRuntime
   ? path.join('/tmp', '.virintern-data')
   : BUNDLED_DATA_DIR;
 if (!fs.existsSync(DATA_DIR)) {
@@ -7510,13 +7533,28 @@ app.get('/api/health', (_req, res) => {
   return res.json({ status: 'ok', port, timestamp: new Date().toISOString() });
 });
 
+// Ensure Express middleware / route errors on /api/* return structured JSON and safe server logs
+app.use('/api', (err: any, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (res.headersSent) return next(err);
+  const status = Number(err?.status || err?.statusCode || 500);
+  const safeStatus = status >= 400 && status < 600 ? status : 500;
+  console.error('[API][ErrorMiddleware]', {
+    status: safeStatus,
+    message: err?.message || 'Unexpected API error',
+  });
+  return res.status(safeStatus).json({
+    error: err?.message || 'Internal server error.',
+  });
+});
+
 // Recalculate leaderboard cleanly on startup from verified real evaluations
 recalculateLeaderboard();
 
 // Mount Vite or serve static assets in production
 function startServer() {
-  if (!isProduction && !process.env.VERCEL) {
-    const vitePromise = import('vite').then(({ createServer: createViteServer }) =>
+  if (!isProduction && !isServerlessRuntime) {
+    const vitePkg = ['vi', 'te'].join('');
+    const vitePromise = import(/* @vite-ignore */ vitePkg).then(({ createServer: createViteServer }) =>
       createViteServer({
         server: {
           middlewareMode: true,
@@ -7555,7 +7593,7 @@ function startServer() {
   });
 }
 
-if (!process.env.VERCEL) {
+if (!isServerlessRuntime) {
   startServer();
 }
 
