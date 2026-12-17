@@ -1,9 +1,10 @@
 import type { IncomingMessage, ServerResponse } from 'http';
-import app from '../server.ts';
+import app from '../../server.ts';
 
 /**
  * Vercel Serverless Function entrypoint wrapping the single VirIntern Express app.
- * Routes `/api/*` via vercel.json rewrites without duplicating route handlers.
+ * Compiled and bundled by `scripts/build-api.mjs` into `api/index.mjs` during `npm run build`
+ * so zero TypeScript files or `.ts` imports exist at runtime in `/var/task`.
  */
 export default function handler(req: IncomingMessage, res: ServerResponse) {
   try {
