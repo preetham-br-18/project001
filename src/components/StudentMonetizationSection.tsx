@@ -31,6 +31,7 @@ import {
 import { StoreProductCover } from './StoreProductCover';
 import {
   clearPendingRazorpayVerification,
+  getPublicRazorpayKeyId,
   loadRazorpaySdk,
   readPendingRazorpayVerification,
   savePendingRazorpayVerification,
@@ -409,7 +410,7 @@ export const StudentMonetizationSection: React.FC = () => {
 
     let settled = false;
     const rzp = new window.Razorpay({
-      key: orderRes.keyId,
+      key: getPublicRazorpayKeyId(orderRes.keyId),
       amount: orderRes.amount,
       currency: orderRes.currency || 'INR',
       name: 'VirIntern',

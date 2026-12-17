@@ -76,6 +76,7 @@ import { StoreProductCover } from './StoreProductCover';
 import { RevealSection, StaggerGrid, StaggerItem, TiltCard3D } from './MotionPrimitives';
 import {
   clearPendingRazorpayVerification,
+  getPublicRazorpayKeyId,
   loadRazorpaySdk,
   readPendingRazorpayVerification,
   savePendingRazorpayVerification,
@@ -766,7 +767,7 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
         let settled = false;
         const targetProductName = checkoutProduct.name;
         const rzp = new window.Razorpay({
-          key: orderRes.keyId,
+          key: getPublicRazorpayKeyId(orderRes.keyId),
           amount: orderRes.amount,
           currency: orderRes.currency || 'INR',
           name: 'VirIntern Store',

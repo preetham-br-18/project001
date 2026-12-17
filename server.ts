@@ -6918,7 +6918,7 @@ app.post('/api/razorpay/create-order', async (req, res) => {
         apiErr?.error?.description ||
         apiErr?.description ||
         'Unable to create Razorpay payment order. Please check Razorpay API configuration and try again.';
-      const statusCode = apiErr?.statusCode === 401 ? 502 : 502;
+      const statusCode = apiErr?.statusCode === 401 ? 401 : 500;
       return res.status(statusCode).json({
         gateway: 'razorpay',
         gatewayConfigured: true,
@@ -6986,6 +6986,7 @@ app.post('/api/razorpay/create-order', async (req, res) => {
       env: rzp.env,
       keyId: rzp.keyId,
       orderId: rzpOrderId,
+      order_id: rzpOrderId,
       amount: amountPaise,
       amountInr: evaluation.finalAmount,
       currency: 'INR',

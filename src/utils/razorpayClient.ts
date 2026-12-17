@@ -124,6 +124,13 @@ export function readPendingRazorpayVerification(
   }
 }
 
+export function getPublicRazorpayKeyId(serverKeyId?: string): string {
+  const fromServer = String(serverKeyId || '').trim();
+  if (fromServer) return fromServer;
+  const metaEnv = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
+  return String(metaEnv?.VITE_RAZORPAY_KEY_ID || '').trim();
+}
+
 export function clearPendingRazorpayVerification(): void {
   if (typeof window === 'undefined') return;
   try {
