@@ -62,24 +62,64 @@ export function loadRazorpaySdk(): Promise<boolean> {
   if (window.Razorpay) return Promise.resolve(true);
 
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      resolve(ok);
+    };
+
     const existing = document.querySelector<HTMLScriptElement>(
       `script[src="${RAZORPAY_CHECKOUT_SCRIPT_URL}"]`
     );
-    if (existing) {
+
+    if (existing && existing.dataset.rzpFailed !== 'true') {
       if (window.Razorpay) {
-        resolve(true);
+        finish(true);
         return;
       }
-      existing.addEventListener('load', () => resolve(Boolean(window.Razorpay)), { once: true });
-      existing.addEventListener('error', () => resolve(false), { once: true });
+      const timeoutId = window.setTimeout(() => {
+        finish(Boolean(window.Razorpay));
+      }, 10000);
+      existing.addEventListener(
+        'load',
+        () => {
+          window.clearTimeout(timeoutId);
+          finish(Boolean(window.Razorpay));
+        },
+        { once: true }
+      );
+      existing.addEventListener(
+        'error',
+        () => {
+          window.clearTimeout(timeoutId);
+          existing.dataset.rzpFailed = 'true';
+          finish(false);
+        },
+        { once: true }
+      );
       return;
+    }
+
+    if (existing && existing.dataset.rzpFailed === 'true') {
+      existing.remove();
     }
 
     const script = document.createElement('script');
     script.src = RAZORPAY_CHECKOUT_SCRIPT_URL;
     script.async = true;
-    script.onload = () => resolve(Boolean(window.Razorpay));
-    script.onerror = () => resolve(false);
+    const timeoutId = window.setTimeout(() => {
+      finish(Boolean(window.Razorpay));
+    }, 10000);
+    script.onload = () => {
+      window.clearTimeout(timeoutId);
+      finish(Boolean(window.Razorpay));
+    };
+    script.onerror = () => {
+      window.clearTimeout(timeoutId);
+      script.dataset.rzpFailed = 'true';
+      finish(false);
+    };
     document.body.appendChild(script);
   });
 }
