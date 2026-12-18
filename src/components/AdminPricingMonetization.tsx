@@ -186,8 +186,9 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
   const [purchases, setPurchases] = useState<PurchaseRecord[]>([]);
   const [gatewayStatus, setGatewayStatus] = useState<{
     configured: boolean;
-    env?: 'SANDBOX' | 'PRODUCTION';
+    env?: 'TEST' | 'LIVE';
     mode?: 'sandbox' | 'production';
+    keyId?: string;
     razorpay?: {
       configured: boolean;
       env?: 'TEST' | 'LIVE';
@@ -196,7 +197,7 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
     };
   }>({
     configured: false,
-    env: 'SANDBOX',
+    env: 'TEST',
     mode: 'sandbox',
     razorpay: { configured: false, env: 'TEST', mode: 'sandbox' },
   });
@@ -921,37 +922,20 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
 
           <div className="mt-3 pt-3 border-t border-slate-200 px-3 pb-1 space-y-2">
             <div className="flex items-center justify-between text-[11px]">
-              <span className="text-slate-600 font-medium">Cashfree</span>
-              <span
-                className={`font-bold ${
-                  gatewayStatus.configured ? 'text-[#057642]' : 'text-amber-700'
-                }`}
-              >
-                {gatewayStatus.configured
-                  ? `Cashfree (${gatewayStatus.env || 'SANDBOX'})`
-                  : 'Keys Required'}
-              </span>
-            </div>
-            <div className="flex items-center justify-between text-[11px]">
               <span className="text-slate-600 font-medium">Razorpay</span>
               <span
                 className={`font-bold ${
-                  gatewayStatus.razorpay?.configured ? 'text-[#057642]' : 'text-amber-700'
+                  (gatewayStatus.razorpay?.configured ?? gatewayStatus.configured)
+                    ? 'text-[#057642]'
+                    : 'text-amber-700'
                 }`}
               >
-                {gatewayStatus.razorpay?.configured
-                  ? `Razorpay (${gatewayStatus.razorpay?.env || 'TEST'})`
+                {(gatewayStatus.razorpay?.configured ?? gatewayStatus.configured)
+                  ? `Razorpay (${gatewayStatus.razorpay?.env || gatewayStatus.env || 'LIVE'})`
                   : 'Keys Required'}
               </span>
             </div>
-            {!gatewayStatus.configured && (
-              <p className="text-[10px] text-slate-500 leading-snug">
-                Cashfree env: <code className="font-mono">CASHFREE_APP_ID</code>,{' '}
-                <code className="font-mono">CASHFREE_SECRET_KEY</code>,{' '}
-                <code className="font-mono">CASHFREE_ENV</code>.
-              </p>
-            )}
-            {!gatewayStatus.razorpay?.configured && (
+            {!(gatewayStatus.razorpay?.configured ?? gatewayStatus.configured) && (
               <p className="text-[10px] text-slate-500 leading-snug">
                 Razorpay env: <code className="font-mono">RAZORPAY_KEY_ID</code>,{' '}
                 <code className="font-mono">RAZORPAY_KEY_SECRET</code>,{' '}
@@ -1174,7 +1158,7 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                     VirIntern Store & Career Kit Offerings
                   </h2>
                   <p className="text-xs text-[#666666]">
-                    Manage Store ebooks & digital resources powered by Restricted Google Drive delivery, Cashfree verification, pricing, and curation flags.
+                    Manage Store ebooks & digital resources powered by Restricted Google Drive delivery, Razorpay verification, pricing, and curation flags.
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -2323,7 +2307,7 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                       </p>
                     )}
                     <p className="text-[11px] text-slate-600">
-                      Paste a publicly accessible Google Drive sharing link (e.g. &ldquo;Anyone with the link&rdquo; can view or download). VirIntern hides this URL on the public Store and reveals the download link to customers only after Cashfree payment verification succeeds.
+                      Paste a publicly accessible Google Drive sharing link (e.g. &ldquo;Anyone with the link&rdquo; can view or download). VirIntern hides this URL on the public Store and reveals the download link to customers only after Razorpay payment verification succeeds.
                     </p>
                   </div>
 

@@ -868,13 +868,11 @@ export type DriveGrantStatus =
 export interface PurchaseRecord {
   id: string;
   orderId: string;
-  cfOrderId?: string;
-  paymentSessionId?: string;
   razorpayOrderId?: string;
   razorpayPaymentId?: string;
   razorpaySignature?: string;
   transactionId?: string;
-  paymentGateway: 'cashfree' | 'razorpay' | 'admin_grant' | 'none';
+  paymentGateway: 'razorpay' | 'admin_grant' | 'none';
   gatewaySignature?: string;
   userId: string;
   userName: string;

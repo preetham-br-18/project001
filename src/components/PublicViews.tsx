@@ -28,6 +28,7 @@ import { normalizeAndValidateExternalUrl } from '../utils/urlValidation';
 import { UserAvatar } from './UserAvatar';
 import { useToast } from './ToastProvider';
 import { StoreProductCover } from './StoreProductCover';
+import { VeieVerifierCard } from './VeieVerifierCard';
 import {
   computeDiscountPercentage,
   formatCurrency,
@@ -650,7 +651,7 @@ export const LandingView: React.FC<{
               VirIntern Career Playbooks &amp; Interview Ebooks
             </h2>
             <p className="text-sm text-slate-600">
-              Curated study kits and technical handbooks with instant Google Drive delivery after verified Cashfree payment
+              Curated study kits and technical handbooks with instant Google Drive delivery after verified Razorpay payment
             </p>
           </div>
           {onOpenStore && (
@@ -1129,6 +1130,12 @@ export const CertificateVerifyView: React.FC = () => {
           )}
         </AnimatePresence>
       </div>
+
+      <VeieVerifierCard
+        initialCredentialId={
+          certId.trim().toUpperCase().startsWith('VI-VEIE-') ? certId.trim() : ''
+        }
+      />
     </div>
   );
 };

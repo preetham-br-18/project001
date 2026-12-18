@@ -15,9 +15,6 @@ process.env.RAZORPAY_ENV = 'test';
 process.env.RAZORPAY_KEY_ID = 'rzp_test_audit00000000';
 process.env.RAZORPAY_KEY_SECRET = 'audit_test_rzp_secret_key_value_1234';
 process.env.RAZORPAY_WEBHOOK_SECRET = 'audit_test_webhook_secret_value_5678';
-process.env.CASHFREE_ENV = 'sandbox';
-process.env.CASHFREE_CLIENT_ID = 'cf_test_audit_client_id';
-process.env.CASHFREE_CLIENT_SECRET = 'cf_test_audit_client_secret';
 
 function makeJwt(payload: Record<string, any>): string {
   const encode = (obj: Record<string, any>) =>
@@ -515,6 +512,16 @@ describe('VirIntern Enterprise Security Audit Suite', () => {
   });
 
   it('4. Verifies server-authoritative Razorpay pricing, tampered signature rejection, webhook HMAC & replay idempotency', async () => {
+    const gwRes = await reqJson('GET', '/api/payments/gateway-status');
+    assert.equal(gwRes.status, 200);
+    assert.equal(gwRes.data.gateway, 'razorpay');
+    assert.equal(gwRes.data.cashfree, undefined);
+    const cfRemovedRes = await reqJson('POST', '/api/payments/cashfree/create-order', {
+      token: TOKEN_STUDENT_A,
+      body: { productId: 'prod_kit_1' },
+    });
+    assert.equal(cfRemovedRes.status, 404);
+
     // Catalog never leaks googleDriveUrl
     const catalogRes = await reqJson('GET', '/api/paid-products');
     assert.equal(catalogRes.status, 200);

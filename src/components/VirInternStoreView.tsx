@@ -87,62 +87,8 @@ import { LazyBoundary, lazyWithRetry } from './ResilientLazy';
 
 const LazyStoreHero3DScene = lazyWithRetry(() => import('./3d/StoreHero3DScene'));
 
-const PENDING_STORE_ORDER_KEY = 'virintern_pending_store_order';
-
-interface PendingStoreOrderRef {
-  purchaseId: string;
-  orderId: string;
-  customerEmail: string;
-  productName: string;
-}
-
-function savePendingStoreOrder(ref: PendingStoreOrderRef): void {
-  if (typeof window === 'undefined') return;
-  try {
-    sessionStorage.setItem(PENDING_STORE_ORDER_KEY, JSON.stringify(ref));
-  } catch {}
-}
-
-function readPendingStoreOrder(): PendingStoreOrderRef | null {
-  if (typeof window === 'undefined') return null;
-  try {
-    const raw = sessionStorage.getItem(PENDING_STORE_ORDER_KEY);
-    if (!raw) return null;
-    return JSON.parse(raw) as PendingStoreOrderRef;
-  } catch {
-    return null;
-  }
-}
-
-function clearPendingStoreOrder(): void {
-  if (typeof window === 'undefined') return;
-  try {
-    sessionStorage.removeItem(PENDING_STORE_ORDER_KEY);
-  } catch {}
-}
-
-function loadCashfreeStoreSdk(): Promise<boolean> {
-  if (typeof window === 'undefined') return Promise.resolve(false);
-  if (window.Cashfree) return Promise.resolve(true);
-  return new Promise((resolve) => {
-    const src = 'https://sdk.cashfree.com/js/v3/cashfree.js';
-    const existing = document.querySelector(`script[src="${src}"]`);
-    if (existing) {
-      existing.addEventListener('load', () => resolve(Boolean(window.Cashfree)));
-      existing.addEventListener('error', () => resolve(false));
-      return;
-    }
-    const script = document.createElement('script');
-    script.src = src;
-    script.async = true;
-    script.onload = () => resolve(Boolean(window.Cashfree));
-    script.onerror = () => resolve(false);
-    document.body.appendChild(script);
-  });
-}
-
 interface StorePaymentBanner {
-  gateway?: 'cashfree' | 'razorpay';
+  gateway?: 'razorpay';
   status: 'successful' | 'pending' | 'failed';
   title: string;
   message: string;
@@ -171,7 +117,6 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
 }) => {
   const { user } = useAuth();
   const catalogRef = useRef<HTMLDivElement | null>(null);
-  const returnVerifyHandledRef = useRef(false);
 
   const [storeSection, setStoreSection] = useState<'catalog' | 'my-purchases' | 'retrieve-order'>(
     initialSection
@@ -183,18 +128,12 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
   const [products, setProducts] = useState<PaidProduct[]>([]);
   const [offers, setOffers] = useState<OfferCoupon[]>([]);
   const [purchases, setPurchases] = useState<PurchaseRecord[]>([]);
-  const [gatewayStatus, setGatewayStatus] = useState<{
-    configured: boolean;
-    env: 'SANDBOX' | 'PRODUCTION';
-    mode: 'sandbox' | 'production';
-  }>({ configured: false, env: 'SANDBOX', mode: 'sandbox' });
   const [razorpayStatus, setRazorpayStatus] = useState<{
     configured: boolean;
     env: 'TEST' | 'LIVE';
     mode: 'sandbox' | 'production';
     keyId?: string;
   }>({ configured: false, env: 'TEST', mode: 'sandbox' });
-  const [checkoutGateway, setCheckoutGateway] = useState<'cashfree' | 'razorpay'>('cashfree');
 
   const [searchQuery, setSearchQuery] = useState('');
   const [activeCategory, setActiveCategory] = useState<string>('All');
@@ -251,23 +190,13 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
     dataService
       .getGatewayStatus()
       .then((s) => {
-        const cf = s.cashfree || s;
-        setGatewayStatus({
-          configured: Boolean(cf.configured),
-          env: cf.env || 'SANDBOX',
-          mode: cf.mode || 'sandbox',
+        const rzp = s.razorpay || s;
+        setRazorpayStatus({
+          configured: Boolean(rzp.configured),
+          env: rzp.env || 'TEST',
+          mode: rzp.mode || 'sandbox',
+          keyId: rzp.keyId,
         });
-        if (s.razorpay) {
-          setRazorpayStatus({
-            configured: Boolean(s.razorpay.configured),
-            env: s.razorpay.env || 'TEST',
-            mode: s.razorpay.mode || 'sandbox',
-            keyId: s.razorpay.keyId,
-          });
-          if (!cf.configured && s.razorpay.configured) {
-            setCheckoutGateway('razorpay');
-          }
-        }
       })
       .catch(() => {});
 
@@ -315,108 +244,6 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
         isDeactivatedOrRemoved: !prod,
       },
     };
-  };
-
-  const runServerPaymentVerification = async (params: {
-    orderId?: string;
-    purchaseId?: string;
-    customerEmail?: string;
-  }) => {
-    const key = params.orderId || params.purchaseId || 'verify';
-    setVerifyingOrderKey(key);
-    try {
-      const pendingRef = readPendingStoreOrder();
-      const resolvedEmail =
-        params.customerEmail ||
-        (pendingRef &&
-        ((params.orderId && pendingRef.orderId === params.orderId) ||
-          (params.purchaseId && pendingRef.purchaseId === params.purchaseId))
-          ? pendingRef.customerEmail
-          : undefined) ||
-        user?.email ||
-        undefined;
-
-      const res = await dataService.verifyCashfreePayment({
-        orderId: params.orderId,
-        purchaseId: params.purchaseId,
-        customerEmail: resolvedEmail,
-      });
-
-      if (
-        res.status === 'successful' &&
-        res.purchase.status === 'successful' &&
-        res.purchase.accessStatus === 'granted'
-      ) {
-        clearPendingStoreOrder();
-        setCheckoutProduct(null);
-
-        let fullPayload: ProtectedPurchaseAccessPayload | null = null;
-        try {
-          fullPayload = await dataService.retrieveStoreOrderAccess({
-            orderId: res.purchase.orderId,
-            customerEmail: res.purchase.userEmail,
-          });
-        } catch {
-          fullPayload = buildVerifiedPayloadFallback(
-            res.purchase,
-            res.googleDriveAccessUrl
-          );
-        }
-
-        setConfirmedAccess(fullPayload);
-        setPaymentBanner({
-          gateway: 'cashfree',
-          status: 'successful',
-          title: 'Payment Verified & Product Unlocked',
-          message: res.message,
-          orderId: res.purchase.orderId,
-          purchaseId: res.purchase.id,
-          customerEmail: res.purchase.userEmail,
-          transactionId: res.purchase.transactionId,
-          amountLabel: formatCurrency(res.purchase.finalAmount, res.purchase.currency),
-        });
-      } else if (res.status === 'pending') {
-        setPaymentBanner({
-          gateway: 'cashfree',
-          status: 'pending',
-          title: 'Payment Confirmation Pending',
-          message:
-            res.message ||
-            'Your payment is still pending with Cashfree. Digital product access remains locked until payment succeeds.',
-          orderId: res.purchase.orderId,
-          purchaseId: res.purchase.id,
-          customerEmail: res.purchase.userEmail,
-          amountLabel: formatCurrency(res.purchase.finalAmount, res.purchase.currency),
-        });
-      } else {
-        setPaymentBanner({
-          gateway: 'cashfree',
-          status: 'failed',
-          title: 'Payment Failed or Cancelled',
-          message:
-            res.message ||
-            'Payment was not completed. Access to this digital product has not been unlocked.',
-          orderId: res.purchase.orderId,
-          purchaseId: res.purchase.id,
-          customerEmail: res.purchase.userEmail,
-          amountLabel: formatCurrency(res.purchase.finalAmount, res.purchase.currency),
-        });
-      }
-    } catch (err: any) {
-      setPaymentBanner({
-        gateway: 'cashfree',
-        status: 'failed',
-        title: 'Unable to Verify Payment Status',
-        message:
-          err?.message ||
-          'Cashfree verification could not complete right now. Please click Re-check Status to try again.',
-        orderId: params.orderId,
-        purchaseId: params.purchaseId,
-        customerEmail: params.customerEmail,
-      });
-    } finally {
-      setVerifyingOrderKey(null);
-    }
   };
 
   const runRazorpayStoreVerification = async (payload: StoredRazorpayVerificationPayload) => {
@@ -507,27 +334,6 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
       setVerifyingOrderKey(null);
     }
   };
-
-  // Handle redirect return from Cashfree checkout (?tab=store&payment_status=verify&order_id=...&purchase_id=...)
-  useEffect(() => {
-    if (returnVerifyHandledRef.current || typeof window === 'undefined') return;
-    const params = new URLSearchParams(window.location.search);
-    const paymentStatus = params.get('payment_status');
-    const orderId = params.get('order_id') || undefined;
-    const purchaseId = params.get('purchase_id') || undefined;
-    if (paymentStatus === 'verify' && (orderId || purchaseId)) {
-      returnVerifyHandledRef.current = true;
-      window.history.replaceState({}, document.title, '/store/purchases');
-      setStoreSection('my-purchases');
-      onSectionRouteChange?.('my-purchases');
-      const pendingRef = readPendingStoreOrder();
-      runServerPaymentVerification({
-        orderId,
-        purchaseId,
-        customerEmail: pendingRef?.customerEmail || user?.email || undefined,
-      });
-    }
-  }, [user?.uid]);
 
   const activeStoreProducts = useMemo(
     () =>
@@ -697,11 +503,6 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
     setCheckoutCouponInput('');
     setCheckoutCouponResult(null);
     setCheckoutError(null);
-    if (!gatewayStatus.configured && razorpayStatus.configured) {
-      setCheckoutGateway('razorpay');
-    } else {
-      setCheckoutGateway('cashfree');
-    }
   };
 
   const handleApplyCheckoutCoupon = async () => {
@@ -720,7 +521,7 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
     e.preventDefault();
     if (!checkoutProduct) return;
 
-    if (checkoutGateway === 'razorpay' && !user) {
+    if (!user) {
       setCheckoutError('Please sign in to your VirIntern account to pay with Razorpay.');
       onOpenAuth('login');
       return;
@@ -745,152 +546,105 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
           ? checkoutCouponResult.offer.couponCode
           : checkoutCouponInput.trim() || undefined;
 
-      if (checkoutGateway === 'razorpay') {
-        const orderRes = await dataService.createRazorpayOrder({
-          productId: checkoutProduct.id,
-          couponCode,
-          userName: cleanName,
-          customerEmail: cleanEmail,
-        });
-
-        const loaded = await loadRazorpaySdk();
-        if (!loaded || !window.Razorpay) {
-          await dataService.recordRazorpayFailure(
-            orderRes.purchaseId,
-            'Razorpay Standard Checkout SDK could not be loaded.',
-            { orderId: orderRes.orderId }
-          );
-          setCheckoutError('Unable to load Razorpay Checkout SDK. Please check your connection and try again.');
-          return;
-        }
-
-        let settled = false;
-        const targetProductName = checkoutProduct.name;
-        const rzp = new window.Razorpay({
-          key: getPublicRazorpayKeyId(orderRes.keyId),
-          amount: orderRes.amount,
-          currency: orderRes.currency || 'INR',
-          name: 'VirIntern Store',
-          description: targetProductName,
-          order_id: orderRes.orderId,
-          prefill: {
-            name: cleanName,
-            email: cleanEmail,
-            contact: checkoutPhone.trim() || undefined,
-          },
-          notes: {
-            purchaseId: orderRes.purchaseId,
-            productId: checkoutProduct.id,
-          },
-          theme: { color: '#0A66C2' },
-          handler: async (response) => {
-            settled = true;
-            await runRazorpayStoreVerification({
-              purchaseId: orderRes.purchaseId,
-              razorpay_order_id: response.razorpay_order_id,
-              razorpay_payment_id: response.razorpay_payment_id,
-              razorpay_signature: response.razorpay_signature,
-              productName: targetProductName,
-              customerEmail: cleanEmail,
-            });
-          },
-          modal: {
-            ondismiss: async () => {
-              if (settled) return;
-              settled = true;
-              await dataService.recordRazorpayFailure(
-                orderRes.purchaseId,
-                'Checkout closed before completing Razorpay payment.',
-                { orderId: orderRes.orderId }
-              );
-              setPaymentBanner({
-                gateway: 'razorpay',
-                status: 'failed',
-                title: 'Payment Cancelled',
-                message:
-                  'Razorpay checkout was dismissed before payment completion. Access remains locked.',
-                orderId: orderRes.orderId,
-                purchaseId: orderRes.purchaseId,
-                customerEmail: cleanEmail,
-                amountLabel: formatCurrency(orderRes.amountInr, orderRes.currency),
-              });
-            },
-          },
-        });
-
-        rzp.on('payment.failed', async (failEvent) => {
-          if (settled) return;
-          settled = true;
-          const reason =
-            failEvent?.error?.description ||
-            failEvent?.error?.reason ||
-            'Razorpay payment was declined or failed.';
-          await dataService.recordRazorpayFailure(orderRes.purchaseId, reason, {
-            orderId: orderRes.orderId,
-          });
-          setCheckoutError(reason);
-          setPaymentBanner({
-            gateway: 'razorpay',
-            status: 'failed',
-            title: 'Razorpay Payment Failed',
-            message: reason,
-            orderId: orderRes.orderId,
-            purchaseId: orderRes.purchaseId,
-            customerEmail: cleanEmail,
-            transactionId: failEvent?.error?.metadata?.payment_id,
-            amountLabel: formatCurrency(orderRes.amountInr, orderRes.currency),
-          });
-        });
-
-        rzp.open();
-        return;
-      }
-
-      const orderRes = await dataService.createPaymentOrder({
+      const orderRes = await dataService.createRazorpayOrder({
         productId: checkoutProduct.id,
         couponCode,
         userName: cleanName,
         customerEmail: cleanEmail,
-        customerPhone: checkoutPhone.trim() || undefined,
-        returnTab: 'store',
       });
 
-      savePendingStoreOrder({
-        purchaseId: orderRes.purchase.id,
-        orderId: orderRes.orderId,
-        customerEmail: cleanEmail,
-        productName: checkoutProduct.name,
-      });
-
-      const loaded = await loadCashfreeStoreSdk();
-      if (!loaded || !window.Cashfree) {
-        await dataService.recordPaymentFailure(
-          orderRes.purchase.id,
-          'Cashfree JS SDK v3 could not be loaded.',
-          { orderId: orderRes.orderId, customerEmail: cleanEmail }
+      const loaded = await loadRazorpaySdk();
+      if (!loaded || !window.Razorpay) {
+        await dataService.recordRazorpayFailure(
+          orderRes.purchaseId,
+          'Razorpay Standard Checkout SDK could not be loaded.',
+          { orderId: orderRes.orderId }
         );
-        setCheckoutError('Unable to load Cashfree Checkout SDK. Please check your connection and try again.');
+        setCheckoutError('Unable to load Razorpay Checkout SDK. Please check your connection and try again.');
         return;
       }
 
-      const cashfree = window.Cashfree({ mode: orderRes.mode || gatewayStatus.mode || 'sandbox' });
-      const result = await cashfree.checkout({
-        paymentSessionId: orderRes.paymentSessionId,
-        redirectTarget: '_modal',
+      let settled = false;
+      const targetProductName = checkoutProduct.name;
+      const rzp = new window.Razorpay({
+        key: getPublicRazorpayKeyId(orderRes.keyId),
+        amount: orderRes.amount,
+        currency: orderRes.currency || 'INR',
+        name: 'VirIntern Store',
+        description: targetProductName,
+        order_id: orderRes.orderId,
+        prefill: {
+          name: cleanName,
+          email: cleanEmail,
+          contact: checkoutPhone.trim() || undefined,
+        },
+        notes: {
+          purchaseId: orderRes.purchaseId,
+          productId: checkoutProduct.id,
+        },
+        theme: { color: '#0A66C2' },
+        handler: async (response) => {
+          settled = true;
+          await runRazorpayStoreVerification({
+            purchaseId: orderRes.purchaseId,
+            razorpay_order_id: response.razorpay_order_id,
+            razorpay_payment_id: response.razorpay_payment_id,
+            razorpay_signature: response.razorpay_signature,
+            productName: targetProductName,
+            customerEmail: cleanEmail,
+          });
+        },
+        modal: {
+          ondismiss: async () => {
+            if (settled) return;
+            settled = true;
+            await dataService.recordRazorpayFailure(
+              orderRes.purchaseId,
+              'Checkout closed before completing Razorpay payment.',
+              { orderId: orderRes.orderId }
+            );
+            setPaymentBanner({
+              gateway: 'razorpay',
+              status: 'failed',
+              title: 'Payment Cancelled',
+              message:
+                'Razorpay checkout was dismissed before payment completion. Access remains locked.',
+              orderId: orderRes.orderId,
+              purchaseId: orderRes.purchaseId,
+              customerEmail: cleanEmail,
+              amountLabel: formatCurrency(orderRes.amountInr, orderRes.currency),
+            });
+          },
+        },
       });
 
-      if (result?.error || !result?.redirect) {
-        await runServerPaymentVerification({
+      rzp.on('payment.failed', async (failEvent) => {
+        if (settled) return;
+        settled = true;
+        const reason =
+          failEvent?.error?.description ||
+          failEvent?.error?.reason ||
+          'Razorpay payment was declined or failed.';
+        await dataService.recordRazorpayFailure(orderRes.purchaseId, reason, {
           orderId: orderRes.orderId,
-          purchaseId: orderRes.purchase.id,
-          customerEmail: cleanEmail,
         });
-      }
+        setCheckoutError(reason);
+        setPaymentBanner({
+          gateway: 'razorpay',
+          status: 'failed',
+          title: 'Razorpay Payment Failed',
+          message: reason,
+          orderId: orderRes.orderId,
+          purchaseId: orderRes.purchaseId,
+          customerEmail: cleanEmail,
+          transactionId: failEvent?.error?.metadata?.payment_id,
+          amountLabel: formatCurrency(orderRes.amountInr, orderRes.currency),
+        });
+      });
+
+      rzp.open();
     } catch (err: any) {
-      setCheckoutError(
-        err?.message ||
-          `Could not initiate ${checkoutGateway === 'razorpay' ? 'Razorpay' : 'Cashfree'} payment order.`
-      );
+      setCheckoutError(err?.message || 'Could not initiate Razorpay payment order.');
     } finally {
       setCheckoutSubmitting(false);
     }
@@ -1154,7 +908,7 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
                 <p className="text-sm sm:text-base text-slate-300 leading-relaxed max-w-xl">
                   Curated digital ebooks, technical interview playbooks, placement blueprints, and
                   hands-on engineering handbooks. Instant Google Drive access unlocked right after
-                  verified Cashfree checkout.
+                  verified Razorpay checkout.
                 </p>
 
                 <div className="flex flex-wrap items-center gap-3 pt-1">
@@ -1252,7 +1006,7 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
                       </div>
                       <p className="text-sm font-bold text-white">VirIntern Official Digital Store</p>
                       <p className="text-xs text-sky-200/80 mt-1 max-w-xs">
-                        Instant Google Drive ebook &amp; interview kit delivery after verified Cashfree checkout.
+                        Instant Google Drive ebook &amp; interview kit delivery after verified Razorpay checkout.
                       </p>
                     </div>
                   }
@@ -1333,7 +1087,7 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
           )}
         </div>
 
-        {/* Cashfree Payment Verification Banner */}
+        {/* Razorpay Payment Verification Banner */}
         {paymentBanner && (
           <div
             className={`p-5 rounded-2xl border space-y-2.5 shadow-2xs ${
@@ -1381,7 +1135,6 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
                   </button>
                 )}
                 {paymentBanner.status !== 'successful' &&
-                  paymentBanner.gateway === 'razorpay' &&
                   paymentBanner.razorpayPayload && (
                     <button
                       type="button"
@@ -1393,27 +1146,6 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
                         className={`w-3.5 h-3.5 ${verifyingOrderKey ? 'animate-spin' : ''}`}
                       />
                       {verifyingOrderKey ? 'Verifying...' : 'Retry Verification'}
-                    </button>
-                  )}
-                {paymentBanner.status !== 'successful' &&
-                  paymentBanner.gateway !== 'razorpay' &&
-                  (paymentBanner.orderId || paymentBanner.purchaseId) && (
-                    <button
-                      type="button"
-                      disabled={Boolean(verifyingOrderKey)}
-                      onClick={() =>
-                        runServerPaymentVerification({
-                          orderId: paymentBanner.orderId,
-                          purchaseId: paymentBanner.purchaseId,
-                          customerEmail: paymentBanner.customerEmail,
-                        })
-                      }
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-current text-xs font-bold cursor-pointer disabled:opacity-50"
-                    >
-                      <RefreshCw
-                        className={`w-3.5 h-3.5 ${verifyingOrderKey ? 'animate-spin' : ''}`}
-                      />
-                      {verifyingOrderKey ? 'Verifying...' : 'Re-verify Payment'}
                     </button>
                   )}
                 <button
@@ -1972,7 +1704,7 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
                   <div className="flex items-start gap-2 text-[11px] text-slate-500 pt-1">
                     <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
                     <span>
-                      Secure Cashfree payment verification. Your Google Drive download link unlocks
+                      Secure Razorpay payment verification. Your Google Drive download link unlocks
                       immediately after successful payment.
                     </span>
                   </div>
@@ -2151,8 +1883,8 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
                     Retrieve Your Digital Product Access
                   </h2>
                   <p className="text-xs text-slate-500 leading-relaxed">
-                    Purchased as a guest or want to reopen your restricted Google Drive link? Enter
-                    your Order ID (Cashfree or Razorpay) and checkout email to verify and access your product.
+                    Purchased earlier or want to reopen your restricted Google Drive link? Enter
+                    your Razorpay Order ID and checkout email to verify and access your product.
                   </p>
                 </div>
                 <button
@@ -2224,7 +1956,7 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
                   </h2>
                   <p className="text-xs text-slate-500 mt-0.5">
                     Protected access to your verified ebooks, interview guides, and career resources —
-                    unlocked only after verified Cashfree or Razorpay payment.
+                    unlocked only after verified Razorpay payment.
                   </p>
                 </div>
                 <button
@@ -2330,12 +2062,8 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
                                 </span>
                               </p>
                               <p className="font-mono text-[10px] truncate">
-                                {pur.paymentGateway === 'razorpay'
-                                  ? 'Razorpay'
-                                  : pur.paymentGateway === 'admin_grant'
-                                  ? 'Admin Grant'
-                                  : 'Cashfree'}{' '}
-                                · Order: {pur.razorpayOrderId || pur.orderId}
+                                {pur.paymentGateway === 'admin_grant' ? 'Admin Grant' : 'Razorpay'}
+                                {' '}· Order: {pur.razorpayOrderId || pur.orderId}
                                 {(pur.razorpayPaymentId || pur.transactionId)
                                   ? ` · Txn: ${pur.razorpayPaymentId || pur.transactionId}`
                                   : ''}
@@ -2386,46 +2114,13 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
                           ) : pur.status === 'pending' ? (
                             (() => {
                               const rzpPending =
-                                pur.paymentGateway === 'razorpay'
-                                  ? readPendingRazorpayVerification(pur.id) ||
-                                    readPendingRazorpayVerification(pur.orderId)
-                                  : null;
-                              if (pur.paymentGateway === 'razorpay') {
-                                return rzpPending ? (
-                                  <button
-                                    type="button"
-                                    disabled={verifyingOrderKey === pur.orderId}
-                                    onClick={() => runRazorpayStoreVerification(rzpPending)}
-                                    className="w-full min-h-[38px] px-3 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold cursor-pointer inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
-                                  >
-                                    <RefreshCw
-                                      className={`w-3.5 h-3.5 shrink-0 ${
-                                        verifyingOrderKey === pur.orderId ? 'animate-spin' : ''
-                                      }`}
-                                    />
-                                    <span>
-                                      {verifyingOrderKey === pur.orderId
-                                        ? 'Verifying Razorpay Payment...'
-                                        : 'Retry Razorpay Verification'}
-                                    </span>
-                                  </button>
-                                ) : (
-                                  <p className="text-[11px] text-amber-800 font-medium">
-                                    Razorpay order initiated — complete payment checkout to verify and unlock access.
-                                  </p>
-                                );
-                              }
-                              return (
+                                readPendingRazorpayVerification(pur.id) ||
+                                readPendingRazorpayVerification(pur.orderId);
+                              return rzpPending ? (
                                 <button
                                   type="button"
                                   disabled={verifyingOrderKey === pur.orderId}
-                                  onClick={() =>
-                                    runServerPaymentVerification({
-                                      orderId: pur.orderId,
-                                      purchaseId: pur.id,
-                                      customerEmail: pur.userEmail,
-                                    })
-                                  }
+                                  onClick={() => runRazorpayStoreVerification(rzpPending)}
                                   className="w-full min-h-[38px] px-3 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold cursor-pointer inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
                                 >
                                   <RefreshCw
@@ -2435,10 +2130,14 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
                                   />
                                   <span>
                                     {verifyingOrderKey === pur.orderId
-                                      ? 'Verifying Payment...'
-                                      : 'Verify Payment Status'}
+                                      ? 'Verifying Razorpay Payment...'
+                                      : 'Retry Razorpay Verification'}
                                   </span>
                                 </button>
+                              ) : (
+                                <p className="text-[11px] text-amber-800 font-medium">
+                                  Razorpay order initiated — complete payment checkout to verify and unlock access.
+                                </p>
                               );
                             })()
                           ) : (
@@ -2488,7 +2187,7 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
       )}
 
       {/* =================================================================== */}
-      {/* DUAL-GATEWAY STORE CHECKOUT MODAL (CASHFREE + RAZORPAY) */}
+      {/* RAZORPAY STORE CHECKOUT MODAL */}
       {/* =================================================================== */}
       {checkoutProduct && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4">
@@ -2496,7 +2195,7 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
             <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between bg-slate-50">
               <div className="min-w-0">
                 <p className="text-[10px] font-bold uppercase tracking-wider text-[#0A66C2]">
-                  {checkoutGateway === 'razorpay' ? 'Razorpay' : 'Cashfree'} Verified Checkout
+                  Razorpay Verified Checkout ({razorpayStatus.env})
                 </p>
                 <h3 className="text-sm font-extrabold text-slate-900 truncate">
                   {checkoutProduct.name}
@@ -2537,58 +2236,7 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
                 </div>
               </div>
 
-              <div>
-                <div className="flex items-center justify-between mb-1.5">
-                  <label className="block text-xs font-bold text-slate-700">
-                    Payment Gateway *
-                  </label>
-                  <span className="text-[10px] font-semibold text-slate-500">
-                    {checkoutGateway === 'razorpay'
-                      ? `Razorpay (${razorpayStatus.env})`
-                      : `Cashfree (${gatewayStatus.env})`}
-                  </span>
-                </div>
-                <div
-                  role="radiogroup"
-                  aria-label="Choose payment gateway"
-                  className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-slate-100 border border-slate-200"
-                >
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={checkoutGateway === 'cashfree'}
-                    onClick={() => {
-                      setCheckoutGateway('cashfree');
-                      setCheckoutError(null);
-                    }}
-                    className={`py-2 px-3 rounded-lg text-xs font-extrabold transition-colors cursor-pointer ${
-                      checkoutGateway === 'cashfree'
-                        ? 'bg-white text-[#0A66C2] shadow-xs border border-slate-200'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    Cashfree
-                  </button>
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={checkoutGateway === 'razorpay'}
-                    onClick={() => {
-                      setCheckoutGateway('razorpay');
-                      setCheckoutError(null);
-                    }}
-                    className={`py-2 px-3 rounded-lg text-xs font-extrabold transition-colors cursor-pointer ${
-                      checkoutGateway === 'razorpay'
-                        ? 'bg-white text-[#0A66C2] shadow-xs border border-slate-200'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    Razorpay
-                  </button>
-                </div>
-              </div>
-
-              {checkoutGateway === 'razorpay' && !user && (
+              {!user && (
                 <div className="p-3 rounded-xl bg-blue-50 border border-blue-200 text-xs text-[#0A66C2] flex items-center justify-between gap-2">
                   <span>Sign in required for Razorpay checkout.</span>
                   <button
@@ -2697,15 +2345,15 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
               >
                 <Lock className="w-4 h-4" />
                 {checkoutSubmitting
-                  ? `Creating ${checkoutGateway === 'razorpay' ? 'Razorpay' : 'Cashfree'} Order...`
-                  : checkoutGateway === 'razorpay' && !user
+                  ? 'Creating Razorpay Order...'
+                  : !user
                   ? 'Sign In to Pay with Razorpay'
                   : `Pay ${formatCurrency(
                       checkoutCouponResult?.valid
                         ? checkoutCouponResult.finalAmount
                         : checkoutProduct.sellingPrice,
                       checkoutProduct.currency
-                    )} with ${checkoutGateway === 'razorpay' ? 'Razorpay' : 'Cashfree'}`}
+                    )} with Razorpay`}
               </button>
             </form>
           </div>

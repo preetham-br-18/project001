@@ -6,12 +6,6 @@ import fs from 'fs';
 import crypto from 'crypto';
 import Razorpay from 'razorpay';
 import {
-  determineCashfreeOrderOutcome,
-  getCashfreeConfig,
-  sanitizeCustomerPhone,
-  verifyCashfreeWebhookSignature,
-} from './src/utils/cashfreeUtils.ts';
-import {
   buildRazorpayReceipt,
   convertInrToPaise,
   determineRazorpayPaymentOutcome,
@@ -80,6 +74,7 @@ import {
   normalizePurchaseFromFirestoreDoc,
 } from './src/utils/firestoreRest.ts';
 import { findStoreProductBySlugOrId } from './src/utils/storeRouting.ts';
+import { createVeieRouter } from './src/veie/router.ts';
 
 const hostHasRazorpayKeyId = Boolean(String(process.env.RAZORPAY_KEY_ID || '').trim());
 const hostHasRazorpayKeySecret = Boolean(String(process.env.RAZORPAY_KEY_SECRET || '').trim());
@@ -736,13 +731,11 @@ interface ServerOfferCoupon {
 interface ServerPurchaseRecord {
   id: string;
   orderId: string;
-  cfOrderId?: string;
-  paymentSessionId?: string;
   razorpayOrderId?: string;
   razorpayPaymentId?: string;
   razorpaySignature?: string;
   transactionId?: string;
-  paymentGateway: 'cashfree' | 'razorpay' | 'admin_grant' | 'none';
+  paymentGateway: 'razorpay' | 'admin_grant' | 'none';
   gatewaySignature?: string;
   userId: string;
   userName: string;
@@ -835,10 +828,6 @@ const offersStore: Map<string, ServerOfferCoupon> = new Map(
 
 const purchasesStore: Map<string, ServerPurchaseRecord> = new Map(
   Object.entries(loadJsonFile<Record<string, ServerPurchaseRecord>>('purchases.json', {}))
-);
-
-const processedCashfreeEventsStore: Set<string> = new Set(
-  loadJsonFile<string[]>('processed_cashfree_events.json', [])
 );
 
 const processedRazorpayEventsStore: Set<string> = new Set(
@@ -5712,7 +5701,7 @@ app.post('/api/certificates', async (req, res) => {
   }
 });
 
-// 16. Dynamic Pricing, Paid Products, Offers & Cashfree Payment Gateway Endpoints
+// 16. Dynamic Pricing, Paid Products, Offers & Razorpay Payment Gateway Endpoints
 function getRequestOrigin(req: express.Request): string {
   const originHeader = String(req.headers.origin || '').trim();
   if (originHeader && /^https?:\/\//i.test(originHeader)) {
@@ -5794,8 +5783,6 @@ function resolvePurchaseDriveTarget(purchase: ServerPurchaseRecord): {
 function finalizeVerifiedPurchase(
   purchase: ServerPurchaseRecord,
   details: {
-    cfOrderId?: string;
-    cfPaymentId?: string;
     razorpayOrderId?: string;
     razorpayPaymentId?: string;
     razorpaySignature?: string;
@@ -5807,8 +5794,6 @@ function finalizeVerifiedPurchase(
   }
 
   const now = new Date().toISOString();
-  if (details.cfOrderId) purchase.cfOrderId = details.cfOrderId;
-  if (details.cfPaymentId) purchase.transactionId = details.cfPaymentId;
   if (details.razorpayOrderId) purchase.razorpayOrderId = details.razorpayOrderId;
   if (details.razorpayPaymentId) {
     purchase.razorpayPaymentId = details.razorpayPaymentId;
@@ -5855,26 +5840,14 @@ function finalizeVerifiedPurchase(
   return true;
 }
 
-function finalizeVerifiedCashfreePurchase(
-  purchase: ServerPurchaseRecord,
-  details: { cfOrderId?: string; cfPaymentId?: string; gatewaySignature?: string }
-): boolean {
-  return finalizeVerifiedPurchase(purchase, details);
-}
-
 app.get('/api/payments/gateway-status', (_req, res) => {
-  const cf = getCashfreeConfig();
   const rzp = getRazorpayConfig();
   return res.json({
-    gateway: 'cashfree',
-    configured: cf.configured,
-    env: cf.env,
-    mode: cf.mode,
-    cashfree: {
-      configured: cf.configured,
-      env: cf.env,
-      mode: cf.mode,
-    },
+    gateway: 'razorpay',
+    configured: rzp.configured,
+    env: rzp.env,
+    mode: rzp.mode,
+    keyId: rzp.configured ? rzp.keyId : undefined,
     razorpay: {
       configured: rzp.configured,
       env: rzp.env,
@@ -6688,533 +6661,8 @@ app.get('/api/purchases', async (req, res) => {
   }
 });
 
-app.post('/api/payments/cashfree/create-order', paymentRateLimiter, async (req, res) => {
-  try {
-    const authUser = await verifyFirebaseAuthRequest(req);
-    const { productId, couponCode, userName, customerEmail, customerPhone, returnTab } = req.body || {};
-    const requestedProductKey = String(productId || '').trim();
-    const fsAuth = await resolveFirestoreRestAuth(req);
-    let product = paidProductsStore.get(requestedProductKey);
-    if (!product && fsAuth && requestedProductKey) {
-      const isAdminCaller = await isServerAuthorizedAdminForRequest(req, authUser);
-      product =
-        (await fetchSingleFirestorePaidProduct(
-          requestedProductKey,
-          fsAuth.token,
-          fsAuth.isServiceAccount || isAdminCaller
-        )) || undefined;
-    }
-    if (!product) {
-      return res.status(404).json({ error: 'Selected paid product was not found.' });
-    }
-    if (fsAuth && couponCode) {
-      await syncOffersFromFirestoreRest(fsAuth.token, fsAuth.isServiceAccount);
-    }
-    if (!isProductActiveForPurchaseServer(product)) {
-      return res.status(400).json({ error: 'This offering is inactive, unpublished, or its promotional window has expired.' });
-    }
-
-    const isStoreOrder = product.catalogScope === 'store' || returnTab === 'store';
-    if (!authUser && !isStoreOrder) {
-      return res.status(401).json({ error: 'Sign in with your verified account to start checkout.' });
-    }
-
-    const requestedEmail = String(customerEmail || authUser?.email || '').trim().toLowerCase();
-    if (!isValidCustomerEmail(requestedEmail)) {
-      return res.status(400).json({
-        error: 'A valid customer email address is required for order confirmation and access retrieval.',
-      });
-    }
-
-    const emailHash = crypto.createHash('sha256').update(requestedEmail).digest('hex').slice(0, 16);
-    const effectiveUid = authUser?.uid || `guest_${emailHash}`;
-    const effectiveName = String(
-      userName || authUser?.displayName || requestedEmail.split('@')[0] || 'VirIntern Customer'
-    )
-      .trim()
-      .slice(0, 100);
-
-    // Prevent duplicate purchase if this user/email already owns active granted access for this product
-    const existingActivePurchase = Array.from(purchasesStore.values()).find(
-      (p) =>
-        p.productId === product.id &&
-        p.status === 'successful' &&
-        p.accessStatus === 'granted' &&
-        (p.userId === effectiveUid || p.userEmail.trim().toLowerCase() === requestedEmail)
-    );
-    if (existingActivePurchase) {
-      return res.status(409).json({
-        error: `Active access for "${product.name}" has already been unlocked for ${requestedEmail}. Use Retrieve Purchase to open it.`,
-        purchase: sanitizePurchaseForClient(existingActivePurchase, true),
-      });
-    }
-
-    const evaluation = evaluateCouponOnServer(product, couponCode);
-    if (couponCode && !evaluation.valid) {
-      return res.status(400).json({ error: evaluation.reason || 'Coupon validation failed.' });
-    }
-
-    const cf = getCashfreeConfig();
-    const now = new Date().toISOString();
-    const purchaseId = `pur_${effectiveUid}_${Date.now()}`;
-    const orderId = `CF_${effectiveUid.replace(/[^a-zA-Z0-9]/g, '').slice(0, 8)}_${Date.now()}`;
-
-    const parsedDrive = product.googleDriveUrl ? parseGoogleDriveProductUrl(product.googleDriveUrl) : null;
-    const resolvedDriveId =
-      (product.googleDriveFileId && isValidGoogleDriveFileId(product.googleDriveFileId)
-        ? product.googleDriveFileId
-        : undefined) || (parsedDrive && parsedDrive.ok ? parsedDrive.fileId : undefined);
-    const resolvedDriveAccessUrl = resolvedDriveId
-      ? buildGoogleDriveAccessUrl(resolvedDriveId, {
-          isFolder: parsedDrive && parsedDrive.ok ? parsedDrive.isFolder : false,
-          originalUrl: product.googleDriveUrl,
-        })
-      : undefined;
-
-    const snapshotFields = {
-      catalogScopeSnapshot: product.catalogScope || ('career_kit' as const),
-      productThumbnailSnapshot: product.thumbnailUrl || undefined,
-      digitalFileIdSnapshot: product.digitalFileId || undefined,
-      digitalFileNameSnapshot: product.digitalFileName || undefined,
-      digitalFormatSnapshot: product.digitalFormat || undefined,
-      googleDriveUrlSnapshot: resolvedDriveAccessUrl,
-      googleDriveFileIdSnapshot: resolvedDriveId,
-    };
-
-    if (!cf.configured) {
-      const pendingRecord: ServerPurchaseRecord = {
-        id: purchaseId,
-        orderId,
-        paymentGateway: 'cashfree',
-        userId: effectiveUid,
-        userName: effectiveName,
-        userEmail: requestedEmail,
-        productId: product.id,
-        productName: product.name,
-        productCategory: product.category,
-        accessDuration: product.accessDuration || 'Lifetime',
-        ...snapshotFields,
-        originalPrice: product.originalPrice,
-        sellingPriceAtPurchase: product.sellingPrice,
-        offerId: evaluation.offer?.id,
-        couponCode: evaluation.offer?.couponCode || (couponCode ? String(couponCode).trim().toUpperCase() : undefined),
-        offerTitle: evaluation.offer?.title,
-        offerDiscount: evaluation.discountAmount,
-        finalAmount: evaluation.finalAmount,
-        currency: 'INR',
-        status: 'pending',
-        accessStatus: 'none',
-        failureReason: 'Cashfree gateway credentials (CASHFREE_APP_ID / CASHFREE_SECRET_KEY / CASHFREE_ENV) are not configured on the server.',
-        createdAt: now,
-        updatedAt: now,
-      };
-      purchasesStore.set(purchaseId, pendingRecord);
-      saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
-      const safePending = sanitizePurchaseForClient(pendingRecord, false);
-      broadcastEvent('purchases_updated', { purchase: safePending });
-      return res.status(503).json({
-        gateway: 'cashfree',
-        gatewayConfigured: false,
-        error: 'Cashfree Payment Gateway is not configured yet. Set CASHFREE_APP_ID, CASHFREE_SECRET_KEY, and CASHFREE_ENV on the server.',
-        purchase: safePending,
-      });
-    }
-
-    if (evaluation.finalAmount < 1) {
-      return res.status(400).json({
-        error: 'Payable total is below gateway minimum (₹1.00). Contact administrator for zero-cost grant.',
-      });
-    }
-
-    const origin = getRequestOrigin(req);
-    const safeReturnTab = isStoreOrder ? 'store' : 'career';
-    const returnUrl = `${origin}/?tab=${safeReturnTab}&payment_status=verify&order_id={order_id}&purchase_id=${encodeURIComponent(purchaseId)}`;
-    const orderMeta: Record<string, string> = {
-      return_url: returnUrl,
-    };
-    if (origin.startsWith('https://')) {
-      orderMeta.notify_url = `${origin}/api/payments/cashfree/webhook`;
-    }
-
-    const cfRes = await fetch(`${cf.baseUrl}/orders`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-version': cf.apiVersion,
-        'x-client-id': cf.appId,
-        'x-client-secret': cf.secretKey,
-      },
-      body: JSON.stringify({
-        order_id: orderId,
-        order_amount: Number(evaluation.finalAmount.toFixed(2)),
-        order_currency: 'INR',
-        customer_details: {
-          customer_id: effectiveUid,
-          customer_name: effectiveName,
-          customer_email: requestedEmail,
-          customer_phone: sanitizeCustomerPhone(customerPhone),
-        },
-        order_meta: orderMeta,
-        order_note: `VirIntern purchase for ${product.name}`.slice(0, 200),
-        order_tags: {
-          purchaseId,
-          productId: product.id,
-          userId: effectiveUid,
-          customerEmail: requestedEmail,
-          couponCode: evaluation.offer?.couponCode || '',
-        },
-      }),
-    });
-
-    const cfBody: any = await cfRes.json().catch(() => ({}));
-    if (!cfRes.ok || !cfBody?.payment_session_id) {
-      const reason = cfBody?.message || cfBody?.error?.message || 'Failed to create Cashfree payment order.';
-      return res.status(502).json({ error: reason, gatewayConfigured: true });
-    }
-
-    const pendingPurchase: ServerPurchaseRecord = {
-      id: purchaseId,
-      orderId: String(cfBody.order_id || orderId),
-      cfOrderId: cfBody.cf_order_id ? String(cfBody.cf_order_id) : undefined,
-      paymentSessionId: String(cfBody.payment_session_id),
-      paymentGateway: 'cashfree',
-      userId: effectiveUid,
-      userName: effectiveName,
-      userEmail: requestedEmail,
-      productId: product.id,
-      productName: product.name,
-      productCategory: product.category,
-      accessDuration: product.accessDuration || 'Lifetime',
-      ...snapshotFields,
-      originalPrice: product.originalPrice,
-      sellingPriceAtPurchase: product.sellingPrice,
-      offerId: evaluation.offer?.id,
-      couponCode: evaluation.offer?.couponCode,
-      offerTitle: evaluation.offer?.title,
-      offerDiscount: evaluation.discountAmount,
-      finalAmount: evaluation.finalAmount,
-      currency: 'INR',
-      status: 'pending',
-      accessStatus: 'none',
-      createdAt: now,
-      updatedAt: now,
-    };
-    purchasesStore.set(purchaseId, pendingPurchase);
-    saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
-    const safePending = sanitizePurchaseForClient(pendingPurchase, false);
-    broadcastEvent('purchases_updated', { purchase: safePending });
-
-    return res.json({
-      success: true,
-      gateway: 'cashfree',
-      gatewayConfigured: true,
-      mode: cf.mode,
-      env: cf.env,
-      orderId: pendingPurchase.orderId,
-      cfOrderId: pendingPurchase.cfOrderId || null,
-      paymentSessionId: pendingPurchase.paymentSessionId,
-      amount: pendingPurchase.finalAmount,
-      currency: pendingPurchase.currency,
-      purchase: safePending,
-    });
-  } catch (err: any) {
-    return res.status(500).json({ error: err.message || 'Unable to initiate Cashfree payment order' });
-  }
-});
-
-app.post('/api/payments/cashfree/verify', paymentRateLimiter, async (req, res) => {
-  try {
-    const authUser = await verifyFirebaseAuthRequest(req);
-    const { purchaseId, orderId, customerEmail } = req.body || {};
-    const cleanEmail = String(customerEmail || '').trim().toLowerCase();
-
-    const isAdminCaller = await isServerAuthorizedAdminForRequest(req, authUser);
-    let purchase = purchaseId ? purchasesStore.get(String(purchaseId)) : undefined;
-    if (!purchase && orderId) {
-      purchase = Array.from(purchasesStore.values()).find((p) => p.orderId === String(orderId));
-    }
-    if (!purchase) {
-      const fsAuth = await resolveFirestoreRestAuth(req);
-      if (fsAuth) {
-        purchase =
-          (await fetchFirestorePurchaseToStore(
-            { purchaseId: purchaseId ? String(purchaseId) : undefined, orderId: orderId ? String(orderId) : undefined },
-            fsAuth.token,
-            fsAuth.isServiceAccount || isAdminCaller
-          )) || undefined;
-      }
-    }
-
-    if (!purchase) {
-      return res.status(404).json({ error: 'Matching purchase order not found.' });
-    }
-    const matchesAuthOwner = Boolean(
-      authUser &&
-        (purchase.userId === authUser.uid ||
-          (authUser.email && purchase.userEmail.trim().toLowerCase() === authUser.email.trim().toLowerCase()))
-    );
-    const matchesGuestVerifyToken = Boolean(
-      purchase.userId.startsWith('guest_') &&
-        ((orderId && purchase.orderId === String(orderId) && purchaseId && purchase.id === String(purchaseId)) ||
-          (orderId && purchase.orderId === String(orderId) && cleanEmail && purchase.userEmail.trim().toLowerCase() === cleanEmail))
-    );
-
-    if (!isAdminCaller && !matchesAuthOwner && !matchesGuestVerifyToken) {
-      return res.status(authUser ? 403 : 401).json({
-        error: 'Authentication or matching order reference and checkout email is required to verify payment.',
-      });
-    }
-
-    // Idempotent shortcut if already verified via webhook or earlier check
-    if (purchase.status === 'successful' && purchase.accessStatus === 'granted') {
-      const accessPayload = buildPurchaseAccessResponse(purchase);
-      return res.json({
-        success: true,
-        alreadyVerified: true,
-        status: 'successful',
-        message: 'Payment already verified and digital access unlocked.',
-        purchase: accessPayload.purchase,
-        googleDriveAccessUrl: accessPayload.googleDriveAccessUrl,
-      });
-    }
-
-    const cf = getCashfreeConfig();
-    if (!cf.configured) {
-      return res.status(503).json({
-        error: 'Cashfree gateway credentials are not configured on the server.',
-      });
-    }
-
-    const cfHeaders = {
-      'Content-Type': 'application/json',
-      'x-api-version': cf.apiVersion,
-      'x-client-id': cf.appId,
-      'x-client-secret': cf.secretKey,
-    };
-
-    const [orderRes, paymentsRes] = await Promise.all([
-      fetch(`${cf.baseUrl}/orders/${encodeURIComponent(purchase.orderId)}`, { headers: cfHeaders }),
-      fetch(`${cf.baseUrl}/orders/${encodeURIComponent(purchase.orderId)}/payments`, { headers: cfHeaders }),
-    ]);
-
-    const orderJson: any = await orderRes.json().catch(() => ({}));
-    const paymentsJson: any = await paymentsRes.json().catch(() => []);
-    if (!orderRes.ok) {
-      return res.status(502).json({
-        error: orderJson?.message || 'Could not retrieve order status from Cashfree.',
-      });
-    }
-
-    const outcome = determineCashfreeOrderOutcome(orderJson, paymentsJson, purchase.finalAmount);
-
-    if (outcome.outcome === 'paid') {
-      const newlyFinalized = finalizeVerifiedCashfreePurchase(purchase, {
-        cfOrderId: outcome.cfOrderId,
-        cfPaymentId: outcome.cfPaymentId,
-      });
-      const accessPayload = buildPurchaseAccessResponse(purchase);
-      return res.json({
-        success: true,
-        alreadyVerified: !newlyFinalized,
-        status: 'successful',
-        message: `Cashfree payment verified for "${purchase.productName}". Access unlocked!`,
-        purchase: accessPayload.purchase,
-        googleDriveAccessUrl: accessPayload.googleDriveAccessUrl,
-      });
-    }
-
-    if (outcome.outcome === 'failed') {
-      purchase.status = 'failed';
-      purchase.accessStatus = 'none';
-      if (outcome.cfOrderId) purchase.cfOrderId = outcome.cfOrderId;
-      if (outcome.cfPaymentId) purchase.transactionId = outcome.cfPaymentId;
-      purchase.failureReason = outcome.reason || 'Cashfree payment failed or was cancelled.';
-      purchase.updatedAt = new Date().toISOString();
-      purchasesStore.set(purchase.id, purchase);
-      saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
-      const safeFailed = sanitizePurchaseForClient(purchase, false);
-      broadcastEvent('purchases_updated', { purchase: safeFailed });
-      return res.json({
-        success: false,
-        status: 'failed',
-        message: purchase.failureReason,
-        purchase: safeFailed,
-      });
-    }
-
-    if (outcome.cfOrderId && outcome.cfOrderId !== purchase.cfOrderId) {
-      purchase.cfOrderId = outcome.cfOrderId;
-      purchase.updatedAt = new Date().toISOString();
-      purchasesStore.set(purchase.id, purchase);
-      saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
-    }
-
-    return res.json({
-      success: false,
-      status: 'pending',
-      message: outcome.reason || 'Payment is still pending confirmation from Cashfree.',
-      purchase: sanitizePurchaseForClient(purchase, false),
-    });
-  } catch (err: any) {
-    return res.status(500).json({ error: err.message || 'Cashfree payment verification failed' });
-  }
-});
-
-app.post('/api/payments/cashfree/fail', paymentRateLimiter, async (req, res) => {
-  try {
-    const authUser = await verifyFirebaseAuthRequest(req);
-    const { purchaseId, orderId, customerEmail, failureReason } = req.body || {};
-    const cleanEmail = String(customerEmail || '').trim().toLowerCase();
-
-    let purchase = purchaseId ? purchasesStore.get(String(purchaseId)) : undefined;
-    if (!purchase && orderId) {
-      purchase = Array.from(purchasesStore.values()).find((p) => p.orderId === String(orderId));
-    }
-    if (!purchase) {
-      return res.status(404).json({ error: 'Purchase not found.' });
-    }
-
-    const matchesOwner = Boolean(authUser && purchase.userId === authUser.uid);
-    const matchesGuest = Boolean(
-      purchase.userId.startsWith('guest_') &&
-        ((purchaseId && purchase.id === String(purchaseId)) ||
-          (orderId && cleanEmail && purchase.orderId === String(orderId) && purchase.userEmail.trim().toLowerCase() === cleanEmail))
-    );
-    if (!matchesOwner && !matchesGuest) {
-      return res.status(authUser ? 403 : 401).json({ error: 'Unauthorized order update.' });
-    }
-
-    if (purchase.status === 'pending') {
-      purchase.status = 'failed';
-      purchase.accessStatus = 'none';
-      purchase.failureReason = String(failureReason || 'Checkout closed or declined at Cashfree.');
-      purchase.updatedAt = new Date().toISOString();
-      purchasesStore.set(purchase.id, purchase);
-      saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
-      broadcastEvent('purchases_updated', { purchase: sanitizePurchaseForClient(purchase, false) });
-    }
-    return res.json({ success: true, purchase: sanitizePurchaseForClient(purchase, false) });
-  } catch (err: any) {
-    return res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/api/payments/cashfree/webhook', webhookRateLimiter, async (req, res) => {
-  try {
-    const cf = getCashfreeConfig();
-    const timestamp = String(req.headers['x-webhook-timestamp'] || '');
-    const signature = String(req.headers['x-webhook-signature'] || '');
-    const rawBody = String((req as any).rawBody || '');
-
-    if (!cf.secretKey || !timestamp || !signature || !rawBody) {
-      return res.status(401).json({ error: 'Cashfree webhook credentials or signature headers missing.' });
-    }
-
-    if (!verifyCashfreeWebhookSignature(timestamp, rawBody, signature, cf.secretKey)) {
-      return res.status(401).json({ error: 'Invalid Cashfree webhook signature.' });
-    }
-
-    const eventType = String(req.body?.type || '').toUpperCase();
-    const orderObj = req.body?.data?.order || {};
-    const paymentObj = req.body?.data?.payment || {};
-    const refundObj = req.body?.data?.refund || {};
-
-    const orderId = String(orderObj.order_id || '');
-    const cfOrderId = orderObj.cf_order_id ? String(orderObj.cf_order_id) : undefined;
-    const cfPaymentId = paymentObj.cf_payment_id ? String(paymentObj.cf_payment_id) : undefined;
-    const refundId = refundObj.cf_refund_id ? String(refundObj.cf_refund_id) : undefined;
-
-    const idempotencyKey = `${eventType}:${orderId}:${cfPaymentId || refundId || timestamp}`;
-    if (processedCashfreeEventsStore.has(idempotencyKey)) {
-      return res.json({ received: true, duplicate: true });
-    }
-
-    if (orderId) {
-      const target = Array.from(purchasesStore.values()).find((p) => p.orderId === orderId);
-      if (target) {
-        const now = new Date().toISOString();
-        if (
-          eventType === 'PAYMENT_SUCCESS_WEBHOOK' ||
-          String(paymentObj.payment_status || '').toUpperCase() === 'SUCCESS'
-        ) {
-          const paidAmt = Number(orderObj.order_amount ?? paymentObj.payment_amount ?? target.finalAmount);
-          if (Math.abs(paidAmt - target.finalAmount) <= 0.01) {
-            finalizeVerifiedCashfreePurchase(target, {
-              cfOrderId,
-              cfPaymentId,
-              gatewaySignature: signature,
-            });
-          } else {
-            target.status = 'failed';
-            target.accessStatus = 'none';
-            target.failureReason = `Webhook amount mismatch (${paidAmt} vs ${target.finalAmount}).`;
-            target.updatedAt = now;
-            purchasesStore.set(target.id, target);
-            saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
-            broadcastEvent('purchases_updated', { purchase: sanitizePurchaseForClient(target, false) });
-          }
-        } else if (
-          eventType === 'PAYMENT_FAILED_WEBHOOK' ||
-          eventType === 'PAYMENT_USER_DROPPED_WEBHOOK'
-        ) {
-          if (target.status === 'pending') {
-            target.status = 'failed';
-            target.accessStatus = 'none';
-            if (cfOrderId) target.cfOrderId = cfOrderId;
-            if (cfPaymentId) target.transactionId = cfPaymentId;
-            target.failureReason =
-              paymentObj.payment_message ||
-              (eventType === 'PAYMENT_USER_DROPPED_WEBHOOK'
-                ? 'Customer closed or dropped Cashfree payment session.'
-                : 'Cashfree payment failed.');
-            target.updatedAt = now;
-            purchasesStore.set(target.id, target);
-            saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
-            broadcastEvent('purchases_updated', { purchase: sanitizePurchaseForClient(target, false) });
-          }
-        } else if (
-          eventType === 'REFUND_STATUS_WEBHOOK' &&
-          String(refundObj.refund_status || '').toUpperCase() === 'SUCCESS'
-        ) {
-          target.status = 'refunded';
-          target.accessStatus = 'revoked';
-          target.revokedReason = refundObj.refund_note || 'Refund processed by Cashfree';
-          target.updatedAt = now;
-          purchasesStore.set(target.id, target);
-          saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
-
-          const stillHasActive = Array.from(purchasesStore.values()).some(
-            (p) => p.userId === target.userId && p.status === 'successful' && p.accessStatus === 'granted'
-          );
-          const u = usersStore.get(target.userId);
-          if (u) {
-            u.hasPaidPackage = stillHasActive;
-            u.updatedAt = now;
-            usersStore.set(target.userId, u);
-            saveJsonFile('users.json', Object.fromEntries(usersStore));
-            broadcastEvent('user_updated', u);
-          }
-          broadcastEvent('purchases_updated', { purchase: sanitizePurchaseForClient(target, false) });
-        }
-      }
-    }
-
-    processedCashfreeEventsStore.add(idempotencyKey);
-    const trimmedEvents = Array.from(processedCashfreeEventsStore).slice(-2000);
-    if (trimmedEvents.length !== processedCashfreeEventsStore.size) {
-      processedCashfreeEventsStore.clear();
-      trimmedEvents.forEach((k) => processedCashfreeEventsStore.add(k));
-    }
-    saveJsonFile('processed_cashfree_events.json', trimmedEvents);
-
-    return res.json({ received: true });
-  } catch (err: any) {
-    return res.status(500).json({ error: err.message });
-  }
-});
-
 // =========================================================================
-// RAZORPAY STANDARD CHECKOUT ENDPOINTS (INDEPENDENT OF CASHFREE)
+// RAZORPAY STANDARD CHECKOUT ENDPOINTS
 // =========================================================================
 app.post('/api/razorpay/create-order', paymentRateLimiter, async (req, res) => {
   try {
@@ -8094,6 +7542,13 @@ app.post('/api/admin/purchases/grant-direct', async (req, res) => {
     return res.status(500).json({ error: err.message });
   }
 });
+
+// VirIntern Evidence Integrity Engine (VEIE) R&D Subsystem Router
+const veieInstance = createVeieRouter({
+  requireAuth,
+  requireAdmin,
+});
+app.use('/api/veie', veieInstance.router);
 
 // Healthcheck endpoint for fast startup probes
 app.get('/api/health', (_req, res) => {

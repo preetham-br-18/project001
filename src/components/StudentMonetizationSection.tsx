@@ -38,43 +38,8 @@ import {
   StoredRazorpayVerificationPayload,
 } from '../utils/razorpayClient';
 
-declare global {
-  interface Window {
-    Cashfree?: (config: { mode: 'sandbox' | 'production' }) => {
-      checkout: (options: {
-        paymentSessionId: string;
-        redirectTarget?: '_self' | '_blank' | '_top' | '_modal';
-      }) => Promise<{
-        error?: { message?: string };
-        redirect?: boolean;
-        paymentDetails?: { paymentMessage?: string };
-      }>;
-    };
-  }
-}
-
-function loadCashfreeSdk(): Promise<boolean> {
-  if (typeof window === 'undefined') return Promise.resolve(false);
-  if (window.Cashfree) return Promise.resolve(true);
-  return new Promise((resolve) => {
-    const src = 'https://sdk.cashfree.com/js/v3/cashfree.js';
-    const existing = document.querySelector(`script[src="${src}"]`);
-    if (existing) {
-      existing.addEventListener('load', () => resolve(Boolean(window.Cashfree)));
-      existing.addEventListener('error', () => resolve(false));
-      return;
-    }
-    const script = document.createElement('script');
-    script.src = src;
-    script.async = true;
-    script.onload = () => resolve(Boolean(window.Cashfree));
-    script.onerror = () => resolve(false);
-    document.body.appendChild(script);
-  });
-}
-
 interface PaymentResultBanner {
-  gateway?: 'cashfree' | 'razorpay';
+  gateway?: 'razorpay';
   status: 'successful' | 'pending' | 'failed';
   title: string;
   message: string;
@@ -90,18 +55,12 @@ export const StudentMonetizationSection: React.FC = () => {
   const [products, setProducts] = useState<PaidProduct[]>([]);
   const [offers, setOffers] = useState<OfferCoupon[]>([]);
   const [purchases, setPurchases] = useState<PurchaseRecord[]>([]);
-  const [gatewayStatus, setGatewayStatus] = useState<{
-    configured: boolean;
-    env: 'SANDBOX' | 'PRODUCTION';
-    mode: 'sandbox' | 'production';
-  }>({ configured: false, env: 'SANDBOX', mode: 'sandbox' });
   const [razorpayStatus, setRazorpayStatus] = useState<{
     configured: boolean;
     env: 'TEST' | 'LIVE';
     mode: 'sandbox' | 'production';
     keyId?: string;
   }>({ configured: false, env: 'TEST', mode: 'sandbox' });
-  const [selectedGateway, setSelectedGateway] = useState<'cashfree' | 'razorpay'>('cashfree');
   const [pendingRzpVerify, setPendingRzpVerify] =
     useState<StoredRazorpayVerificationPayload | null>(() => readPendingRazorpayVerification());
 
@@ -116,62 +75,6 @@ export const StudentMonetizationSection: React.FC = () => {
     type: 'success' | 'error' | 'info';
     text: string;
   } | null>(null);
-  const returnHandledRef = useRef(false);
-
-  const runServerPaymentVerification = async (params: {
-    orderId?: string;
-    purchaseId?: string;
-  }) => {
-    const key = params.orderId || params.purchaseId || 'verify';
-    setVerifyingOrderId(key);
-    try {
-      const res = await dataService.verifyCashfreePayment(params);
-      if (res.status === 'successful') {
-        await refreshUser();
-        setPaymentResult({
-          gateway: 'cashfree',
-          status: 'successful',
-          title: 'Payment Verified & Access Unlocked',
-          message: res.message,
-          orderId: res.purchase.orderId,
-          purchaseId: res.purchase.id,
-          transactionId: res.purchase.transactionId,
-          amountLabel: formatCurrency(res.purchase.finalAmount, res.purchase.currency),
-        });
-      } else if (res.status === 'pending') {
-        setPaymentResult({
-          gateway: 'cashfree',
-          status: 'pending',
-          title: 'Payment Verification Pending',
-          message: res.message,
-          orderId: res.purchase.orderId,
-          purchaseId: res.purchase.id,
-          amountLabel: formatCurrency(res.purchase.finalAmount, res.purchase.currency),
-        });
-      } else {
-        setPaymentResult({
-          gateway: 'cashfree',
-          status: 'failed',
-          title: 'Payment Failed or Cancelled',
-          message: res.message,
-          orderId: res.purchase.orderId,
-          purchaseId: res.purchase.id,
-          amountLabel: formatCurrency(res.purchase.finalAmount, res.purchase.currency),
-        });
-      }
-    } catch (err: any) {
-      setPaymentResult({
-        gateway: 'cashfree',
-        status: 'failed',
-        title: 'Unable to Verify Payment',
-        message: err?.message || 'Cashfree verification failed. Click Retry Verification if payment succeeded.',
-        orderId: params.orderId,
-        purchaseId: params.purchaseId,
-      });
-    } finally {
-      setVerifyingOrderId(null);
-    }
-  };
 
   const runRazorpayVerification = async (payload: StoredRazorpayVerificationPayload) => {
     const key = payload.razorpay_order_id || payload.purchaseId || 'rzp_verify';
@@ -249,23 +152,13 @@ export const StudentMonetizationSection: React.FC = () => {
     dataService
       .getGatewayStatus()
       .then((s) => {
-        const cf = s.cashfree || s;
-        setGatewayStatus({
-          configured: Boolean(cf.configured),
-          env: cf.env || 'SANDBOX',
-          mode: cf.mode || 'sandbox',
+        const rzp = s.razorpay || s;
+        setRazorpayStatus({
+          configured: Boolean(rzp.configured),
+          env: rzp.env || 'TEST',
+          mode: rzp.mode || 'sandbox',
+          keyId: rzp.keyId,
         });
-        if (s.razorpay) {
-          setRazorpayStatus({
-            configured: Boolean(s.razorpay.configured),
-            env: s.razorpay.env || 'TEST',
-            mode: s.razorpay.mode || 'sandbox',
-            keyId: s.razorpay.keyId,
-          });
-          if (!cf.configured && s.razorpay.configured) {
-            setSelectedGateway('razorpay');
-          }
-        }
       })
       .catch(() => {});
 
@@ -279,23 +172,6 @@ export const StudentMonetizationSection: React.FC = () => {
       unsubOffers();
       if (unsubPurchases) unsubPurchases();
     };
-  }, [user?.uid]);
-
-  // Handle redirect return from Cashfree checkout (?payment_status=verify&order_id=...&purchase_id=...)
-  useEffect(() => {
-    if (!user?.uid || returnHandledRef.current || typeof window === 'undefined') return;
-    const params = new URLSearchParams(window.location.search);
-    const orderId = params.get('order_id') || undefined;
-    const purchaseId = params.get('purchase_id') || undefined;
-    const paymentStatus = params.get('payment_status');
-
-    if (paymentStatus === 'verify' && (orderId || purchaseId)) {
-      returnHandledRef.current = true;
-      // Clean sensitive/transient params without trusting query values
-      const cleanUrl = window.location.pathname;
-      window.history.replaceState({}, document.title, cleanUrl);
-      runServerPaymentVerification({ orderId, purchaseId });
-    }
   }, [user?.uid]);
 
   const activeProducts = useMemo(
@@ -336,53 +212,6 @@ export const StudentMonetizationSection: React.FC = () => {
     }
     const res = await dataService.validateCoupon(product, code);
     setCouponResults((prev) => ({ ...prev, [product.id]: res }));
-  };
-
-  const handleCashfreePurchase = async (product: PaidProduct, couponCode?: string) => {
-    if (!user) return;
-    const orderRes = await dataService.createPaymentOrder({
-      productId: product.id,
-      couponCode: couponCode || undefined,
-      userName: user.name,
-      customerPhone: customerPhone.trim() || undefined,
-    });
-
-    const loaded = await loadCashfreeSdk();
-    if (!loaded || !window.Cashfree) {
-      await dataService.recordPaymentFailure(
-        orderRes.purchase.id,
-        'Cashfree JS SDK v3 could not be loaded.'
-      );
-      setStatusNotice({
-        type: 'error',
-        text: 'Unable to load Cashfree Checkout SDK. Please check your network and retry.',
-      });
-      return;
-    }
-
-    const cashfree = window.Cashfree({ mode: orderRes.mode || gatewayStatus.mode || 'sandbox' });
-    const result = await cashfree.checkout({
-      paymentSessionId: orderRes.paymentSessionId,
-      redirectTarget: '_modal',
-    });
-
-    if (result?.error) {
-      await runServerPaymentVerification({
-        orderId: orderRes.orderId,
-        purchaseId: orderRes.purchase.id,
-      });
-    } else if (result?.redirect) {
-      setStatusNotice({
-        type: 'info',
-        text: 'Redirecting to Cashfree secure checkout...',
-      });
-    } else {
-      // Modal closed or payment finished — verify strictly on backend with Cashfree Order/Payments API
-      await runServerPaymentVerification({
-        orderId: orderRes.orderId,
-        purchaseId: orderRes.purchase.id,
-      });
-    }
   };
 
   const handleRazorpayPurchase = async (product: PaidProduct, couponCode?: string) => {
@@ -497,17 +326,11 @@ export const StudentMonetizationSection: React.FC = () => {
           ? applied.offer.couponCode
           : couponInputs[product.id]?.trim();
 
-      if (selectedGateway === 'razorpay') {
-        await handleRazorpayPurchase(product, couponCode);
-      } else {
-        await handleCashfreePurchase(product, couponCode);
-      }
+      await handleRazorpayPurchase(product, couponCode);
     } catch (err: any) {
       setStatusNotice({
         type: 'error',
-        text:
-          err?.message ||
-          `Unable to start ${selectedGateway === 'razorpay' ? 'Razorpay' : 'Cashfree'} checkout right now.`,
+        text: err?.message || 'Unable to start Razorpay checkout right now.',
       });
     } finally {
       setCheckingOutId(null);
@@ -548,7 +371,6 @@ export const StudentMonetizationSection: React.FC = () => {
 
             <div className="flex items-center gap-2">
               {paymentResult.status !== 'successful' &&
-                paymentResult.gateway === 'razorpay' &&
                 paymentResult.razorpayPayload && (
                   <button
                     type="button"
@@ -558,24 +380,6 @@ export const StudentMonetizationSection: React.FC = () => {
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${verifyingOrderId ? 'animate-spin' : ''}`} />
                     {verifyingOrderId ? 'Verifying...' : 'Retry Verification'}
-                  </button>
-                )}
-              {paymentResult.status !== 'successful' &&
-                paymentResult.gateway !== 'razorpay' &&
-                (paymentResult.orderId || paymentResult.purchaseId) && (
-                  <button
-                    type="button"
-                    disabled={Boolean(verifyingOrderId)}
-                    onClick={() =>
-                      runServerPaymentVerification({
-                        orderId: paymentResult.orderId,
-                        purchaseId: paymentResult.purchaseId,
-                      })
-                    }
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-current text-xs font-semibold cursor-pointer disabled:opacity-50"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${verifyingOrderId ? 'animate-spin' : ''}`} />
-                    {verifyingOrderId ? 'Verifying...' : 'Re-check Status'}
                   </button>
                 )}
               <button
@@ -645,7 +449,7 @@ export const StudentMonetizationSection: React.FC = () => {
               Paid Career Packages & Premium Offerings
             </h2>
             <p className="text-xs text-slate-600 mt-0.5">
-              Secured by Cashfree ({gatewayStatus.env}) &amp; Razorpay ({razorpayStatus.env}) — instant access unlocked after server verification
+              Secured by Razorpay ({razorpayStatus.env}) — instant access unlocked after server verification
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2.5">
@@ -656,7 +460,7 @@ export const StudentMonetizationSection: React.FC = () => {
               placeholder="Phone for checkout (optional, 10 digits)"
               className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-xs text-slate-900 w-56 focus:outline-none focus:border-[#0A66C2]"
             />
-            {!gatewayStatus.configured && !razorpayStatus.configured && (
+            {!razorpayStatus.configured && (
               <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-3 py-1.5 rounded-lg">
                 <Lock className="w-3.5 h-3.5" />
                 Gateway keys pending (Admin grants supported)
@@ -839,85 +643,23 @@ export const StudentMonetizationSection: React.FC = () => {
                         {pStatus.state === 'pending' && pStatus.record && (
                           <div className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-[11px] font-semibold text-amber-800">
                             <span>
-                              Order {pStatus.record.orderId} is pending{' '}
-                              {pStatus.record.paymentGateway === 'razorpay' ? 'Razorpay' : 'Cashfree'}{' '}
-                              confirmation.
+                              Order {pStatus.record.orderId} is pending Razorpay confirmation.
                             </span>
-                            {pStatus.record.paymentGateway === 'razorpay' ? (
-                              pendingRzpVerify &&
-                              (pendingRzpVerify.purchaseId === pStatus.record.id ||
-                                pendingRzpVerify.razorpay_order_id === pStatus.record.orderId) ? (
-                                <button
-                                  type="button"
-                                  disabled={verifyingOrderId === pStatus.record.orderId}
-                                  onClick={() => runRazorpayVerification(pendingRzpVerify)}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-white border border-amber-300 text-amber-900 cursor-pointer"
-                                >
-                                  <RefreshCw className="w-3 h-3" />
-                                  Retry Verify
-                                </button>
-                              ) : null
-                            ) : (
+                            {pendingRzpVerify &&
+                            (pendingRzpVerify.purchaseId === pStatus.record.id ||
+                              pendingRzpVerify.razorpay_order_id === pStatus.record.orderId) ? (
                               <button
                                 type="button"
                                 disabled={verifyingOrderId === pStatus.record.orderId}
-                                onClick={() =>
-                                  runServerPaymentVerification({
-                                    orderId: pStatus.record!.orderId,
-                                    purchaseId: pStatus.record!.id,
-                                  })
-                                }
+                                onClick={() => runRazorpayVerification(pendingRzpVerify)}
                                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-white border border-amber-300 text-amber-900 cursor-pointer"
                               >
                                 <RefreshCw className="w-3 h-3" />
-                                Verify
+                                Retry Verify
                               </button>
-                            )}
+                            ) : null}
                           </div>
                         )}
-
-                        <div className="space-y-1.5">
-                          <div className="flex items-center justify-between text-[11px] font-semibold text-slate-600">
-                            <span>Payment Gateway</span>
-                            <span>
-                              {selectedGateway === 'razorpay'
-                                ? `Razorpay (${razorpayStatus.env})`
-                                : `Cashfree (${gatewayStatus.env})`}
-                            </span>
-                          </div>
-                          <div
-                            role="radiogroup"
-                            aria-label="Select payment gateway"
-                            className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-100 border border-slate-200"
-                          >
-                            <button
-                              type="button"
-                              role="radio"
-                              aria-checked={selectedGateway === 'cashfree'}
-                              onClick={() => setSelectedGateway('cashfree')}
-                              className={`py-1.5 px-3 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
-                                selectedGateway === 'cashfree'
-                                  ? 'bg-white text-[#0A66C2] shadow-xs border border-slate-200'
-                                  : 'text-slate-600 hover:text-slate-900'
-                              }`}
-                            >
-                              Cashfree
-                            </button>
-                            <button
-                              type="button"
-                              role="radio"
-                              aria-checked={selectedGateway === 'razorpay'}
-                              onClick={() => setSelectedGateway('razorpay')}
-                              className={`py-1.5 px-3 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
-                                selectedGateway === 'razorpay'
-                                  ? 'bg-white text-[#0A66C2] shadow-xs border border-slate-200'
-                                  : 'text-slate-600 hover:text-slate-900'
-                              }`}
-                            >
-                              Razorpay
-                            </button>
-                          </div>
-                        </div>
 
                         <button
                           type="button"
@@ -927,8 +669,8 @@ export const StudentMonetizationSection: React.FC = () => {
                         >
                           <CreditCard className="w-4 h-4" />
                           {checkingOutId === product.id
-                            ? `Opening ${selectedGateway === 'razorpay' ? 'Razorpay' : 'Cashfree'} Checkout...`
-                            : `Pay with ${selectedGateway === 'razorpay' ? 'Razorpay' : 'Cashfree'} (${formatCurrency(
+                            ? 'Opening Razorpay Checkout...'
+                            : `Pay with Razorpay (${formatCurrency(
                                 finalPayable,
                                 product.currency
                               )})`}
@@ -987,11 +729,7 @@ export const StudentMonetizationSection: React.FC = () => {
                       </td>
                       <td className="py-2.5 px-3 font-mono text-[11px] text-[#666666]">
                         <div className="font-sans text-[10px] font-bold uppercase text-slate-500">
-                          {pur.paymentGateway === 'razorpay'
-                            ? 'Razorpay'
-                            : pur.paymentGateway === 'admin_grant'
-                            ? 'Admin Grant'
-                            : 'Cashfree'}
+                          {pur.paymentGateway === 'admin_grant' ? 'Admin Grant' : 'Razorpay'}
                         </div>
                         <div>{pur.razorpayOrderId || pur.orderId}</div>
                         {(pur.razorpayPaymentId || pur.transactionId) && (
@@ -1011,21 +749,6 @@ export const StudentMonetizationSection: React.FC = () => {
                           >
                             {pur.accessStatus === 'revoked' ? 'revoked' : pur.status}
                           </span>
-                          {pur.status === 'pending' && pur.paymentGateway === 'cashfree' && (
-                            <button
-                              type="button"
-                              disabled={verifyingOrderId === pur.orderId}
-                              onClick={() =>
-                                runServerPaymentVerification({
-                                  orderId: pur.orderId,
-                                  purchaseId: pur.id,
-                                })
-                              }
-                              className="text-[11px] font-semibold text-[#0A66C2] hover:underline cursor-pointer"
-                            >
-                              Verify
-                            </button>
-                          )}
                           {pur.status === 'pending' &&
                             pur.paymentGateway === 'razorpay' &&
                             retryRzp && (

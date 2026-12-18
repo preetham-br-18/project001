@@ -10,11 +10,10 @@ import {
   maskRazorpayKeyId,
   verifyRazorpayPaymentSignature,
 } from './razorpayUtils.ts';
-import { getCashfreeConfig } from './cashfreeUtils.ts';
 import { normalizePurchaseFromFirestoreDoc } from './firestoreRest.ts';
 
 describe('Razorpay Utility & Verification Security', () => {
-  it('parses RAZORPAY_* environment variables safely without affecting Cashfree config', () => {
+  it('parses RAZORPAY_* environment variables safely across TEST and LIVE modes', () => {
     const testCfg = getRazorpayConfig({
       RAZORPAY_KEY_ID: 'rzp_test_ABC123',
       RAZORPAY_KEY_SECRET: 'super_secret_key',
@@ -68,17 +67,6 @@ describe('Razorpay Utility & Verification Security', () => {
       RAZORPAY_KEY_ID: 'rzp_test_only',
     });
     assert.equal(missingCfg.configured, false);
-
-    // Confirm Cashfree config remains completely independent
-    const cfCfg = getCashfreeConfig({
-      CASHFREE_APP_ID: 'cf_app_1',
-      CASHFREE_SECRET_KEY: 'cf_sec_1',
-      CASHFREE_ENV: 'SANDBOX',
-      RAZORPAY_ENV: 'LIVE',
-    });
-    assert.equal(cfCfg.configured, true);
-    assert.equal(cfCfg.env, 'SANDBOX');
-    assert.equal(cfCfg.mode, 'sandbox');
   });
 
   it('converts INR prices to integer paise cleanly and caps receipts at 40 chars', () => {

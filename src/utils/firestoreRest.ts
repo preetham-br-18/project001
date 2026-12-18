@@ -255,7 +255,6 @@ export function normalizePurchaseFromFirestoreDoc(
     id: String(raw.id),
     orderId: String(raw.orderId),
     paymentGateway:
-      raw.paymentGateway === 'cashfree' ||
       raw.paymentGateway === 'razorpay' ||
       raw.paymentGateway === 'admin_grant'
         ? raw.paymentGateway

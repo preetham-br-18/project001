@@ -91,13 +91,13 @@ describe('Official VirIntern Store Routing', () => {
     assert.equal(queryPdp.tab, 'store');
     assert.equal(queryPdp.productSlug, '1000-interview-questions');
 
-    const cashfreeReturn = parseOfficialRoute(
+    const paymentReturn = parseOfficialRoute(
       '/',
       '?tab=store&payment_status=verify&order_id=VIR_ORDER_123'
     );
-    assert.equal(cashfreeReturn.tab, 'store');
-    assert.equal(cashfreeReturn.storeSection, 'my-purchases');
-    assert.equal(cashfreeReturn.hasPaymentReturn, true);
+    assert.equal(paymentReturn.tab, 'store');
+    assert.equal(paymentReturn.storeSection, 'my-purchases');
+    assert.equal(paymentReturn.hasPaymentReturn, true);
 
     assert.equal(
       buildOfficialStorePath({ section: 'catalog', productSlug: '1000-interview-questions' }),

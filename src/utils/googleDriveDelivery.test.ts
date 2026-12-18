@@ -15,7 +15,7 @@ import {
   isProductAvailableForPurchase,
   validateProductDraft,
 } from './pricingUtils';
-import { determineCashfreeOrderOutcome } from './cashfreeUtils';
+import { determineRazorpayPaymentOutcome } from './razorpayUtils';
 import { canUserAccessPurchaseDeliverable } from './storeAssetSecurity';
 import { PaidProduct } from '../types';
 
@@ -131,26 +131,39 @@ describe('VirIntern Store Google Drive Download URL Delivery', () => {
   });
 
   it('3. never unlocks Google Drive download link for pending, failed, cancelled, or refunded payments', () => {
-    const pendingOutcome = determineCashfreeOrderOutcome(
-      { order_status: 'ACTIVE', order_amount: 499 },
-      [],
-      499
+    const pendingOutcome = determineRazorpayPaymentOutcome(
+      { order_id: 'order_rzp_1', status: 'created', currency: 'INR', amount: 49900 },
+      'order_rzp_1',
+      49900
     );
     assert.equal(pendingOutcome.outcome, 'pending');
 
-    const cancelledOutcome = determineCashfreeOrderOutcome(
-      { order_status: 'TERMINATED', order_amount: 499 },
-      [{ payment_status: 'USER_DROPPED', payment_amount: 499 }],
-      499
+    const cancelledOutcome = determineRazorpayPaymentOutcome(
+      {
+        id: 'pay_rzp_fail1',
+        order_id: 'order_rzp_1',
+        status: 'failed',
+        error_description: 'Payment cancelled by customer',
+        currency: 'INR',
+        amount: 49900,
+      },
+      'order_rzp_1',
+      49900
     );
     assert.equal(cancelledOutcome.outcome, 'failed');
 
-    const failedOutcome = determineCashfreeOrderOutcome(
-      { order_status: 'ACTIVE', order_amount: 499 },
-      [{ payment_status: 'FAILED', payment_message: 'Insufficient funds', payment_amount: 499 }],
-      499
+    const amountMismatchOutcome = determineRazorpayPaymentOutcome(
+      {
+        id: 'pay_rzp_fail2',
+        order_id: 'order_rzp_1',
+        status: 'captured',
+        currency: 'INR',
+        amount: 100,
+      },
+      'order_rzp_1',
+      49900
     );
-    assert.equal(failedOutcome.outcome, 'failed');
+    assert.equal(amountMismatchOutcome.outcome, 'failed');
 
     // Deliverable access gate strictly requires status=successful & accessStatus=granted
     assert.equal(
@@ -187,11 +200,17 @@ describe('VirIntern Store Google Drive Download URL Delivery', () => {
     );
   });
 
-  it('4. grants download access strictly to verified buyer or authorized admin after successful Cashfree payment', () => {
-    const paidOutcome = determineCashfreeOrderOutcome(
-      { order_status: 'PAID', order_amount: 499, cf_order_id: 'cf_123' },
-      [{ payment_status: 'SUCCESS', payment_amount: 499, cf_payment_id: 'pay_999' }],
-      499
+  it('4. grants download access strictly to verified buyer or authorized admin after successful Razorpay payment', () => {
+    const paidOutcome = determineRazorpayPaymentOutcome(
+      {
+        id: 'pay_rzp_999',
+        order_id: 'order_rzp_1',
+        status: 'captured',
+        currency: 'INR',
+        amount: 49900,
+      },
+      'order_rzp_1',
+      49900
     );
     assert.equal(paidOutcome.outcome, 'paid');
 

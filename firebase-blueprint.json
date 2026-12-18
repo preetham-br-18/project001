@@ -261,13 +261,11 @@
       "properties": {
         "id": { "type": "string", "maxLength": 128 },
         "orderId": { "type": "string", "maxLength": 128 },
-        "cfOrderId": { "type": "string", "maxLength": 128 },
-        "paymentSessionId": { "type": "string", "maxLength": 512 },
         "razorpayOrderId": { "type": "string", "maxLength": 128 },
         "razorpayPaymentId": { "type": "string", "maxLength": 128 },
         "razorpaySignature": { "type": "string", "maxLength": 256 },
         "transactionId": { "type": "string", "maxLength": 128 },
-        "paymentGateway": { "type": "string", "enum": ["cashfree", "razorpay", "admin_grant", "none"] },
+        "paymentGateway": { "type": "string", "enum": ["razorpay", "admin_grant", "none"] },
         "userId": { "type": "string", "maxLength": 128 },
         "userName": { "type": "string", "maxLength": 150 },
         "userEmail": { "type": "string", "maxLength": 254 },
@@ -606,6 +604,68 @@
         "timestamp": { "type": "string", "maxLength": 64 }
       },
       "required": ["id", "timestamp"]
+    },
+    "VeieCredential": {
+      "title": "VeieCredential",
+      "description": "Tamper-evident skill credential signed with Ed25519 and bound to an immutable commit SHA and Merkle root",
+      "type": "object",
+      "properties": {
+        "credentialId": { "type": "string", "maxLength": 128 },
+        "studentName": { "type": "string", "maxLength": 150 },
+        "studentIdentifier": { "type": "string", "maxLength": 64 },
+        "domainId": { "type": "string", "maxLength": 128 },
+        "rubricVersion": { "type": "string", "maxLength": 64 },
+        "commitSha": { "type": "string", "maxLength": 64 },
+        "merkleRoot": { "type": "string", "maxLength": 64 },
+        "bundleId": { "type": "string", "maxLength": 128 },
+        "verifiedExecutionScore": { "type": "number" },
+        "maxExecutionScore": { "type": "number" },
+        "status": { "type": "string", "enum": ["valid", "revoked"] },
+        "issuedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["credentialId", "studentIdentifier", "commitSha", "merkleRoot", "bundleId", "verifiedExecutionScore", "maxExecutionScore", "status"]
+    },
+    "VeieEvidenceBundle": {
+      "title": "VeieEvidenceBundle",
+      "description": "Signed execution evidence bundle containing dependency graph digest, selective plan, Merkle root, and rubric mappings",
+      "type": "object",
+      "properties": {
+        "bundleId": { "type": "string", "maxLength": 128 },
+        "submissionId": { "type": "string", "maxLength": 128 },
+        "studentIdentifier": { "type": "string", "maxLength": 64 },
+        "commitSha": { "type": "string", "maxLength": 64 },
+        "dependencyGraphDigest": { "type": "string", "maxLength": 64 },
+        "merkleRoot": { "type": "string", "maxLength": 64 },
+        "rubricVersion": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["bundleId", "submissionId", "commitSha", "dependencyGraphDigest", "merkleRoot"]
+    },
+    "VeiePublicVerification": {
+      "title": "VeiePublicVerification",
+      "description": "Zero-PII public cryptographic verification record for VEIE credentials",
+      "type": "object",
+      "properties": {
+        "credentialId": { "type": "string", "maxLength": 128 },
+        "studentIdentifier": { "type": "string", "maxLength": 64 },
+        "commitSha": { "type": "string", "maxLength": 64 },
+        "merkleRoot": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["valid", "revoked"] },
+        "issuedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["credentialId", "commitSha", "merkleRoot", "status"]
+    },
+    "VeieAuditLog": {
+      "title": "VeieAuditLog",
+      "description": "Append-only audit log for VEIE sandbox executions, key rotations, and revocations",
+      "type": "object",
+      "properties": {
+        "eventId": { "type": "string", "maxLength": 128 },
+        "action": { "type": "string", "maxLength": 100 },
+        "actorType": { "type": "string", "enum": ["system", "sandbox", "verifier", "admin", "ai_advisory"] },
+        "timestamp": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["eventId", "action", "actorType", "timestamp"]
     }
   },
   "firestore": {
@@ -712,6 +772,22 @@
     "/publicVerifications/{documentId}": {
       "schema": { "$ref": "#/entities/PublicVerification" },
       "description": "Zero-PII public verification projection readable by verification ID without authentication"
+    },
+    "/veieCredentials/{credentialId}": {
+      "schema": { "$ref": "#/entities/VeieCredential" },
+      "description": "Tamper-evident VEIE signed skill credentials"
+    },
+    "/veieEvidenceBundles/{bundleId}": {
+      "schema": { "$ref": "#/entities/VeieEvidenceBundle" },
+      "description": "Signed VEIE cryptographic evidence bundles and dependency digests"
+    },
+    "/veiePublicVerifications/{credentialId}": {
+      "schema": { "$ref": "#/entities/VeiePublicVerification" },
+      "description": "Zero-PII public cryptographic verification projection for VEIE credentials"
+    },
+    "/veieAuditLogs/{eventId}": {
+      "schema": { "$ref": "#/entities/VeieAuditLog" },
+      "description": "Append-only VEIE audit trail"
     }
   }
 }

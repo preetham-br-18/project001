@@ -9598,15 +9598,11 @@ class DataService {
   }
 
   public async getGatewayStatus(): Promise<{
-    gateway: string;
+    gateway: 'razorpay';
     configured: boolean;
-    env: 'SANDBOX' | 'PRODUCTION';
+    env: 'TEST' | 'LIVE';
     mode: 'sandbox' | 'production';
-    cashfree?: {
-      configured: boolean;
-      env: 'SANDBOX' | 'PRODUCTION';
-      mode: 'sandbox' | 'production';
-    };
+    keyId?: string;
     razorpay?: {
       configured: boolean;
       env: 'TEST' | 'LIVE';
@@ -9619,169 +9615,12 @@ class DataService {
       if (res.ok) return await res.json();
     } catch {}
     return {
-      gateway: 'cashfree',
+      gateway: 'razorpay',
       configured: false,
-      env: 'SANDBOX',
+      env: 'TEST',
       mode: 'sandbox',
-      cashfree: { configured: false, env: 'SANDBOX', mode: 'sandbox' },
       razorpay: { configured: false, env: 'TEST', mode: 'sandbox' },
     };
-  }
-
-  public async createPaymentOrder(params: {
-    productId: string;
-    couponCode?: string;
-    userName?: string;
-    customerEmail?: string;
-    customerPhone?: string;
-    returnTab?: 'career' | 'store';
-  }): Promise<{
-    gateway: 'cashfree';
-    gatewayConfigured: boolean;
-    mode: 'sandbox' | 'production';
-    env: 'SANDBOX' | 'PRODUCTION';
-    orderId: string;
-    cfOrderId: string | null;
-    paymentSessionId: string;
-    amount: number;
-    currency: string;
-    purchase: PurchaseRecord;
-  }> {
-    const headers = auth?.currentUser
-      ? await this.getAuthHeaders()
-      : { 'Content-Type': 'application/json' };
-    const res = await fetch('/api/payments/cashfree/create-order', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(params),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (data?.purchase) {
-      // Mirror only pending signed-in purchase creation in Firestore (allowed by firestore.rules)
-      try {
-        if (
-          !String(data.purchase.userId || '').startsWith('guest_') &&
-          (await canQueryFirestoreWithAuth()) &&
-          data.purchase.status === 'pending'
-        ) {
-          await withTimeout(
-            setDoc(doc(db, 'purchases', data.purchase.id), cleanFirestoreData(data.purchase)),
-            4000
-          ).catch(() => {});
-        }
-      } catch {}
-      this.emit('purchases_refresh', Date.now());
-    }
-    if (!res.ok) {
-      throw new Error(data?.error || 'Could not initiate Cashfree payment order.');
-    }
-    return data;
-  }
-
-  public async verifyCashfreePayment(params: {
-    purchaseId?: string;
-    orderId?: string;
-    customerEmail?: string;
-  }): Promise<{
-    success: boolean;
-    alreadyVerified?: boolean;
-    status: 'successful' | 'pending' | 'failed';
-    message: string;
-    purchase: PurchaseRecord;
-    googleDriveAccessUrl?: string;
-  }> {
-    const headers = auth?.currentUser
-      ? await this.getAuthHeaders()
-      : { 'Content-Type': 'application/json' };
-    const res = await fetch('/api/payments/cashfree/verify', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(params),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || !data?.purchase) {
-      throw new Error(data?.error || 'Cashfree payment verification failed.');
-    }
-
-    const isGuest = String(data.purchase.userId || '').startsWith('guest_');
-    if (!isGuest && data.status === 'failed') {
-      try {
-        if (await canQueryFirestoreWithAuth()) {
-          await withTimeout(
-            updateDoc(doc(db, 'purchases', data.purchase.id), {
-              status: 'failed',
-              failureReason: data.message || 'Cashfree payment failed',
-              updatedAt: new Date().toISOString(),
-            }),
-            4000
-          ).catch(() => {});
-        }
-      } catch {}
-    } else if (!isGuest && data.status === 'successful' && !data.alreadyVerified) {
-      // Create at most ONE deterministic purchase notification to prevent duplicate alerts
-      const targetPurchase = data.purchase as PurchaseRecord;
-      const uid = targetPurchase.userId;
-      if (uid) {
-        const notifId = `notif_${uid}_purchase_${targetPurchase.id}`;
-        const existingLocal = this.getLocal<AppNotification[]>('notifications', []);
-        if (!existingLocal.some((n) => n.id === notifId)) {
-          const notif: AppNotification = {
-            id: notifId,
-            userId: uid,
-            title: 'Digital Purchase Unlocked',
-            message: `Your purchase for "${targetPurchase.productName}" (Order ${targetPurchase.orderId}) is verified. Access it anytime in My Purchases.`,
-            type: 'purchase_unlocked',
-            isRead: false,
-            createdAt: new Date().toISOString(),
-          };
-          const updatedNotifs = [notif, ...existingLocal].slice(0, 50);
-          this.setLocal('notifications', updatedNotifs);
-          this.emit(`notifications_${uid}`, updatedNotifs.filter((n) => n.userId === uid));
-          if (await canQueryFirestoreWithAuth()) {
-            withTimeout(setDoc(safeDoc('notifications', notifId), cleanFirestoreData(notif)), 4000).catch(() => {});
-          }
-        }
-      }
-    }
-
-    this.emit('purchases_refresh', Date.now());
-    this.emit('offers_refresh', Date.now());
-    return data;
-  }
-
-  public async recordPaymentFailure(
-    purchaseId: string,
-    failureReason: string,
-    extra?: { orderId?: string; customerEmail?: string }
-  ): Promise<void> {
-    try {
-      const headers = auth?.currentUser
-        ? await this.getAuthHeaders()
-        : { 'Content-Type': 'application/json' };
-      await fetch('/api/payments/cashfree/fail', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          purchaseId,
-          failureReason,
-          orderId: extra?.orderId,
-          customerEmail: extra?.customerEmail,
-        }),
-      });
-    } catch {}
-    try {
-      if (!purchaseId.startsWith('pur_guest_') && (await canQueryFirestoreWithAuth())) {
-        await withTimeout(
-          updateDoc(doc(db, 'purchases', purchaseId), {
-            status: 'failed',
-            failureReason,
-            updatedAt: new Date().toISOString(),
-          }),
-          4000
-        ).catch(() => {});
-      }
-    } catch {}
-    this.emit('purchases_refresh', Date.now());
   }
 
   public async createRazorpayOrder(params: {

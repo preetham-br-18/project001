@@ -37,10 +37,11 @@ import { exportToCsv } from '../utils/adminUtils';
 import { getSafeExternalHref } from '../utils/urlValidation';
 import { AdminPricingMonetization } from './AdminPricingMonetization';
 import { AdminDocumentTemplates } from './AdminDocumentTemplates';
+import { VeieAdminPanel } from './VeieAdminPanel';
 import { UserAvatar } from './UserAvatar';
 import { AnimatedCounter, VIRINTERN_EASE } from './MotionPrimitives';
 
-type AdminSubTab = 'queue' | 'roster' | 'domains' | 'templates' | 'companies' | 'monetization' | 'audit';
+type AdminSubTab = 'queue' | 'roster' | 'domains' | 'templates' | 'companies' | 'monetization' | 'veie' | 'audit';
 
 export const AdminPortal: React.FC = () => {
   const { user, isAdmin, loading, adminRecord } = useAuth();
@@ -488,6 +489,7 @@ export const AdminPortal: React.FC = () => {
                   : `Companies (${companies.length})`,
               ],
               ['monetization', 'Pricing & Monetization'],
+              ['veie', 'VEIE Integrity'],
               ['audit', `Audit Logs (${auditLogs.length})`],
             ] as [AdminSubTab, string][]
           ).map(([id, label]) => {
@@ -1697,7 +1699,10 @@ export const AdminPortal: React.FC = () => {
         <AdminPricingMonetization users={users} />
       )}
 
-      {/* TAB 6: AUDIT LOGS */}
+      {/* TAB 6: VEIE CRYPTOGRAPHIC EVIDENCE & BENCHMARKS */}
+      {subTab === 'veie' && <VeieAdminPanel />}
+
+      {/* TAB 7: AUDIT LOGS */}
       {subTab === 'audit' && (
         <div className="bg-white rounded-2xl border border-[#E0DFDC] p-5 space-y-3">
           <div className="flex items-center gap-2 font-bold text-[#191919]">

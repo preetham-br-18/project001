@@ -446,7 +446,7 @@ service cloud.firestore {
           'originalPrice', 'sellingPriceAtPurchase', 'finalAmount', 'status', 'accessStatus'
         ]) &&
         data.keys().hasOnly([
-          'id', 'orderId', 'cfOrderId', 'paymentSessionId', 'razorpayOrderId', 'razorpayPaymentId', 'razorpaySignature',
+          'id', 'orderId', 'razorpayOrderId', 'razorpayPaymentId', 'razorpaySignature',
           'transactionId', 'paymentGateway', 'gatewaySignature',
           'userId', 'userName', 'userEmail', 'productId', 'productName',
           'productCategory', 'accessDuration',
@@ -460,8 +460,6 @@ service cloud.firestore {
         ]) &&
         data.id is string && data.id == purchaseId && data.id.size() <= 128 &&
         data.orderId is string && data.orderId.size() >= 1 && data.orderId.size() <= 128 &&
-        (!('cfOrderId' in data) || (data.cfOrderId is string && data.cfOrderId.size() <= 128)) &&
-        (!('paymentSessionId' in data) || (data.paymentSessionId is string && data.paymentSessionId.size() <= 512)) &&
         (!('razorpayOrderId' in data) || (data.razorpayOrderId is string && data.razorpayOrderId.size() <= 128)) &&
         (!('razorpayPaymentId' in data) || (data.razorpayPaymentId is string && data.razorpayPaymentId.size() <= 128)) &&
         (!('razorpaySignature' in data) || (data.razorpaySignature is string && data.razorpaySignature.size() <= 256)) &&
@@ -487,7 +485,7 @@ service cloud.firestore {
         (!('driveRevokedAt' in data) || (data.driveRevokedAt is string && data.driveRevokedAt.size() <= 64)) &&
         (!('driveGrantError' in data) || (data.driveGrantError is string && data.driveGrantError.size() <= 500)) &&
         (!('offerDiscount' in data) || (data.offerDiscount is number && data.offerDiscount >= 0)) &&
-        (!('paymentGateway' in data) || (data.paymentGateway is string && data.paymentGateway in ['cashfree', 'razorpay', 'admin_grant', 'none'])) &&
+        (!('paymentGateway' in data) || (data.paymentGateway is string && data.paymentGateway in ['razorpay', 'admin_grant', 'none'])) &&
         (!('transactionId' in data) || (data.transactionId is string && data.transactionId.size() <= 128)) &&
         (!('gatewaySignature' in data) || (data.gatewaySignature is string && data.gatewaySignature.size() <= 256)) &&
         (!('userName' in data) || (data.userName is string && data.userName.size() <= 150)) &&
@@ -1503,6 +1501,52 @@ service cloud.firestore {
     match /emailLogs/{logId} {
       allow get, list: if isAdmin();
       allow create: if isAdmin() && isValidId(logId) && isValidEmailLog(incoming(), logId);
+      allow update, delete: if false;
+    }
+
+    // =========================================================================
+    // VIRINTERN EVIDENCE INTEGRITY ENGINE (VEIE) R&D SUBSYSTEM
+    // =========================================================================
+    match /veieCredentials/{credentialId} {
+      allow get, list: if isAdmin();
+      allow create, update: if isAdmin() &&
+        isValidId(credentialId) &&
+        incoming().keys().hasAll(['credentialId', 'studentIdentifier', 'commitSha', 'merkleRoot', 'bundleId', 'verifiedExecutionScore', 'maxExecutionScore', 'status']) &&
+        incoming().credentialId == credentialId &&
+        incoming().status in ['valid', 'revoked'];
+      allow delete: if false;
+    }
+
+    match /veieEvidenceBundles/{bundleId} {
+      allow get, list: if isAdmin();
+      allow create, update: if isAdmin() &&
+        isValidId(bundleId) &&
+        incoming().keys().hasAll(['bundleId', 'submissionId', 'commitSha', 'dependencyGraphDigest', 'merkleRoot']) &&
+        incoming().bundleId == bundleId;
+      allow delete: if false;
+    }
+
+    match /veiePublicVerifications/{credentialId} {
+      allow get: if isValidId(credentialId);
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() &&
+        isValidId(credentialId) &&
+        incoming().keys().hasAll(['credentialId', 'commitSha', 'merkleRoot', 'status']) &&
+        !('email' in incoming()) &&
+        !('userEmail' in incoming()) &&
+        !('studentEmail' in incoming()) &&
+        !('phone' in incoming()) &&
+        incoming().credentialId == credentialId &&
+        incoming().status in ['valid', 'revoked'];
+      allow delete: if isAdmin() && isValidId(credentialId);
+    }
+
+    match /veieAuditLogs/{eventId} {
+      allow get, list: if isAdmin();
+      allow create: if isAdmin() &&
+        isValidId(eventId) &&
+        incoming().keys().hasAll(['eventId', 'action', 'actorType', 'timestamp']) &&
+        incoming().eventId == eventId;
       allow update, delete: if false;
     }
   }

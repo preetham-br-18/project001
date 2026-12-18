@@ -185,7 +185,7 @@ describe('Dynamic Pricing, Offers & Analytics Engine', () => {
       {
         id: 'pur_1',
         orderId: 'ord_1',
-        paymentGateway: 'cashfree',
+        paymentGateway: 'razorpay',
         userId: 'u1',
         userName: 'Student One',
         userEmail: 's1@example.com',
@@ -206,7 +206,7 @@ describe('Dynamic Pricing, Offers & Analytics Engine', () => {
       {
         id: 'pur_2',
         orderId: 'ord_2',
-        paymentGateway: 'cashfree',
+        paymentGateway: 'razorpay',
         userId: 'u2',
         userName: 'Student Two',
         userEmail: 's2@example.com',

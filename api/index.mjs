@@ -1,100 +1,14 @@
 // server.ts
-import express from "express";
-import path2 from "path";
+import express2 from "express";
+import path5 from "path";
 import { GoogleGenAI, Type } from "@google/genai";
 import dotenv from "dotenv";
-import fs from "fs";
-import crypto3 from "crypto";
+import fs3 from "fs";
+import crypto6 from "crypto";
 import Razorpay from "razorpay";
 
-// src/utils/cashfreeUtils.ts
-import crypto from "crypto";
-function getCashfreeConfig(sourceEnv = process.env) {
-  const appId = String(sourceEnv.CASHFREE_APP_ID || "").trim();
-  const secretKey = String(sourceEnv.CASHFREE_SECRET_KEY || "").trim();
-  const rawEnv = String(sourceEnv.CASHFREE_ENV || "SANDBOX").trim().toUpperCase();
-  const env = rawEnv === "PRODUCTION" ? "PRODUCTION" : "SANDBOX";
-  const mode = env === "PRODUCTION" ? "production" : "sandbox";
-  const baseUrl = env === "PRODUCTION" ? "https://api.cashfree.com/pg" : "https://sandbox.cashfree.com/pg";
-  return {
-    appId,
-    secretKey,
-    env,
-    mode,
-    baseUrl,
-    apiVersion: "2023-08-01",
-    configured: Boolean(appId && secretKey)
-  };
-}
-function verifyCashfreeWebhookSignature(timestamp, rawBody, signature, secretKey) {
-  const ts = String(timestamp || "").trim();
-  const sig = String(signature || "").trim();
-  const secret = String(secretKey || "").trim();
-  if (!ts || !rawBody || !sig || !secret) return false;
-  const expected = crypto.createHmac("sha256", secret).update(`${ts}${rawBody}`).digest("base64");
-  const sigBuf = Buffer.from(sig, "utf8");
-  const expBuf = Buffer.from(expected, "utf8");
-  if (sigBuf.length !== expBuf.length) return false;
-  return crypto.timingSafeEqual(sigBuf, expBuf);
-}
-function sanitizeCustomerPhone(rawPhone) {
-  const digits = String(rawPhone || "").replace(/\D/g, "");
-  if (digits.length === 10) return digits;
-  if (digits.length === 12 && digits.startsWith("91")) return digits.slice(2);
-  if (digits.length > 10) return digits.slice(-10);
-  return "9999999999";
-}
-function determineCashfreeOrderOutcome(orderData, paymentsList, expectedAmount) {
-  const payments = Array.isArray(paymentsList) ? paymentsList : [];
-  const cfOrderId = orderData?.cf_order_id ? String(orderData.cf_order_id) : void 0;
-  const orderStatus = String(orderData?.order_status || "").toUpperCase();
-  const orderAmount = Number(orderData?.order_amount);
-  const successPayment = payments.find(
-    (p) => String(p?.payment_status || "").toUpperCase() === "SUCCESS"
-  );
-  if (orderStatus === "PAID" || successPayment) {
-    if (Number.isFinite(orderAmount) && Math.abs(orderAmount - expectedAmount) > 0.01) {
-      return {
-        outcome: "failed",
-        cfOrderId,
-        cfPaymentId: successPayment?.cf_payment_id ? String(successPayment.cf_payment_id) : void 0,
-        reason: `Cashfree order amount mismatch (${orderAmount} vs expected ${expectedAmount}).`
-      };
-    }
-    return {
-      outcome: "paid",
-      cfOrderId,
-      cfPaymentId: successPayment?.cf_payment_id ? String(successPayment.cf_payment_id) : void 0
-    };
-  }
-  const failedPayment = payments.find(
-    (p) => ["FAILED", "CANCELLED", "USER_DROPPED", "VOID"].includes(
-      String(p?.payment_status || "").toUpperCase()
-    )
-  );
-  const pendingPayment = payments.find(
-    (p) => ["PENDING", "NOT_ATTEMPTED", "FLAGGED"].includes(
-      String(p?.payment_status || "").toUpperCase()
-    )
-  );
-  if (["EXPIRED", "TERMINATED", "CANCELLED"].includes(orderStatus) || failedPayment && !pendingPayment) {
-    return {
-      outcome: "failed",
-      cfOrderId,
-      cfPaymentId: failedPayment?.cf_payment_id ? String(failedPayment.cf_payment_id) : void 0,
-      reason: failedPayment?.payment_message || failedPayment?.error_details?.error_description || `Order ended with status ${orderStatus || failedPayment?.payment_status || "FAILED"}.`
-    };
-  }
-  return {
-    outcome: "pending",
-    cfOrderId,
-    cfPaymentId: pendingPayment?.cf_payment_id ? String(pendingPayment.cf_payment_id) : void 0,
-    reason: "Payment is awaiting completion or confirmation from Cashfree."
-  };
-}
-
 // src/utils/razorpayUtils.ts
-import crypto2 from "crypto";
+import crypto from "crypto";
 function sanitizeEnvValue(raw, optionalPrefixKey) {
   let val = String(raw || "").trim();
   if (val.startsWith('"') && val.endsWith('"') && val.length >= 2 || val.startsWith("'") && val.endsWith("'") && val.length >= 2) {
@@ -185,13 +99,13 @@ function verifyRazorpayPaymentSignature(params) {
   if (!/^[a-f0-9]{64}$/.test(signature)) {
     return false;
   }
-  const expected = crypto2.createHmac("sha256", secret).update(`${orderId}|${paymentId}`).digest("hex");
+  const expected = crypto.createHmac("sha256", secret).update(`${orderId}|${paymentId}`).digest("hex");
   const sigBuf = Buffer.from(signature, "utf8");
   const expBuf = Buffer.from(expected, "utf8");
   if (sigBuf.length !== expBuf.length) {
     return false;
   }
-  return crypto2.timingSafeEqual(sigBuf, expBuf);
+  return crypto.timingSafeEqual(sigBuf, expBuf);
 }
 function verifyRazorpayWebhookSignature(params) {
   const rawBody = String(params.rawBody || "");
@@ -203,13 +117,13 @@ function verifyRazorpayWebhookSignature(params) {
   if (!/^[a-f0-9]{64}$/.test(signature)) {
     return false;
   }
-  const expected = crypto2.createHmac("sha256", secret).update(rawBody).digest("hex");
+  const expected = crypto.createHmac("sha256", secret).update(rawBody).digest("hex");
   const sigBuf = Buffer.from(signature, "utf8");
   const expBuf = Buffer.from(expected, "utf8");
   if (sigBuf.length !== expBuf.length) {
     return false;
   }
-  return crypto2.timingSafeEqual(sigBuf, expBuf);
+  return crypto.timingSafeEqual(sigBuf, expBuf);
 }
 function determineRazorpayPaymentOutcome(paymentObj, expectedOrderId, expectedAmountPaise) {
   if (!paymentObj || typeof paymentObj !== "object") {
@@ -1735,7 +1649,7 @@ function normalizePurchaseFromFirestoreDoc(doc) {
     ...raw,
     id: String(raw.id),
     orderId: String(raw.orderId),
-    paymentGateway: raw.paymentGateway === "cashfree" || raw.paymentGateway === "razorpay" || raw.paymentGateway === "admin_grant" ? raw.paymentGateway : "none",
+    paymentGateway: raw.paymentGateway === "razorpay" || raw.paymentGateway === "admin_grant" ? raw.paymentGateway : "none",
     ...raw.razorpayOrderId ? { razorpayOrderId: String(raw.razorpayOrderId) } : {},
     ...raw.razorpayPaymentId ? { razorpayPaymentId: String(raw.razorpayPaymentId) } : {},
     ...raw.razorpaySignature ? { razorpaySignature: String(raw.razorpaySignature) } : {},
@@ -1779,6 +1693,2613 @@ function findStoreProductBySlugOrId(products, slugOrId) {
   return products.find((p) => p.id === decoded || p.id.toLowerCase() === lower) || products.find((p) => (p.slug || "").trim().toLowerCase() === lower) || (normalizedTarget ? products.find((p) => resolveStoreProductSlug(p).toLowerCase() === normalizedTarget) : void 0) || null;
 }
 
+// src/veie/router.ts
+import express from "express";
+
+// src/veie/types.ts
+var VEIE_SCHEMA_VERSION = "1.0.0";
+var VEIE_SIGNATURE_VERSION = "veie-ed25519-v1";
+
+// src/veie/cryptoEvidence.ts
+import crypto3 from "crypto";
+import fs from "fs";
+import path2 from "path";
+
+// src/veie/sourceCapture.ts
+import crypto2 from "crypto";
+var IMMUTABLE_COMMIT_SHA_REGEX = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/i;
+var GITHUB_SLUG_REGEX = /^[a-zA-Z0-9._-]+$/;
+var LOCKFILE_BASENAMES = /* @__PURE__ */ new Set([
+  "package-lock.json",
+  "bun.lock",
+  "bun.lockb",
+  "yarn.lock",
+  "pnpm-lock.yaml",
+  "poetry.lock",
+  "cargo.lock"
+]);
+var BUILD_CONFIG_BASENAMES = /* @__PURE__ */ new Set([
+  "package.json",
+  "tsconfig.json",
+  "vite.config.ts",
+  "vite.config.js",
+  "vite.config.mjs",
+  "jest.config.js",
+  "jest.config.ts",
+  "vitest.config.ts",
+  "vitest.config.js",
+  ".eslintrc.json",
+  ".eslintrc.js",
+  "dockerfile"
+]);
+function sha256Hex(input) {
+  return crypto2.createHash("sha256").update(input).digest("hex");
+}
+function isImmutableCommitSha(ref) {
+  return IMMUTABLE_COMMIT_SHA_REGEX.test(String(ref || "").trim());
+}
+function classifySourceFileKind(filePath) {
+  const clean = filePath.replace(/\\/g, "/").trim();
+  const base = clean.split("/").pop()?.toLowerCase() || "";
+  if (LOCKFILE_BASENAMES.has(base)) return "lockfile";
+  if (BUILD_CONFIG_BASENAMES.has(base) || /^tsconfig\..+\.json$/.test(base)) return "build_config";
+  if (/(?:^|\/)(?:tests?|__tests__|specs?)\//i.test(clean) || /\.(?:test|spec)\.[cm]?[jt]sx?$/i.test(base)) {
+    return "test";
+  }
+  if (/\.(?:[cm]?[jt]sx?|py|go|rs|java|c|cpp|h)$/i.test(base)) {
+    return "source";
+  }
+  return "asset";
+}
+function parseGitHubRepoReference(repoUrlInput, refInput) {
+  const raw = String(repoUrlInput || "").trim();
+  if (!raw) {
+    throw new Error("GitHub repository URL is required for immutable source capture.");
+  }
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error("Invalid repository URL syntax.");
+  }
+  if (parsed.protocol !== "https:" || parsed.hostname.toLowerCase() !== "github.com") {
+    throw new Error("Only HTTPS https://github.com/<owner>/<repo> references are authorized.");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("Credentials must not be embedded in repository URLs.");
+  }
+  const parts = parsed.pathname.replace(/^\/+|\/+$/g, "").split("/");
+  if (parts.length < 2) {
+    throw new Error("GitHub URL must include both owner and repository name.");
+  }
+  const owner = parts[0];
+  const repo = parts[1].replace(/\.git$/i, "");
+  if (!GITHUB_SLUG_REGEX.test(owner) || !GITHUB_SLUG_REGEX.test(repo)) {
+    throw new Error("GitHub owner or repository name contains invalid characters.");
+  }
+  let commitShaFromUrl;
+  let refFromUrl;
+  if ((parts[2] === "tree" || parts[2] === "commit") && parts[3]) {
+    if (isImmutableCommitSha(parts[3])) {
+      commitShaFromUrl = parts[3].toLowerCase();
+    } else {
+      refFromUrl = parts[3];
+    }
+  }
+  const requestedRef = String(refInput || commitShaFromUrl || refFromUrl || "").trim();
+  if (!requestedRef) {
+    throw new Error(
+      "An explicit commit SHA or ref to resolve is required. Mutable branch references cannot act as unpinned evidence."
+    );
+  }
+  return {
+    repositoryUrl: `https://github.com/${owner}/${repo}`,
+    owner,
+    repo,
+    requestedRef,
+    commitShaFromUrl
+  };
+}
+function captureImmutableWorkspaceSnapshot(params) {
+  const cleanCommitSha = String(params.commitSha || "").trim().toLowerCase();
+  if (!isImmutableCommitSha(cleanCommitSha)) {
+    throw new Error(
+      `Mutable or invalid commit reference "${params.commitSha}". VEIE requires a pinned 40-character (or 64-character) commit SHA and never trusts mutable branches like main or master.`
+    );
+  }
+  const repoRef = parseGitHubRepoReference(params.repositoryUrl, params.requestedRef || cleanCommitSha);
+  const sortedPaths = Object.keys(params.files || {}).map((p) => p.replace(/\\/g, "/").replace(/^\/+/, "")).filter(Boolean).sort();
+  const entries = sortedPaths.map((filePath) => {
+    const raw = params.files[filePath] ?? params.files[`/${filePath}`] ?? "";
+    const buf = Buffer.from(raw, "utf8");
+    return {
+      path: filePath,
+      sha256: sha256Hex(buf),
+      sizeBytes: buf.byteLength,
+      kind: classifySourceFileKind(filePath)
+    };
+  });
+  const manifestDigest = sha256Hex(
+    JSON.stringify(entries.map((e) => [e.path, e.sha256, e.sizeBytes]))
+  );
+  const lockfileDigest = sha256Hex(
+    JSON.stringify(entries.filter((e) => e.kind === "lockfile").map((e) => [e.path, e.sha256]))
+  );
+  const buildConfigDigest = sha256Hex(
+    JSON.stringify(entries.filter((e) => e.kind === "build_config").map((e) => [e.path, e.sha256]))
+  );
+  const treeSha = params.treeSha && isImmutableCommitSha(params.treeSha) ? params.treeSha : manifestDigest.slice(0, 40);
+  const sourceSnapshotId = `veie-src-${sha256Hex(
+    `${repoRef.repositoryUrl}|${cleanCommitSha}|${manifestDigest}`
+  ).slice(0, 16)}`;
+  return {
+    schemaVersion: VEIE_SCHEMA_VERSION,
+    sourceSnapshotId,
+    repositoryUrl: repoRef.repositoryUrl,
+    owner: repoRef.owner,
+    repo: repoRef.repo,
+    requestedRef: repoRef.requestedRef,
+    branchHint: params.branchHint,
+    commitSha: cleanCommitSha,
+    treeSha,
+    manifestDigest,
+    lockfileDigest,
+    buildConfigDigest,
+    fileCount: entries.length,
+    files: entries,
+    capturedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    captureSource: "workspace_snapshot"
+  };
+}
+async function resolveGitHubCommitSnapshot(params) {
+  const repoRef = parseGitHubRepoReference(params.repositoryUrl, params.ref);
+  const fetchFn = params.fetchImpl || globalThis.fetch;
+  if (typeof fetchFn !== "function") {
+    throw new Error("Fetch implementation unavailable for GitHub commit resolution.");
+  }
+  const headers = {
+    Accept: "application/vnd.github+json",
+    "User-Agent": "VirIntern-VEIE/1.0"
+  };
+  if (params.githubToken) {
+    headers.Authorization = `Bearer ${params.githubToken.trim()}`;
+  }
+  const commitResp = await fetchFn(
+    `https://api.github.com/repos/${encodeURIComponent(repoRef.owner)}/${encodeURIComponent(repoRef.repo)}/commits/${encodeURIComponent(repoRef.requestedRef)}`,
+    { headers }
+  );
+  if (!commitResp.ok) {
+    throw new Error(
+      `GitHub commit resolution failed for ${repoRef.owner}/${repoRef.repo}@${repoRef.requestedRef} (HTTP ${commitResp.status}).`
+    );
+  }
+  const commitData = await commitResp.json();
+  const commitSha = String(commitData?.sha || "").trim().toLowerCase();
+  const treeSha = String(commitData?.commit?.tree?.sha || "").trim().toLowerCase();
+  if (!isImmutableCommitSha(commitSha)) {
+    throw new Error("GitHub API response did not include a valid immutable commit SHA.");
+  }
+  let files = [];
+  if (treeSha) {
+    const treeResp = await fetchFn(
+      `https://api.github.com/repos/${encodeURIComponent(repoRef.owner)}/${encodeURIComponent(repoRef.repo)}/git/trees/${encodeURIComponent(treeSha)}?recursive=1`,
+      { headers }
+    );
+    if (treeResp.ok) {
+      const treeJson = await treeResp.json();
+      const rawItems = Array.isArray(treeJson?.tree) ? treeJson.tree : [];
+      files = rawItems.filter((item) => item?.type === "blob" && typeof item?.path === "string").map((item) => ({
+        path: String(item.path),
+        // Git tree blob OID (SHA-1/SHA-256 of blob) normalized cleanly via SHA-256 binding
+        sha256: sha256Hex(`git-blob:${String(item.sha || "")}:${String(item.path)}`),
+        sizeBytes: Number(item.size || 0),
+        kind: classifySourceFileKind(String(item.path))
+      })).sort(
+        (a, b) => a.path.localeCompare(b.path)
+      );
+    }
+  }
+  const manifestDigest = sha256Hex(
+    JSON.stringify(files.map((f) => [f.path, f.sha256, f.sizeBytes]))
+  );
+  const lockfileDigest = sha256Hex(
+    JSON.stringify(files.filter((f) => f.kind === "lockfile").map((f) => [f.path, f.sha256]))
+  );
+  const buildConfigDigest = sha256Hex(
+    JSON.stringify(files.filter((f) => f.kind === "build_config").map((f) => [f.path, f.sha256]))
+  );
+  const sourceSnapshotId = `veie-src-${sha256Hex(
+    `${repoRef.repositoryUrl}|${commitSha}|${manifestDigest}`
+  ).slice(0, 16)}`;
+  return {
+    schemaVersion: VEIE_SCHEMA_VERSION,
+    sourceSnapshotId,
+    repositoryUrl: repoRef.repositoryUrl,
+    owner: repoRef.owner,
+    repo: repoRef.repo,
+    requestedRef: repoRef.requestedRef,
+    branchHint: isImmutableCommitSha(repoRef.requestedRef) ? void 0 : repoRef.requestedRef,
+    commitSha,
+    treeSha: treeSha || manifestDigest.slice(0, 40),
+    manifestDigest,
+    lockfileDigest,
+    buildConfigDigest,
+    fileCount: files.length,
+    files,
+    capturedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    captureSource: "github_api"
+  };
+}
+function computeSourceTreeDiff(previous, current) {
+  const prevMap = new Map(previous.files.map((f) => [f.path, f]));
+  const currMap = new Map(current.files.map((f) => [f.path, f]));
+  const addedFiles = [];
+  const modifiedFiles = [];
+  const deletedFiles = [];
+  for (const [p, currFile] of currMap.entries()) {
+    const prevFile = prevMap.get(p);
+    if (!prevFile) {
+      addedFiles.push(p);
+    } else if (prevFile.sha256 !== currFile.sha256) {
+      modifiedFiles.push(p);
+    }
+  }
+  for (const p of prevMap.keys()) {
+    if (!currMap.has(p)) {
+      deletedFiles.push(p);
+    }
+  }
+  addedFiles.sort();
+  modifiedFiles.sort();
+  deletedFiles.sort();
+  const allChangedFiles = Array.from(
+    /* @__PURE__ */ new Set([...addedFiles, ...modifiedFiles, ...deletedFiles])
+  ).sort();
+  return {
+    previousSnapshotId: previous.sourceSnapshotId,
+    currentSnapshotId: current.sourceSnapshotId,
+    previousCommitSha: previous.commitSha,
+    currentCommitSha: current.commitSha,
+    addedFiles,
+    modifiedFiles,
+    deletedFiles,
+    lockfileChanged: previous.lockfileDigest !== current.lockfileDigest,
+    buildConfigChanged: previous.buildConfigDigest !== current.buildConfigDigest,
+    allChangedFiles
+  };
+}
+
+// src/veie/cryptoEvidence.ts
+function canonicalStringify(value) {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => item === void 0 ? "null" : canonicalStringify(item)).join(",")}]`;
+  }
+  const obj = value;
+  const keys = Object.keys(obj).filter((k) => obj[k] !== void 0).sort();
+  const props = keys.map((k) => `${JSON.stringify(k)}:${canonicalStringify(obj[k])}`);
+  return `{${props.join(",")}}`;
+}
+function computeEvidenceLeafDigest(leaf) {
+  return sha256Hex(
+    canonicalStringify({
+      schemaVersion: leaf.schemaVersion,
+      leafIndex: leaf.leafIndex,
+      executionMode: leaf.executionMode,
+      commitSha: leaf.commitSha,
+      testId: leaf.testId,
+      testVersion: leaf.testVersion,
+      rubricRequirementId: leaf.rubricRequirementId,
+      environmentFingerprint: leaf.environmentFingerprint,
+      dependencyFingerprint: leaf.dependencyFingerprint,
+      inputSeedDigest: leaf.inputSeedDigest,
+      outputDigest: leaf.outputDigest,
+      exitStatus: leaf.exitStatus,
+      passed: leaf.passed,
+      isHiddenTest: leaf.isHiddenTest,
+      executedAt: leaf.executedAt
+    })
+  );
+}
+function buildEvidenceLeaf(input) {
+  const base = {
+    schemaVersion: VEIE_SCHEMA_VERSION,
+    ...input
+  };
+  return {
+    ...base,
+    leafDigest: computeEvidenceLeafDigest(base)
+  };
+}
+function verifyEvidenceLeafDigest(leaf) {
+  if (!leaf || typeof leaf.leafDigest !== "string") return false;
+  return computeEvidenceLeafDigest(leaf) === leaf.leafDigest;
+}
+function hashMerkleLeaf(leafDigestHex) {
+  const payload = Buffer.from(leafDigestHex, "hex");
+  return crypto3.createHash("sha256").update(Buffer.concat([Buffer.from([0]), payload])).digest();
+}
+function hashMerkleInternal(left, right) {
+  return crypto3.createHash("sha256").update(Buffer.concat([Buffer.from([1]), left, right])).digest();
+}
+function buildMerkleTree(leaves) {
+  if (leaves.length === 0) {
+    const emptyRoot = crypto3.createHash("sha256").update(Buffer.from([0])).digest("hex");
+    return { rootHash: emptyRoot, inclusionProofs: {} };
+  }
+  let currentLevel = leaves.map((l) => hashMerkleLeaf(l.leafDigest));
+  const levels = [currentLevel];
+  while (currentLevel.length > 1) {
+    const nextLevel = [];
+    for (let i = 0; i < currentLevel.length; i += 2) {
+      if (i + 1 < currentLevel.length) {
+        nextLevel.push(hashMerkleInternal(currentLevel[i], currentLevel[i + 1]));
+      } else {
+        nextLevel.push(currentLevel[i]);
+      }
+    }
+    levels.push(nextLevel);
+    currentLevel = nextLevel;
+  }
+  const rootHash = currentLevel[0].toString("hex");
+  const inclusionProofs = {};
+  leaves.forEach((leaf, leafIdx) => {
+    const steps = [];
+    let idx = leafIdx;
+    for (let lvl = 0; lvl < levels.length - 1; lvl += 1) {
+      const layer = levels[lvl];
+      const isRight = idx % 2 === 1;
+      const siblingIdx = isRight ? idx - 1 : idx + 1;
+      if (siblingIdx < layer.length) {
+        steps.push({
+          siblingHash: layer[siblingIdx].toString("hex"),
+          position: isRight ? "left" : "right"
+        });
+      }
+      idx = Math.floor(idx / 2);
+    }
+    inclusionProofs[leaf.leafDigest] = {
+      leafDigest: leaf.leafDigest,
+      leafIndex: leaf.leafIndex,
+      rootHash,
+      steps
+    };
+  });
+  return { rootHash, inclusionProofs };
+}
+function verifyMerkleInclusionProof(leaf, proof, expectedRootHash) {
+  if (!proof || !verifyEvidenceLeafDigest(leaf)) return false;
+  if (proof.leafDigest !== leaf.leafDigest || proof.rootHash !== expectedRootHash) {
+    return false;
+  }
+  let acc = hashMerkleLeaf(leaf.leafDigest);
+  for (const step of proof.steps) {
+    const siblingBuf = Buffer.from(step.siblingHash, "hex");
+    if (siblingBuf.length !== 32) return false;
+    acc = step.position === "left" ? hashMerkleInternal(siblingBuf, acc) : hashMerkleInternal(acc, siblingBuf);
+  }
+  return acc.toString("hex") === expectedRootHash;
+}
+function generateEd25519KeyRecord(customKeyId) {
+  const { publicKey, privateKey } = crypto3.generateKeyPairSync("ed25519", {
+    publicKeyEncoding: { type: "spki", format: "pem" },
+    privateKeyEncoding: { type: "pkcs8", format: "pem" }
+  });
+  const keyId = customKeyId?.trim() || `veie-k-${sha256Hex(publicKey).slice(0, 12)}`;
+  return {
+    keyId,
+    algorithm: "Ed25519",
+    signatureVersion: VEIE_SIGNATURE_VERSION,
+    publicKeyPem: publicKey,
+    privateKeyPem: privateKey,
+    status: "active",
+    createdAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+function toPublicKeyInfo(record) {
+  return {
+    keyId: record.keyId,
+    algorithm: record.algorithm,
+    signatureVersion: record.signatureVersion,
+    publicKeyPem: record.publicKeyPem,
+    status: record.status,
+    createdAt: record.createdAt,
+    rotatedAt: record.rotatedAt,
+    revokedAt: record.revokedAt
+  };
+}
+var VeieKeyringManager = class {
+  keys = [];
+  storageFilePath = null;
+  initialized = false;
+  initOptions;
+  constructor(options) {
+    this.initOptions = options;
+    this.storageFilePath = options?.storageFilePath === void 0 ? this.resolveDefaultPath() : options.storageFilePath;
+  }
+  ensureInitialized() {
+    if (this.initialized) return;
+    this.initialized = true;
+    const envPriv = (this.initOptions?.initialPrivateKeyPem ?? process.env.VEIE_SIGNING_PRIVATE_KEY_PEM ?? "").trim();
+    const envKeyId = (this.initOptions?.initialKeyId ?? process.env.VEIE_SIGNING_KEY_ID ?? "").trim();
+    if (this.storageFilePath && fs.existsSync(this.storageFilePath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(this.storageFilePath, "utf8"));
+        if (Array.isArray(parsed?.keys) && parsed.keys.length > 0) {
+          this.keys = parsed.keys;
+        }
+      } catch {
+        this.keys = [];
+      }
+    }
+    if (envPriv) {
+      const normalizedPem = envPriv.replace(/\\n/g, "\n");
+      const pubPem = crypto3.createPublicKey(normalizedPem).export({ type: "spki", format: "pem" }).toString();
+      const keyId = envKeyId || `veie-k-${sha256Hex(pubPem).slice(0, 12)}`;
+      const existing = this.keys.find((k) => k.keyId === keyId);
+      if (!existing) {
+        this.keys.forEach((k) => {
+          if (k.status === "active") {
+            k.status = "rotated";
+            k.rotatedAt = (/* @__PURE__ */ new Date()).toISOString();
+          }
+        });
+        this.keys.push({
+          keyId,
+          algorithm: "Ed25519",
+          signatureVersion: VEIE_SIGNATURE_VERSION,
+          publicKeyPem: pubPem,
+          privateKeyPem: normalizedPem,
+          status: "active",
+          createdAt: (/* @__PURE__ */ new Date()).toISOString()
+        });
+        this.persist();
+      } else if (!existing.privateKeyPem) {
+        existing.privateKeyPem = normalizedPem;
+      }
+    }
+    if (this.keys.filter((k) => k.status === "active").length === 0) {
+      this.keys.push(generateEd25519KeyRecord());
+      this.persist();
+    }
+  }
+  resolveDefaultPath() {
+    const dir = process.env.VERCEL ? path2.join("/tmp", ".virintern-data") : path2.join(process.cwd(), ".data");
+    return path2.join(dir, "veie_keyring.json");
+  }
+  persist() {
+    if (!this.storageFilePath) return;
+    try {
+      const dir = path2.dirname(this.storageFilePath);
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+      fs.writeFileSync(
+        this.storageFilePath,
+        JSON.stringify({ schemaVersion: VEIE_SCHEMA_VERSION, keys: this.keys }, null, 2),
+        { mode: 384 }
+      );
+    } catch {
+    }
+  }
+  getActiveSigningKey() {
+    this.ensureInitialized();
+    const active = this.keys.find((k) => k.status === "active" && Boolean(k.privateKeyPem));
+    if (!active) {
+      throw new Error("No active Ed25519 private signing key is available in VEIE keyring.");
+    }
+    return active;
+  }
+  getPublicKeys() {
+    this.ensureInitialized();
+    return this.keys.map(toPublicKeyInfo);
+  }
+  getPublicKeyById(keyId) {
+    this.ensureInitialized();
+    const found = this.keys.find((k) => k.keyId === keyId);
+    return found ? toPublicKeyInfo(found) : void 0;
+  }
+  rotateKey() {
+    this.ensureInitialized();
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    for (const k of this.keys) {
+      if (k.status === "active") {
+        k.status = "rotated";
+        k.rotatedAt = now;
+      }
+    }
+    const next = generateEd25519KeyRecord();
+    this.keys.push(next);
+    this.persist();
+    return toPublicKeyInfo(next);
+  }
+  revokeKey(keyId) {
+    this.ensureInitialized();
+    const target = this.keys.find((k) => k.keyId === keyId);
+    if (!target) {
+      throw new Error(`Signing key "${keyId}" not found.`);
+    }
+    target.status = "revoked";
+    target.revokedAt = (/* @__PURE__ */ new Date()).toISOString();
+    if (this.keys.filter((k) => k.status === "active").length === 0) {
+      this.keys.push(generateEd25519KeyRecord());
+    }
+    this.persist();
+    return toPublicKeyInfo(target);
+  }
+  signPayload(payload) {
+    this.ensureInitialized();
+    const active = this.getActiveSigningKey();
+    const canonical = canonicalStringify(payload);
+    const payloadDigest = sha256Hex(canonical);
+    const signature = crypto3.sign(
+      null,
+      Buffer.from(canonical, "utf8"),
+      active.privateKeyPem
+    );
+    return {
+      signatureVersion: VEIE_SIGNATURE_VERSION,
+      keyId: active.keyId,
+      algorithm: "Ed25519",
+      payloadDigest,
+      signedAt: (/* @__PURE__ */ new Date()).toISOString(),
+      signatureBase64Url: signature.toString("base64url")
+    };
+  }
+  verifyPayload(payload, envelope) {
+    if (!envelope || typeof envelope.signatureBase64Url !== "string") {
+      return { valid: false, keyTrusted: false, reason: "Missing Ed25519 signature envelope." };
+    }
+    if (envelope.signatureVersion !== VEIE_SIGNATURE_VERSION || envelope.algorithm !== "Ed25519") {
+      return {
+        valid: false,
+        keyTrusted: false,
+        reason: `Unsupported signature algorithm/version (${envelope.signatureVersion}/${envelope.algorithm}).`
+      };
+    }
+    const key = this.getPublicKeyById(envelope.keyId);
+    if (!key) {
+      return { valid: false, keyTrusted: false, reason: `Signing key "${envelope.keyId}" is unknown.` };
+    }
+    if (key.status === "revoked") {
+      return {
+        valid: false,
+        keyTrusted: false,
+        keyInfo: key,
+        reason: `Signing key "${envelope.keyId}" has been revoked.`
+      };
+    }
+    const canonical = canonicalStringify(payload);
+    const actualDigest = sha256Hex(canonical);
+    if (actualDigest !== envelope.payloadDigest) {
+      return {
+        valid: false,
+        keyTrusted: true,
+        keyInfo: key,
+        reason: "Payload digest mismatch: signed document was altered."
+      };
+    }
+    try {
+      const ok = crypto3.verify(
+        null,
+        Buffer.from(canonical, "utf8"),
+        key.publicKeyPem,
+        Buffer.from(envelope.signatureBase64Url, "base64url")
+      );
+      return ok ? { valid: true, keyTrusted: true, keyInfo: key } : {
+        valid: false,
+        keyTrusted: true,
+        keyInfo: key,
+        reason: "Ed25519 cryptographic signature verification failed."
+      };
+    } catch {
+      return {
+        valid: false,
+        keyTrusted: true,
+        keyInfo: key,
+        reason: "Malformed signature encoding or public key."
+      };
+    }
+  }
+};
+
+// src/veie/storage.ts
+import fs2 from "fs";
+import path3 from "path";
+var VeieStorage = class {
+  filePath;
+  loaded = false;
+  state = {
+    schemaVersion: VEIE_SCHEMA_VERSION,
+    bundles: [],
+    credentials: [],
+    hiddenCommitments: [],
+    benchmarks: [],
+    auditLogs: [],
+    workspaceSnapshots: []
+  };
+  constructor(customPath) {
+    this.filePath = customPath === void 0 ? this.resolveDefaultPath() : customPath;
+  }
+  resolveDefaultPath() {
+    const dir = process.env.VERCEL ? path3.join("/tmp", ".virintern-data") : path3.join(process.cwd(), ".data");
+    return path3.join(dir, "veie_store.json");
+  }
+  ensureLoaded() {
+    if (this.loaded) return;
+    this.loaded = true;
+    if (!this.filePath || !fs2.existsSync(this.filePath)) return;
+    try {
+      const parsed = JSON.parse(fs2.readFileSync(this.filePath, "utf8"));
+      if (parsed && typeof parsed === "object") {
+        this.state = {
+          schemaVersion: VEIE_SCHEMA_VERSION,
+          bundles: Array.isArray(parsed.bundles) ? parsed.bundles : [],
+          credentials: Array.isArray(parsed.credentials) ? parsed.credentials : [],
+          hiddenCommitments: Array.isArray(parsed.hiddenCommitments) ? parsed.hiddenCommitments : [],
+          benchmarks: Array.isArray(parsed.benchmarks) ? parsed.benchmarks : [],
+          auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
+          workspaceSnapshots: Array.isArray(parsed.workspaceSnapshots) ? parsed.workspaceSnapshots : []
+        };
+      }
+    } catch {
+    }
+  }
+  persist() {
+    if (!this.filePath) return;
+    try {
+      const dir = path3.dirname(this.filePath);
+      if (!fs2.existsSync(dir)) {
+        fs2.mkdirSync(dir, { recursive: true });
+      }
+      fs2.writeFileSync(this.filePath, JSON.stringify(this.state, null, 2), { mode: 384 });
+    } catch {
+    }
+  }
+  saveBundle(bundle) {
+    this.ensureLoaded();
+    const idx = this.state.bundles.findIndex((b) => b.bundleId === bundle.bundleId);
+    if (idx >= 0) this.state.bundles[idx] = bundle;
+    else this.state.bundles.unshift(bundle);
+    this.persist();
+  }
+  getBundle(bundleId) {
+    this.ensureLoaded();
+    return this.state.bundles.find((b) => b.bundleId === bundleId);
+  }
+  listBundles() {
+    this.ensureLoaded();
+    return this.state.bundles;
+  }
+  saveCredential(credential) {
+    this.ensureLoaded();
+    const idx = this.state.credentials.findIndex(
+      (c) => c.payload.credentialId === credential.payload.credentialId
+    );
+    if (idx >= 0) this.state.credentials[idx] = credential;
+    else this.state.credentials.unshift(credential);
+    this.persist();
+  }
+  getCredential(credentialId) {
+    this.ensureLoaded();
+    return this.state.credentials.find((c) => c.payload.credentialId === credentialId);
+  }
+  listCredentials() {
+    this.ensureLoaded();
+    return this.state.credentials;
+  }
+  saveHiddenCommitment(commitment) {
+    this.ensureLoaded();
+    this.state.hiddenCommitments.unshift(commitment);
+    this.persist();
+  }
+  listHiddenCommitments() {
+    this.ensureLoaded();
+    return this.state.hiddenCommitments;
+  }
+  saveBenchmark(report) {
+    this.ensureLoaded();
+    this.state.benchmarks.unshift(report);
+    this.state.benchmarks = this.state.benchmarks.slice(0, 20);
+    this.persist();
+  }
+  listBenchmarks() {
+    this.ensureLoaded();
+    return this.state.benchmarks;
+  }
+  appendAuditLog(entry) {
+    this.ensureLoaded();
+    this.state.auditLogs.unshift(entry);
+    this.state.auditLogs = this.state.auditLogs.slice(0, 250);
+    this.persist();
+  }
+  listAuditLogs() {
+    this.ensureLoaded();
+    return this.state.auditLogs;
+  }
+  saveWorkspaceSnapshot(snapshot) {
+    this.ensureLoaded();
+    const idx = this.state.workspaceSnapshots.findIndex(
+      (s) => s.sourceSnapshotId === snapshot.sourceSnapshotId
+    );
+    if (idx >= 0) this.state.workspaceSnapshots[idx] = snapshot;
+    else this.state.workspaceSnapshots.unshift(snapshot);
+    this.state.workspaceSnapshots = this.state.workspaceSnapshots.slice(0, 50);
+    this.persist();
+  }
+  getWorkspaceSnapshot(sourceSnapshotId) {
+    this.ensureLoaded();
+    return this.state.workspaceSnapshots.find((s) => s.sourceSnapshotId === sourceSnapshotId);
+  }
+};
+
+// src/veie/sandboxClient.ts
+import crypto4 from "crypto";
+var DEFAULT_SANDBOX_LIMITS = {
+  timeoutMs: 5e3,
+  maxMemoryMb: 128,
+  maxCpuSeconds: 4,
+  maxDiskKb: 2048,
+  maxProcesses: 8,
+  networkDisabled: true
+};
+function getSandboxClientConfig(overrideUrl) {
+  const runnerUrl = String(overrideUrl || process.env.SANDBOX_RUNNER_URL || "").trim().replace(/\/+$/, "");
+  const runnerToken = String(process.env.SANDBOX_RUNNER_TOKEN || "").trim();
+  const environmentImage = String(
+    process.env.VEIE_SANDBOX_IMAGE || "veie-node22-minimal:1.0"
+  ).trim();
+  return { runnerUrl, runnerToken, environmentImage };
+}
+function computeExpectedEnvironmentFingerprint(environmentImage) {
+  const payload = JSON.stringify({
+    environmentImage,
+    nodeVersion: process.version,
+    platform: process.platform,
+    arch: process.arch,
+    runnerVersion: "veie-sandbox-1.0.0"
+  });
+  return crypto4.createHash("sha256").update(payload).digest("hex");
+}
+async function checkSandboxRunnerHealth(overrideUrl) {
+  const cfg = getSandboxClientConfig(overrideUrl);
+  if (!cfg.runnerUrl) {
+    return {
+      available: false,
+      configured: false,
+      optional: true,
+      runnerUrl: "",
+      environmentImage: cfg.environmentImage,
+      environmentFingerprint: computeExpectedEnvironmentFingerprint(cfg.environmentImage),
+      reason: "Optional VEIE Sandbox Runner is not configured (SANDBOX_RUNNER_URL unset). Core VirIntern features run normally without it; set SANDBOX_RUNNER_URL and SANDBOX_RUNNER_TOKEN only if enabling isolated VEIE code evaluation."
+    };
+  }
+  try {
+    const resp = await fetch(`${cfg.runnerUrl}/health`, {
+      signal: AbortSignal.timeout(3e3)
+    });
+    if (!resp.ok) {
+      return {
+        available: false,
+        configured: true,
+        optional: true,
+        runnerUrl: cfg.runnerUrl,
+        environmentImage: cfg.environmentImage,
+        environmentFingerprint: computeExpectedEnvironmentFingerprint(cfg.environmentImage),
+        reason: `Sandbox runner health check returned HTTP ${resp.status}.`
+      };
+    }
+    const json = await resp.json();
+    return {
+      available: Boolean(json?.ok),
+      configured: true,
+      optional: true,
+      runnerUrl: cfg.runnerUrl,
+      environmentImage: String(json?.environmentImage || cfg.environmentImage),
+      environmentFingerprint: String(
+        json?.environmentFingerprint || computeExpectedEnvironmentFingerprint(cfg.environmentImage)
+      )
+    };
+  } catch (err) {
+    return {
+      available: false,
+      configured: true,
+      optional: true,
+      runnerUrl: cfg.runnerUrl,
+      environmentImage: cfg.environmentImage,
+      environmentFingerprint: computeExpectedEnvironmentFingerprint(cfg.environmentImage),
+      reason: err?.message || "Unable to reach isolated sandbox runner."
+    };
+  }
+}
+async function executeInIsolatedSandbox(request, options) {
+  const cfg = getSandboxClientConfig(options?.runnerUrl);
+  const runnerToken = options?.runnerToken ?? cfg.runnerToken;
+  const fetchFn = options?.fetchImpl || globalThis.fetch;
+  if (!cfg.runnerUrl) {
+    throw new Error(
+      "SANDBOX_RUNNER_URL is not configured. Untrusted student code cannot be executed inside the main API or Vercel serverless function."
+    );
+  }
+  if (typeof fetchFn !== "function") {
+    throw new Error("Fetch implementation unavailable for sandbox runner RPC.");
+  }
+  const headers = {
+    "Content-Type": "application/json"
+  };
+  if (runnerToken) {
+    headers.Authorization = `Bearer ${runnerToken}`;
+  }
+  const resp = await fetchFn(`${cfg.runnerUrl}/execute`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(request),
+    signal: AbortSignal.timeout((request.limits?.timeoutMs || 5e3) + 5e3)
+  });
+  const payload = await resp.json().catch(() => ({}));
+  if (!resp.ok || !payload?.result) {
+    throw new Error(
+      payload?.error || `Isolated sandbox runner rejected execution (HTTP ${resp.status}).`
+    );
+  }
+  return payload.result;
+}
+
+// src/veie/dependencyGraph.ts
+import path4 from "path";
+var CANDIDATE_EXTENSIONS = [
+  "",
+  ".ts",
+  ".tsx",
+  ".mts",
+  ".cts",
+  ".js",
+  ".jsx",
+  ".mjs",
+  ".cjs",
+  "/index.ts",
+  "/index.tsx",
+  "/index.js",
+  "/index.mjs"
+];
+function normalizeRelPath(p) {
+  return path4.posix.normalize(p.replace(/\\/g, "/").replace(/^\/+/, ""));
+}
+function parseStaticDependencies(sourceCode) {
+  const code = String(sourceCode || "");
+  const stripped = code.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/(^|[^:])\/\/.*$/gm, "$1");
+  const staticImports = /* @__PURE__ */ new Set();
+  const esRegex = /(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]/g;
+  const cjsRegex = /\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
+  const staticDynImportRegex = /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
+  let m;
+  while ((m = esRegex.exec(stripped)) !== null) {
+    if (m[1]) staticImports.add(m[1]);
+  }
+  while ((m = cjsRegex.exec(stripped)) !== null) {
+    if (m[1]) staticImports.add(m[1]);
+  }
+  while ((m = staticDynImportRegex.exec(stripped)) !== null) {
+    if (m[1]) staticImports.add(m[1]);
+  }
+  const dynRequireNonLiteral = /\brequire\s*\(\s*(?!['"][^'"]+['"]\s*\))[^)]+\)/;
+  const dynImportNonLiteral = /\bimport\s*\(\s*(?!['"][^'"]+['"]\s*\))[^)]+\)/;
+  const runtimeEval = /\b(?:eval|Function)\s*\(/;
+  const hasDynamicImports = dynRequireNonLiteral.test(stripped) || dynImportNonLiteral.test(stripped) || runtimeEval.test(stripped);
+  return {
+    staticImports: Array.from(staticImports).sort(),
+    hasDynamicImports
+  };
+}
+function resolveRelativeModulePath(fromFile, specifier, availablePaths) {
+  if (!specifier.startsWith("./") && !specifier.startsWith("../")) {
+    return null;
+  }
+  const fromDir = path4.posix.dirname(normalizeRelPath(fromFile));
+  const baseTarget = normalizeRelPath(path4.posix.join(fromDir === "." ? "" : fromDir, specifier));
+  for (const ext of CANDIDATE_EXTENSIONS) {
+    const candidate = normalizeRelPath(`${baseTarget}${ext}`);
+    if (availablePaths.has(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+function buildDependencyGraph(params) {
+  const normalizedFiles = /* @__PURE__ */ new Map();
+  for (const [k, v] of Object.entries(params.files || {})) {
+    normalizedFiles.set(normalizeRelPath(k), v);
+  }
+  const availablePaths = new Set(normalizedFiles.keys());
+  const nodesMap = /* @__PURE__ */ new Map();
+  const edges = [];
+  const dynamicImportNodes = [];
+  const envNodeId = `env:${params.environmentFingerprint}`;
+  nodesMap.set(envNodeId, {
+    id: envNodeId,
+    kind: "ENV_IMAGE",
+    pathOrKey: params.environmentFingerprint,
+    contentHash: params.environmentFingerprint
+  });
+  for (const entry of params.sourceCapture.files) {
+    const normPath = normalizeRelPath(entry.path);
+    const kind = entry.kind === "lockfile" ? "LOCKFILE" : entry.kind === "build_config" ? "BUILD_CONFIG" : "SOURCE_FILE";
+    const rawCode = normalizedFiles.get(normPath) ?? "";
+    const parsed = kind === "SOURCE_FILE" && /\.(?:[cm]?[jt]sx?)$/i.test(normPath) ? parseStaticDependencies(rawCode) : { staticImports: [], hasDynamicImports: false };
+    const nodeId = `${kind === "LOCKFILE" ? "lockfile" : kind === "BUILD_CONFIG" ? "config" : "file"}:${normPath}`;
+    if (parsed.hasDynamicImports) {
+      dynamicImportNodes.push(nodeId);
+    }
+    nodesMap.set(nodeId, {
+      id: nodeId,
+      kind,
+      pathOrKey: normPath,
+      contentHash: entry.sha256,
+      hasDynamicImports: parsed.hasDynamicImports
+    });
+    if (kind === "SOURCE_FILE") {
+      for (const spec of parsed.staticImports) {
+        const resolved = resolveRelativeModulePath(normPath, spec, availablePaths);
+        if (resolved) {
+          edges.push({
+            from: nodeId,
+            to: `file:${resolved}`,
+            relation: "imports"
+          });
+        }
+      }
+    }
+  }
+  const lockfileNodes = Array.from(nodesMap.values()).filter((n) => n.kind === "LOCKFILE");
+  const buildConfigNodes = Array.from(nodesMap.values()).filter((n) => n.kind === "BUILD_CONFIG");
+  for (const tc of params.testCases) {
+    const rubricNodeId = `rubric:${tc.rubricRequirementId}`;
+    if (!nodesMap.has(rubricNodeId)) {
+      nodesMap.set(rubricNodeId, {
+        id: rubricNodeId,
+        kind: "RUBRIC_REQUIREMENT",
+        pathOrKey: tc.rubricRequirementId,
+        contentHash: sha256Hex(`rubric:${tc.rubricRequirementId}`)
+      });
+    }
+    const inputSeedDigest = params.inputSeedsByTestId[tc.testId] || sha256Hex("deterministic-default-seed");
+    const inputNodeId = `input:${tc.testId}`;
+    nodesMap.set(inputNodeId, {
+      id: inputNodeId,
+      kind: "TEST_INPUT",
+      pathOrKey: tc.testId,
+      contentHash: inputSeedDigest
+    });
+    const entryPath = normalizeRelPath(tc.entryFile);
+    const entryHash = params.sourceCapture.files.find((f) => normalizeRelPath(f.path) === entryPath)?.sha256 || sha256Hex(normalizedFiles.get(entryPath) || tc.entryFile);
+    const testNodeId = `test:${tc.testId}`;
+    nodesMap.set(testNodeId, {
+      id: testNodeId,
+      kind: "TEST_CASE",
+      pathOrKey: tc.testId,
+      contentHash: sha256Hex(`${tc.testId}|${tc.testVersion}|${tc.command}|${tc.args.join(" ")}|${entryHash}`),
+      metadata: {
+        testVersion: tc.testVersion,
+        entryFile: entryPath,
+        isHidden: Boolean(tc.isHidden)
+      }
+    });
+    edges.push({ from: testNodeId, to: envNodeId, relation: "runs_on" });
+    edges.push({ from: testNodeId, to: inputNodeId, relation: "consumes_input" });
+    edges.push({ from: testNodeId, to: rubricNodeId, relation: "evidences_rubric" });
+    if (nodesMap.has(`file:${entryPath}`)) {
+      edges.push({ from: testNodeId, to: `file:${entryPath}`, relation: "tests" });
+    }
+    for (const lf of lockfileNodes) {
+      edges.push({ from: testNodeId, to: lf.id, relation: "locked_by" });
+    }
+    for (const bc of buildConfigNodes) {
+      edges.push({ from: testNodeId, to: bc.id, relation: "configured_by" });
+    }
+  }
+  const sortedNodes = Array.from(nodesMap.values()).sort((a, b) => a.id.localeCompare(b.id));
+  const sortedEdges = [...edges].sort(
+    (a, b) => `${a.from}->${a.to}:${a.relation}`.localeCompare(`${b.from}->${b.to}:${b.relation}`)
+  );
+  const graphDigest = sha256Hex(
+    JSON.stringify({
+      commitSha: params.sourceCapture.commitSha,
+      environmentFingerprint: params.environmentFingerprint,
+      nodes: sortedNodes.map((n) => [n.id, n.kind, n.contentHash, Boolean(n.hasDynamicImports)]),
+      edges: sortedEdges
+    })
+  );
+  return {
+    schemaVersion: VEIE_SCHEMA_VERSION,
+    graphDigest,
+    commitSha: params.sourceCapture.commitSha,
+    environmentFingerprint: params.environmentFingerprint,
+    nodes: sortedNodes,
+    edges: sortedEdges,
+    hasDynamicImportRisk: dynamicImportNodes.length > 0,
+    dynamicImportNodes: dynamicImportNodes.sort()
+  };
+}
+function computeTestDependencyFingerprints(params) {
+  const nodeMap = new Map(params.graph.nodes.map((n) => [n.id, n]));
+  const adj = /* @__PURE__ */ new Map();
+  for (const edge of params.graph.edges) {
+    const list = adj.get(edge.from) || [];
+    list.push(edge.to);
+    adj.set(edge.from, list);
+  }
+  return params.testCases.map((tc) => {
+    const startId = `test:${tc.testId}`;
+    const visited = /* @__PURE__ */ new Set();
+    const queue = [startId];
+    while (queue.length > 0) {
+      const curr = queue.shift();
+      if (visited.has(curr)) continue;
+      visited.add(curr);
+      const nextList = adj.get(curr) || [];
+      for (const nextId of nextList) {
+        if (!visited.has(nextId)) {
+          queue.push(nextId);
+        }
+      }
+    }
+    const transitiveDependencies = Array.from(visited).sort().map((nodeId) => {
+      const node = nodeMap.get(nodeId);
+      return {
+        nodeId,
+        kind: node?.kind || "SOURCE_FILE",
+        contentHash: node?.contentHash || "missing"
+      };
+    });
+    const inputSeedDigest = params.inputSeedsByTestId[tc.testId] || sha256Hex("deterministic-default-seed");
+    const dependencyFingerprint = sha256Hex(
+      JSON.stringify({
+        testId: tc.testId,
+        testVersion: tc.testVersion,
+        rubricRequirementId: tc.rubricRequirementId,
+        environmentFingerprint: params.graph.environmentFingerprint,
+        inputSeedDigest,
+        transitiveDependencies
+      })
+    );
+    return {
+      testId: tc.testId,
+      testVersion: tc.testVersion,
+      rubricRequirementId: tc.rubricRequirementId,
+      environmentFingerprint: params.graph.environmentFingerprint,
+      inputSeedDigest,
+      transitiveDependencies,
+      dependencyFingerprint
+    };
+  });
+}
+function planSelectiveExecution(params) {
+  const { sourceCapture, graph, fingerprints, sourceDiff, baseline, explicitFullRerun } = params;
+  const changedSet = new Set(sourceDiff?.allChangedFiles || []);
+  let globalInvalidationReason = null;
+  let summaryReason = "Per-test dependency fingerprint evaluation completed.";
+  if (explicitFullRerun) {
+    globalInvalidationReason = "explicit_full_rerun";
+    summaryReason = "Explicit full re-execution requested.";
+  } else if (!baseline) {
+    globalInvalidationReason = "no_prior_baseline";
+    summaryReason = "No prior verified baseline evidence exists; full sandbox execution required.";
+  } else if (baseline.environmentFingerprint !== graph.environmentFingerprint) {
+    globalInvalidationReason = "environment_image_changed";
+    summaryReason = "Execution environment image or runtime fingerprint changed; full invalidation enforced.";
+  } else if (sourceDiff && (sourceDiff.lockfileChanged || sourceDiff.buildConfigChanged)) {
+    globalInvalidationReason = "global_config_or_lockfile_change";
+    summaryReason = "Dependency lockfile or build configuration changed; conservative full invalidation enforced.";
+  } else if (graph.hasDynamicImportRisk) {
+    globalInvalidationReason = "dynamic_dependency_conservative_fallback";
+    summaryReason = `Dynamic import or runtime reflection detected (${graph.dynamicImportNodes.join(
+      ", "
+    )}); conservative full invalidation enforced.`;
+  }
+  if (globalInvalidationReason) {
+    const decisions2 = fingerprints.map((fp) => ({
+      testId: fp.testId,
+      action: "execute",
+      invalidationReason: globalInvalidationReason,
+      previousFingerprint: baseline?.testFingerprints.find((b) => b.testId === fp.testId)?.dependencyFingerprint,
+      currentFingerprint: fp.dependencyFingerprint,
+      affectedByFiles: Array.from(changedSet).sort()
+    }));
+    return {
+      schemaVersion: VEIE_SCHEMA_VERSION,
+      commitSha: sourceCapture.commitSha,
+      baselineCommitSha: baseline?.commitSha,
+      conservativeFullInvalidation: true,
+      invalidationSummaryReason: summaryReason,
+      decisions: decisions2,
+      testsToExecute: decisions2.map((d) => d.testId),
+      testsEligibleForReuse: []
+    };
+  }
+  const prevFpMap = new Map(baseline.testFingerprints.map((f) => [f.testId, f]));
+  const prevLeafMap = new Map(baseline.evidenceLeaves.map((l) => [l.testId, l]));
+  const decisions = fingerprints.map((currFp) => {
+    const prevFp = prevFpMap.get(currFp.testId);
+    const prevLeaf = prevLeafMap.get(currFp.testId);
+    const prevProof = prevLeaf ? baseline.inclusionProofs[prevLeaf.leafDigest] : void 0;
+    const affectedByFiles = currFp.transitiveDependencies.map((d) => d.nodeId.replace(/^(?:file|config|lockfile):/, "")).filter((p) => changedSet.has(p));
+    if (!prevFp || !prevLeaf) {
+      return {
+        testId: currFp.testId,
+        action: "execute",
+        invalidationReason: "no_prior_baseline",
+        currentFingerprint: currFp.dependencyFingerprint,
+        affectedByFiles
+      };
+    }
+    const leafValid = baseline.verifyPriorLeaf ? baseline.verifyPriorLeaf(prevLeaf, prevProof, baseline.merkleRoot) : Boolean(prevLeaf.leafDigest && prevProof);
+    if (!leafValid || prevLeaf.commitSha !== baseline.commitSha || prevLeaf.dependencyFingerprint !== prevFp.dependencyFingerprint) {
+      return {
+        testId: currFp.testId,
+        action: "execute",
+        invalidationReason: "prior_evidence_verification_failed",
+        previousFingerprint: prevFp.dependencyFingerprint,
+        currentFingerprint: currFp.dependencyFingerprint,
+        affectedByFiles
+      };
+    }
+    if (prevFp.inputSeedDigest !== currFp.inputSeedDigest) {
+      return {
+        testId: currFp.testId,
+        action: "execute",
+        invalidationReason: "seed_changed",
+        previousFingerprint: prevFp.dependencyFingerprint,
+        currentFingerprint: currFp.dependencyFingerprint,
+        affectedByFiles
+      };
+    }
+    if (prevFp.dependencyFingerprint !== currFp.dependencyFingerprint) {
+      return {
+        testId: currFp.testId,
+        action: "execute",
+        invalidationReason: "dependency_fingerprint_changed",
+        previousFingerprint: prevFp.dependencyFingerprint,
+        currentFingerprint: currFp.dependencyFingerprint,
+        affectedByFiles
+      };
+    }
+    return {
+      testId: currFp.testId,
+      action: "reuse",
+      invalidationReason: "none_reused",
+      previousFingerprint: prevFp.dependencyFingerprint,
+      currentFingerprint: currFp.dependencyFingerprint,
+      affectedByFiles: []
+    };
+  });
+  const testsToExecute = decisions.filter((d) => d.action === "execute").map((d) => d.testId);
+  const testsEligibleForReuse = decisions.filter((d) => d.action === "reuse").map((d) => d.testId);
+  return {
+    schemaVersion: VEIE_SCHEMA_VERSION,
+    commitSha: sourceCapture.commitSha,
+    baselineCommitSha: baseline?.commitSha,
+    conservativeFullInvalidation: false,
+    invalidationSummaryReason: `${testsToExecute.length} test(s) invalidated; ${testsEligibleForReuse.length} test(s) safely reused via verified dependency fingerprints.`,
+    decisions,
+    testsToExecute,
+    testsEligibleForReuse
+  };
+}
+
+// src/veie/evidenceScoring.ts
+function evaluateRubricWithEvidence(params) {
+  const leafByTestId = /* @__PURE__ */ new Map();
+  for (const leaf of params.evidenceLeaves) {
+    leafByTestId.set(leaf.testId, leaf);
+  }
+  let verifiedExecutionScore = 0;
+  let maxExecutionScore = 0;
+  const requirementMappings = params.rubricRequirements.map((req) => {
+    maxExecutionScore += req.maxPoints;
+    if (!req.requiredTestIds || req.requiredTestIds.length === 0) {
+      return {
+        requirementId: req.requirementId,
+        title: req.title,
+        maxPoints: req.maxPoints,
+        awardedExecutionScore: 0,
+        evidenceStatus: "unverified_no_execution",
+        linkedTestIds: [],
+        verifiedLeafDigests: [],
+        rationale: "No sandbox execution tests mapped to this rubric requirement; execution-verified score constrained to 0."
+      };
+    }
+    let validLeaves = 0;
+    let passingLeaves = 0;
+    let tamperedLeaves = 0;
+    const verifiedLeafDigests = [];
+    for (const testId of req.requiredTestIds) {
+      const leaf = leafByTestId.get(testId);
+      if (!leaf) continue;
+      const proof = params.inclusionProofs[leaf.leafDigest];
+      const verified = verifyMerkleInclusionProof(leaf, proof, params.merkleRoot);
+      if (!verified) {
+        tamperedLeaves += 1;
+        continue;
+      }
+      validLeaves += 1;
+      verifiedLeafDigests.push(leaf.leafDigest);
+      if (leaf.passed && leaf.exitStatus === 0) {
+        passingLeaves += 1;
+      }
+    }
+    if (tamperedLeaves > 0) {
+      return {
+        requirementId: req.requirementId,
+        title: req.title,
+        maxPoints: req.maxPoints,
+        awardedExecutionScore: 0,
+        evidenceStatus: "tampered_or_invalid_proof",
+        linkedTestIds: req.requiredTestIds,
+        verifiedLeafDigests,
+        rationale: `Detected ${tamperedLeaves} evidence leaf(s) with invalid digest or Merkle inclusion proof; score rejected to 0.`
+      };
+    }
+    if (validLeaves === 0) {
+      return {
+        requirementId: req.requirementId,
+        title: req.title,
+        maxPoints: req.maxPoints,
+        awardedExecutionScore: 0,
+        evidenceStatus: "unverified_no_execution",
+        linkedTestIds: req.requiredTestIds,
+        verifiedLeafDigests: [],
+        rationale: "No verified sandbox execution evidence found for mapped tests; execution-verified score constrained to 0."
+      };
+    }
+    const ratio = passingLeaves / req.requiredTestIds.length;
+    const minRatio = typeof req.minPassRatio === "number" ? req.minPassRatio : 1;
+    let awarded = 0;
+    let evidenceStatus = "failed_verification";
+    let rationale = "";
+    if (validLeaves === req.requiredTestIds.length && ratio >= minRatio) {
+      awarded = Math.round(req.maxPoints * ratio);
+      evidenceStatus = ratio === 1 ? "execution_verified" : "partial_execution_verified";
+      rationale = `Verified ${passingLeaves}/${req.requiredTestIds.length} test execution leaves with valid Merkle proofs.`;
+    } else if (passingLeaves > 0 && ratio > 0 && minRatio < 1) {
+      awarded = Math.round(req.maxPoints * ratio);
+      evidenceStatus = "partial_execution_verified";
+      rationale = `Partial verified test pass (${passingLeaves}/${req.requiredTestIds.length}).`;
+    } else {
+      awarded = 0;
+      evidenceStatus = "failed_verification";
+      rationale = `Only ${passingLeaves}/${req.requiredTestIds.length} required tests passed (minimum pass ratio ${minRatio}); score constrained to 0.`;
+    }
+    verifiedExecutionScore += awarded;
+    return {
+      requirementId: req.requirementId,
+      title: req.title,
+      maxPoints: req.maxPoints,
+      awardedExecutionScore: awarded,
+      evidenceStatus,
+      linkedTestIds: req.requiredTestIds,
+      verifiedLeafDigests,
+      rationale
+    };
+  });
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const auditTrail = [
+    ...params.existingAuditTrail || [],
+    {
+      eventId: `veie-evt-${sha256Hex(`${params.evaluationId}|${now}|score`).slice(0, 12)}`,
+      timestamp: now,
+      actorType: "system",
+      actorId: "veie-evidence-scoring",
+      action: "EVIDENCE_CONSTRAINED_SCORING_COMPLETED",
+      details: `Scored ${verifiedExecutionScore}/${maxExecutionScore} strictly from verified Merkle execution leaves.`,
+      digestRef: params.merkleRoot
+    }
+  ];
+  const qualitativeFeedback = params.qualitativeFeedback ? {
+    ...params.qualitativeFeedback,
+    cannotManufactureExecutionEvidence: true
+  } : {
+    source: "NONE",
+    summary: "No advisory qualitative review attached.",
+    strengths: [],
+    improvementSuggestions: [],
+    cannotManufactureExecutionEvidence: true
+  };
+  if (qualitativeFeedback.source === "AI_ADVISORY") {
+    auditTrail.push({
+      eventId: `veie-evt-${sha256Hex(`${params.evaluationId}|${now}|ai`).slice(0, 12)}`,
+      timestamp: now,
+      actorType: "ai_advisory",
+      actorId: qualitativeFeedback.modelName || "advisory-reviewer",
+      action: "AI_QUALITATIVE_NOTE_ATTACHED",
+      details: "Advisory qualitative note recorded; execution score remains isolated from AI commentary."
+    });
+  }
+  const humanApproval = params.humanApproval || {
+    reviewerUid: "pending",
+    reviewerName: "Pending Admin Review",
+    decision: "pending",
+    notes: "Awaiting optional admin sign-off."
+  };
+  return {
+    schemaVersion: VEIE_SCHEMA_VERSION,
+    evaluationId: params.evaluationId,
+    submissionId: params.submissionId,
+    rubricVersion: params.rubricVersion,
+    verifiedExecutionScore,
+    maxExecutionScore,
+    passedExecutionThreshold: maxExecutionScore > 0 && verifiedExecutionScore >= Math.ceil(maxExecutionScore * 0.7),
+    requirementMappings,
+    qualitativeFeedback,
+    humanApproval,
+    auditTrail
+  };
+}
+
+// src/veie/hiddenTesting.ts
+import crypto5 from "crypto";
+var DEFAULT_HIDDEN_SUITE = [
+  {
+    testId: "hidden-randomized-invariants",
+    testVersion: "1.0.0",
+    title: "Server-Hidden Randomized Invariant Verification",
+    rubricRequirementId: "req-robustness-hidden",
+    entryFile: "__veie_hidden__/hidden_invariants.test.mjs",
+    generateTestSource: (seedHex) => `
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+
+// Derived deterministic PRNG from server-issued CSPRNG seed (no raw seed needed outside sandbox)
+function mulberry32(a) {
+  return function() {
+    let t = a += 0x6D2B79F5;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const seedVal = parseInt(${JSON.stringify(seedHex.slice(0, 8))}, 16) >>> 0;
+const rand = mulberry32(seedVal);
+
+// Dynamically load project entry module
+const pkgPath = path.join(process.cwd(), 'package.json');
+let mainRel = 'src/index.mjs';
+if (fs.existsSync(pkgPath)) {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+    if (pkg.main) mainRel = pkg.main;
+  } catch {}
+}
+const targetUrl = new URL('./' + mainRel.replace(/^\\.?\\//, ''), 'file://' + process.cwd() + '/');
+const mod = await import(targetUrl.href);
+
+const targetFn = mod.processOrder || mod.evaluate || mod.calculate || mod.default;
+assert.equal(typeof targetFn, 'function', 'Project must export a callable handler function');
+
+for (let i = 0; i < 8; i++) {
+  const qty = Math.floor(rand() * 20) + 1;
+  const price = Math.floor(rand() * 500) + 10;
+  const result = targetFn({ qty, unitPrice: price, coupon: i % 2 === 0 ? 'SAVE10' : '' });
+  assert.ok(result !== undefined && result !== null, 'Handler returned null/undefined on randomized input');
+  if (typeof result === 'object' && typeof result.total === 'number') {
+    assert.ok(Number.isFinite(result.total) && result.total >= 0, 'Total must be finite non-negative');
+  }
+}
+console.log('HIDDEN_INVARIANTS_OK:' + ${JSON.stringify(seedHex.slice(0, 6))});
+`
+  }
+];
+function prepareHiddenRandomizedTests(params) {
+  const rawSeedHex = params.deterministicOverrideSeed || crypto5.randomBytes(32).toString("hex");
+  const nonce = crypto5.randomBytes(16).toString("hex");
+  const seedCommitmentHash = sha256Hex(
+    `${rawSeedHex}|${params.submissionId}|${params.commitSha}|${nonce}`
+  );
+  const seedDigest = sha256Hex(`veie-seed:${rawSeedHex}`);
+  const commitmentId = `veie-seed-${sha256Hex(
+    `${params.submissionId}|${params.commitSha}|${seedCommitmentHash}`
+  ).slice(0, 14)}`;
+  const commitmentPayload = {
+    commitmentId,
+    submissionId: params.submissionId,
+    commitSha: params.commitSha,
+    seedCommitmentHash,
+    createdAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  const signature = params.keyring.signPayload(commitmentPayload);
+  const commitment = {
+    ...commitmentPayload,
+    signature
+  };
+  const defs = params.definitions || DEFAULT_HIDDEN_SUITE;
+  const hiddenTestSpecs = [];
+  const hiddenTestFiles = {};
+  for (const def of defs) {
+    hiddenTestFiles[def.entryFile] = def.generateTestSource(rawSeedHex);
+    hiddenTestSpecs.push({
+      testId: def.testId,
+      testVersion: def.testVersion,
+      title: def.title,
+      entryFile: def.entryFile,
+      command: "node",
+      args: [def.entryFile],
+      rubricRequirementId: def.rubricRequirementId,
+      isHidden: true,
+      timeoutMs: 4e3
+    });
+  }
+  return {
+    commitment,
+    rawSeedHex,
+    seedDigest,
+    hiddenTestSpecs,
+    hiddenTestFiles
+  };
+}
+function buildSanitizedHiddenSummary(params) {
+  const totalHiddenTests = params.hiddenLeaves.length;
+  const passedHiddenTests = params.hiddenLeaves.filter((l) => l.passed).length;
+  const executedTestDigests = params.hiddenLeaves.map((l) => l.leafDigest);
+  const outcomeDigest = sha256Hex(
+    JSON.stringify({
+      commitmentId: params.commitment.commitmentId,
+      seedCommitmentHash: params.commitment.seedCommitmentHash,
+      totalHiddenTests,
+      passedHiddenTests,
+      executedTestDigests
+    })
+  );
+  return {
+    totalHiddenTests,
+    passedHiddenTests,
+    commitmentId: params.commitment.commitmentId,
+    seedCommitmentHash: params.commitment.seedCommitmentHash,
+    outcomeDigest,
+    executedTestDigests
+  };
+}
+
+// src/veie/pipeline.ts
+async function runVeieAssessmentPipeline(params, deps) {
+  const auditTrail = [];
+  const pushAudit = (actorType, actorId, action, details, digestRef) => {
+    const timestamp = (/* @__PURE__ */ new Date()).toISOString();
+    auditTrail.push({
+      eventId: `veie-evt-${sha256Hex(`${params.submissionId}|${action}|${timestamp}|${auditTrail.length}`).slice(0, 12)}`,
+      timestamp,
+      actorType,
+      actorId,
+      action,
+      details,
+      digestRef
+    });
+  };
+  let sourceCapture;
+  if (params.files && Object.keys(params.files).length > 0) {
+    sourceCapture = captureImmutableWorkspaceSnapshot({
+      repositoryUrl: params.repositoryUrl,
+      commitSha: String(params.commitSha || ""),
+      requestedRef: params.commitSha || params.gitHubRef,
+      branchHint: params.branchHint,
+      files: params.files
+    });
+  } else {
+    sourceCapture = await resolveGitHubCommitSnapshot({
+      repositoryUrl: params.repositoryUrl,
+      ref: params.commitSha || params.gitHubRef,
+      githubToken: params.githubToken
+    });
+  }
+  pushAudit(
+    "system",
+    "veie-source-capture",
+    "IMMUTABLE_SOURCE_CAPTURED",
+    `Resolved ${sourceCapture.repositoryUrl} to immutable commit ${sourceCapture.commitSha} (${sourceCapture.fileCount} files).`,
+    sourceCapture.manifestDigest
+  );
+  const health = await checkSandboxRunnerHealth(params.sandboxRunnerUrl);
+  const environmentFingerprint = health.environmentFingerprint;
+  const environmentImage = health.environmentImage;
+  let hiddenMaterialized;
+  let allTestCases = [...params.testCases];
+  const executionFiles = { ...params.files || {} };
+  const inputSeedsByTestId = {};
+  for (const tc of params.testCases) {
+    inputSeedsByTestId[tc.testId] = sha256Hex(`public-deterministic-seed:${tc.testId}`);
+  }
+  if (params.includeHiddenTests) {
+    hiddenMaterialized = prepareHiddenRandomizedTests({
+      submissionId: params.submissionId,
+      commitSha: sourceCapture.commitSha,
+      keyring: deps.keyring,
+      definitions: params.hiddenTestDefinitions,
+      deterministicOverrideSeed: params.deterministicHiddenSeed
+    });
+    deps.storage?.saveHiddenCommitment(hiddenMaterialized.commitment);
+    allTestCases = [...allTestCases, ...hiddenMaterialized.hiddenTestSpecs];
+    Object.assign(executionFiles, hiddenMaterialized.hiddenTestFiles);
+    for (const htc of hiddenMaterialized.hiddenTestSpecs) {
+      inputSeedsByTestId[htc.testId] = hiddenMaterialized.seedDigest;
+    }
+    pushAudit(
+      "system",
+      "veie-hidden-testing",
+      "HIDDEN_SEED_COMMITTED",
+      `Signed pre-execution CSPRNG commitment ${hiddenMaterialized.commitment.commitmentId} for ${hiddenMaterialized.hiddenTestSpecs.length} hidden test(s).`,
+      hiddenMaterialized.commitment.seedCommitmentHash
+    );
+  }
+  const dependencyGraph = buildDependencyGraph({
+    sourceCapture,
+    files: executionFiles,
+    testCases: allTestCases,
+    environmentFingerprint,
+    inputSeedsByTestId
+  });
+  const testFingerprints = computeTestDependencyFingerprints({
+    graph: dependencyGraph,
+    testCases: allTestCases,
+    inputSeedsByTestId
+  });
+  const priorBundle = params.baselineBundleId ? deps.storage?.getBundle(params.baselineBundleId) : void 0;
+  let sourceDiff;
+  let baselineContext;
+  if (priorBundle) {
+    sourceDiff = computeSourceTreeDiff(priorBundle.sourceCapture, sourceCapture);
+    const { bundleSignature: _omitSig, ...priorUnsigned } = priorBundle;
+    const priorBundleSigOk = deps.keyring.verifyPayload(priorUnsigned, priorBundle.bundleSignature).valid;
+    baselineContext = {
+      commitSha: priorBundle.sourceCapture.commitSha,
+      environmentFingerprint: priorBundle.testFingerprints[0]?.environmentFingerprint || environmentFingerprint,
+      testFingerprints: priorBundle.testFingerprints,
+      evidenceLeaves: priorBundle.evidenceLeaves,
+      inclusionProofs: priorBundle.inclusionProofs,
+      merkleRoot: priorBundle.merkleRoot,
+      verifyPriorLeaf: (leaf, proof, rootHash) => priorBundleSigOk && verifyMerkleInclusionProof(leaf, proof, rootHash)
+    };
+  }
+  const selectivePlan = planSelectiveExecution({
+    sourceCapture,
+    graph: dependencyGraph,
+    fingerprints: testFingerprints,
+    sourceDiff,
+    baseline: baselineContext,
+    explicitFullRerun: params.explicitFullRerun
+  });
+  pushAudit(
+    "system",
+    "veie-selective-planner",
+    "SELECTIVE_PLAN_COMPUTED",
+    `${selectivePlan.invalidationSummaryReason} (Execute: ${selectivePlan.testsToExecute.length}, Reuse: ${selectivePlan.testsEligibleForReuse.length})`,
+    dependencyGraph.graphDigest
+  );
+  if (selectivePlan.testsToExecute.length > 0 && !health.available) {
+    throw new Error(
+      health.reason || "Isolated sandbox runner service is unavailable. VEIE refuses to execute untrusted code inside the Express/Vercel API process."
+    );
+  }
+  const sandboxExecutions = [];
+  const execResultsByTestId = /* @__PURE__ */ new Map();
+  const priorLeafByTestId = new Map(
+    (priorBundle?.evidenceLeaves || []).map((l) => [l.testId, l])
+  );
+  const fingerprintByTestId = new Map(testFingerprints.map((f) => [f.testId, f]));
+  for (const decision of selectivePlan.decisions) {
+    if (decision.action !== "execute") continue;
+    const tc = allTestCases.find((t) => t.testId === decision.testId);
+    if (!tc) continue;
+    const sandboxResult = await executeInIsolatedSandbox(
+      {
+        executionId: `exec-${sha256Hex(`${params.submissionId}|${sourceCapture.commitSha}|${tc.testId}|${Date.now()}`).slice(0, 12)}`,
+        commitSha: sourceCapture.commitSha,
+        environmentImage,
+        testCase: tc,
+        files: executionFiles,
+        inputSeedDigest: inputSeedsByTestId[tc.testId],
+        limits: {
+          ...DEFAULT_SANDBOX_LIMITS,
+          ...params.limits || {},
+          timeoutMs: tc.timeoutMs || params.limits?.timeoutMs || DEFAULT_SANDBOX_LIMITS.timeoutMs
+        }
+      },
+      {
+        runnerUrl: params.sandboxRunnerUrl,
+        runnerToken: params.sandboxRunnerToken
+      }
+    );
+    sandboxExecutions.push(sandboxResult);
+    execResultsByTestId.set(tc.testId, sandboxResult);
+    pushAudit(
+      "sandbox",
+      sandboxResult.executionId,
+      sandboxResult.passed ? "SANDBOX_TEST_PASSED" : "SANDBOX_TEST_FAILED",
+      `Test ${tc.testId} finished with exit=${sandboxResult.exitCode} in ${sandboxResult.resourceUsage.wallTimeMs}ms (workspaceDestroyed=${sandboxResult.workspaceDestroyed}).`,
+      sandboxResult.outputDigest
+    );
+  }
+  const orderedTestIds = allTestCases.map((tc) => tc.testId);
+  const evidenceLeaves = orderedTestIds.map((testId, leafIndex) => {
+    const tc = allTestCases[leafIndex];
+    const fp = fingerprintByTestId.get(testId);
+    const fresh = execResultsByTestId.get(testId);
+    if (fresh) {
+      return buildEvidenceLeaf({
+        leafIndex,
+        executionMode: "executed",
+        commitSha: sourceCapture.commitSha,
+        testId: tc.testId,
+        testVersion: tc.testVersion,
+        rubricRequirementId: tc.rubricRequirementId,
+        environmentFingerprint: fresh.environmentFingerprint,
+        dependencyFingerprint: fp.dependencyFingerprint,
+        inputSeedDigest: fp.inputSeedDigest,
+        outputDigest: fresh.outputDigest,
+        exitStatus: fresh.exitCode,
+        passed: fresh.passed,
+        isHiddenTest: Boolean(tc.isHidden),
+        executedAt: fresh.executedAt
+      });
+    }
+    const reusedFrom = priorLeafByTestId.get(testId);
+    return buildEvidenceLeaf({
+      leafIndex,
+      executionMode: "reused_verified",
+      commitSha: sourceCapture.commitSha,
+      testId: tc.testId,
+      testVersion: tc.testVersion,
+      rubricRequirementId: tc.rubricRequirementId,
+      environmentFingerprint: reusedFrom.environmentFingerprint,
+      dependencyFingerprint: fp.dependencyFingerprint,
+      inputSeedDigest: fp.inputSeedDigest,
+      outputDigest: reusedFrom.outputDigest,
+      exitStatus: reusedFrom.exitStatus,
+      passed: reusedFrom.passed,
+      isHiddenTest: Boolean(tc.isHidden),
+      executedAt: reusedFrom.executedAt
+    });
+  });
+  const merkleTree = buildMerkleTree(evidenceLeaves);
+  pushAudit(
+    "system",
+    "veie-merkle-builder",
+    "MERKLE_EVIDENCE_SEALED",
+    `Built RFC-6962 Merkle tree across ${evidenceLeaves.length} evidence leaves.`,
+    merkleTree.rootHash
+  );
+  const evaluationId = `veie-eval-${sha256Hex(`${params.submissionId}|${merkleTree.rootHash}`).slice(0, 12)}`;
+  const evaluation = evaluateRubricWithEvidence({
+    evaluationId,
+    submissionId: params.submissionId,
+    rubricVersion: params.rubricVersion,
+    rubricRequirements: params.rubricRequirements,
+    evidenceLeaves,
+    inclusionProofs: merkleTree.inclusionProofs,
+    merkleRoot: merkleTree.rootHash,
+    qualitativeFeedback: params.qualitativeFeedback,
+    humanApproval: params.humanApproval,
+    existingAuditTrail: auditTrail
+  });
+  const hiddenTestSummary = hiddenMaterialized ? buildSanitizedHiddenSummary({
+    commitment: hiddenMaterialized.commitment,
+    hiddenLeaves: evidenceLeaves.filter((l) => l.isHiddenTest).map((l) => ({ leafDigest: l.leafDigest, passed: l.passed }))
+  }) : void 0;
+  const bundleId = `veie-bnd-${sha256Hex(`${params.submissionId}|${sourceCapture.commitSha}|${merkleTree.rootHash}`).slice(0, 12)}`;
+  const bundleUnsigned = {
+    schemaVersion: VEIE_SCHEMA_VERSION,
+    bundleId,
+    submissionId: params.submissionId,
+    studentIdentifier: params.studentIdentifier,
+    rubricVersion: params.rubricVersion,
+    sourceCapture,
+    dependencyGraphDigest: dependencyGraph.graphDigest,
+    testFingerprints,
+    selectivePlan,
+    evidenceLeaves,
+    merkleRoot: merkleTree.rootHash,
+    inclusionProofs: merkleTree.inclusionProofs,
+    hiddenTestSummary,
+    evaluation,
+    createdAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  const bundleSignature = deps.keyring.signPayload(bundleUnsigned);
+  const bundle = {
+    ...bundleUnsigned,
+    bundleSignature
+  };
+  deps.storage?.saveBundle(bundle);
+  if (params.files && Object.keys(params.files).length > 0) {
+    deps.storage?.saveWorkspaceSnapshot({
+      sourceSnapshotId: sourceCapture.sourceSnapshotId,
+      commitSha: sourceCapture.commitSha,
+      files: { ...params.files },
+      testCases: params.testCases,
+      savedAt: (/* @__PURE__ */ new Date()).toISOString()
+    });
+  }
+  bundle.evaluation.auditTrail.forEach((evt) => deps.storage?.appendAuditLog(evt));
+  let credential;
+  if (params.issueCredential !== false) {
+    const year = (/* @__PURE__ */ new Date()).getFullYear();
+    const credentialId = `VI-VEIE-${year}-${sha256Hex(`${bundleId}|${sourceCapture.commitSha}|${merkleTree.rootHash}`).slice(0, 8).toUpperCase()}`;
+    const credPayload = {
+      schemaVersion: VEIE_SCHEMA_VERSION,
+      credentialId,
+      studentName: params.studentName,
+      studentIdentifier: params.studentIdentifier,
+      domainId: params.domainId,
+      domainName: params.domainName,
+      rubricVersion: params.rubricVersion,
+      commitSha: sourceCapture.commitSha,
+      repositoryUrl: sourceCapture.repositoryUrl,
+      sourceSnapshotId: sourceCapture.sourceSnapshotId,
+      merkleRoot: merkleTree.rootHash,
+      bundleId,
+      verifiedExecutionScore: evaluation.verifiedExecutionScore,
+      maxExecutionScore: evaluation.maxExecutionScore,
+      issuedAt: (/* @__PURE__ */ new Date()).toISOString(),
+      status: "valid"
+    };
+    const credSignature = deps.keyring.signPayload(credPayload);
+    credential = {
+      payload: credPayload,
+      signature: credSignature,
+      publicBundleSummary: {
+        totalTests: evidenceLeaves.length,
+        executedTests: selectivePlan.testsToExecute.length,
+        reusedTests: selectivePlan.testsEligibleForReuse.length,
+        passedTests: evidenceLeaves.filter((l) => l.passed).length,
+        hiddenTestsTotal: hiddenTestSummary?.totalHiddenTests || 0,
+        hiddenTestsPassed: hiddenTestSummary?.passedHiddenTests || 0,
+        evidenceLeaves,
+        inclusionProofs: merkleTree.inclusionProofs,
+        requirementMappings: evaluation.requirementMappings
+      }
+    };
+    deps.storage?.saveCredential(credential);
+    deps.storage?.appendAuditLog({
+      eventId: `veie-evt-${sha256Hex(`${credentialId}|issued`).slice(0, 12)}`,
+      timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+      actorType: "system",
+      actorId: "veie-credential-issuer",
+      action: "CREDENTIAL_ISSUED",
+      details: `Issued Ed25519-signed credential ${credentialId} (Score: ${evaluation.verifiedExecutionScore}/${evaluation.maxExecutionScore}).`,
+      digestRef: merkleTree.rootHash
+    });
+  }
+  return {
+    sourceCapture,
+    sourceDiff,
+    dependencyGraph,
+    bundle,
+    credential,
+    sandboxExecutions
+  };
+}
+
+// src/veie/verification.ts
+function verifyVeieCredential(params) {
+  const verifiedAt = (/* @__PURE__ */ new Date()).toISOString();
+  const failureReasons = [];
+  if (!params.credential) {
+    return {
+      schemaVersion: VEIE_SCHEMA_VERSION,
+      credentialId: params.credentialId,
+      verifiedAt,
+      overallValid: false,
+      checks: {
+        credentialFound: false,
+        notRevoked: false,
+        ed25519SignatureValid: false,
+        signingKeyTrusted: false,
+        merkleRootValid: false,
+        allInclusionProofsValid: false,
+        commitShaImmutableFormat: false,
+        executionVerifiedScoreConsistent: false
+      },
+      leafProofResults: [],
+      failureReasons: ["Credential ID not found in VEIE registry."]
+    };
+  }
+  const cred = params.credential;
+  const payload = cred.payload;
+  const notRevoked = payload.status === "valid";
+  if (!notRevoked) {
+    failureReasons.push(
+      `Credential revoked${payload.revokedReason ? `: ${payload.revokedReason}` : "."}`
+    );
+  }
+  const sigCheck = params.keyring.verifyPayload(payload, cred.signature);
+  if (!sigCheck.valid) {
+    failureReasons.push(sigCheck.reason || "Credential Ed25519 signature invalid.");
+  }
+  const commitFormatOk = isImmutableCommitSha(payload.commitSha);
+  if (!commitFormatOk) {
+    failureReasons.push("Credential commit reference is not an immutable SHA-1/SHA-256 commit digest.");
+  }
+  const leaves = cred.publicBundleSummary?.evidenceLeaves || [];
+  const proofs = cred.publicBundleSummary?.inclusionProofs || {};
+  const allLeavesMatchCommit = leaves.every((l) => l.commitSha === payload.commitSha);
+  if (!allLeavesMatchCommit) {
+    failureReasons.push("One or more evidence leaves reference a mismatched commit SHA.");
+  }
+  const recomputedTree = buildMerkleTree(leaves);
+  const merkleRootValid = leaves.length > 0 && recomputedTree.rootHash === payload.merkleRoot;
+  if (!merkleRootValid) {
+    failureReasons.push(
+      leaves.length === 0 ? "No execution evidence leaves attached to credential." : "Recomputed Merkle root does not match signed credential Merkle root."
+    );
+  }
+  const leafProofResults = leaves.map((leaf) => {
+    const proof = proofs[leaf.leafDigest];
+    const digestOk = verifyEvidenceLeafDigest(leaf);
+    const proofOk = digestOk && verifyMerkleInclusionProof(leaf, proof, payload.merkleRoot);
+    return {
+      testId: leaf.testId,
+      leafDigest: leaf.leafDigest,
+      inclusionProofValid: proofOk,
+      executionMode: leaf.executionMode,
+      passed: leaf.passed
+    };
+  });
+  const allInclusionProofsValid = leafProofResults.length > 0 && leafProofResults.every((r) => r.inclusionProofValid);
+  if (!allInclusionProofsValid) {
+    failureReasons.push("One or more evidence leaves failed digest or Merkle inclusion proof verification.");
+  }
+  const mappings = cred.publicBundleSummary?.requirementMappings || [];
+  const sumMappings = mappings.reduce((acc, m) => acc + Number(m.awardedExecutionScore || 0), 0);
+  const leafById = new Map(leaves.map((l) => [l.testId, l]));
+  const mappingsBackedByLeaves = mappings.every((m) => {
+    if (m.awardedExecutionScore <= 0) return true;
+    return m.linkedTestIds.length > 0 && m.linkedTestIds.every((tid) => {
+      const l = leafById.get(tid);
+      return l && l.passed && l.exitStatus === 0 && verifyEvidenceLeafDigest(l);
+    });
+  });
+  let bundleMatches = true;
+  if (params.bundle) {
+    const { bundleSignature: _omit, ...bundleUnsigned } = params.bundle;
+    const bundleSigCheck = params.keyring.verifyPayload(bundleUnsigned, params.bundle.bundleSignature);
+    if (!bundleSigCheck.valid || params.bundle.merkleRoot !== payload.merkleRoot) {
+      bundleMatches = false;
+      failureReasons.push("Underlying signed evidence bundle failed signature or Merkle root binding check.");
+    }
+  }
+  const executionVerifiedScoreConsistent = sumMappings === payload.verifiedExecutionScore && payload.verifiedExecutionScore <= payload.maxExecutionScore && mappingsBackedByLeaves && bundleMatches;
+  if (!executionVerifiedScoreConsistent) {
+    failureReasons.push(
+      "Execution-verified score consistency check failed against Merkle-verified test evidence."
+    );
+  }
+  const commitShaImmutableFormat = commitFormatOk && allLeavesMatchCommit;
+  const overallValid = notRevoked && sigCheck.valid && sigCheck.keyTrusted && merkleRootValid && allInclusionProofsValid && commitShaImmutableFormat && executionVerifiedScoreConsistent;
+  return {
+    schemaVersion: VEIE_SCHEMA_VERSION,
+    credentialId: params.credentialId,
+    verifiedAt,
+    overallValid,
+    checks: {
+      credentialFound: true,
+      notRevoked,
+      ed25519SignatureValid: sigCheck.valid,
+      signingKeyTrusted: sigCheck.keyTrusted,
+      merkleRootValid,
+      allInclusionProofsValid,
+      commitShaImmutableFormat,
+      executionVerifiedScoreConsistent
+    },
+    credentialSummary: payload,
+    signingKeyInfo: sigCheck.keyInfo,
+    leafProofResults,
+    failureReasons
+  };
+}
+async function performControlledRerun(params) {
+  const leafById = new Map(
+    params.credential.publicBundleSummary.evidenceLeaves.map((l) => [l.testId, l])
+  );
+  const publicTests = params.testCases.filter((tc) => !tc.isHidden && leafById.has(tc.testId));
+  const results = [];
+  for (const tc of publicTests) {
+    const origLeaf = leafById.get(tc.testId);
+    const sandboxResult = await executeInIsolatedSandbox(
+      {
+        executionId: `rerun-${sha256Hex(`${params.credential.payload.credentialId}|${tc.testId}|${Date.now()}`).slice(0, 12)}`,
+        commitSha: params.credential.payload.commitSha,
+        environmentImage: params.environmentImage,
+        testCase: tc,
+        files: params.files,
+        inputSeedDigest: origLeaf.inputSeedDigest,
+        limits: {
+          ...DEFAULT_SANDBOX_LIMITS,
+          timeoutMs: tc.timeoutMs || DEFAULT_SANDBOX_LIMITS.timeoutMs
+        }
+      },
+      {
+        runnerUrl: params.sandboxRunnerUrl,
+        runnerToken: params.sandboxRunnerToken
+      }
+    );
+    results.push({
+      testId: tc.testId,
+      originalOutputDigest: origLeaf.outputDigest,
+      rerunOutputDigest: sandboxResult.outputDigest,
+      digestMatched: origLeaf.outputDigest === sandboxResult.outputDigest,
+      passed: sandboxResult.passed,
+      wallTimeMs: sandboxResult.resourceUsage.wallTimeMs,
+      sandboxResult
+    });
+  }
+  return {
+    credentialId: params.credential.payload.credentialId,
+    commitSha: params.credential.payload.commitSha,
+    rerunExecutedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    allMatchedOriginalDigests: results.length > 0 && results.every((r) => r.digestMatched),
+    results
+  };
+}
+
+// src/veie/benchmark.ts
+function buildBenchmarkFixtureFiles(variant) {
+  const pkgJson = variant === "lockfile_edit" ? JSON.stringify({ name: "veie-bench-app", version: "1.0.1", type: "module", main: "src/pricing.mjs" }, null, 2) : JSON.stringify({ name: "veie-bench-app", version: "1.0.0", type: "module", main: "src/pricing.mjs" }, null, 2);
+  const lockJson = JSON.stringify({ lockfileVersion: 3, name: "veie-bench-app" }, null, 2);
+  const sharedCode = variant === "transitive_edit" ? `export function roundCents(n) { return Math.round(Number(n) * 100) / 100; }
+export function clamp(v, min, max) { return Math.min(max, Math.max(min, Number(v))); }` : `export function roundCents(n) { return Math.round(n * 100) / 100; }
+export function clamp(v, min, max) { return Math.min(max, Math.max(min, v)); }`;
+  const pricingCode = `import { roundCents, clamp } from './shared.mjs';
+export function processOrder({ qty, unitPrice, coupon }) {
+  const safeQty = clamp(qty, 1, 1000);
+  const discount = coupon === 'SAVE10' ? 0.9 : 1;
+  return { total: roundCents(safeQty * unitPrice * discount) };
+}`;
+  const validatorCode = `import { clamp } from './shared.mjs';
+export function isValidQty(qty) {
+  return Number.isFinite(qty) && clamp(qty, 1, 1000) === qty;
+}`;
+  const formatterBase = variant === "leaf_edit" ? `export function formatUsd(amount) { return 'USD $' + Number(amount).toFixed(2); }` : `export function formatUsd(amount) { return '$' + Number(amount).toFixed(2); }`;
+  const formatterCode = variant === "dynamic_import" ? `export async function formatDynamic(modName, amount) { const m = await import(modName); return String(m ? amount : amount); }
+${formatterBase}` : formatterBase;
+  const makeHeavyBusyCheck = `let acc = 0; for (let i = 0; i < 150000; i++) acc += (i % 7);`;
+  return {
+    "package.json": pkgJson,
+    "package-lock.json": lockJson,
+    "src/shared.mjs": sharedCode,
+    "src/pricing.mjs": pricingCode,
+    "src/validator.mjs": validatorCode,
+    "src/formatter.mjs": formatterCode,
+    "tests/shared.test.mjs": `import assert from 'node:assert/strict';
+import { roundCents, clamp } from '../src/shared.mjs';
+${makeHeavyBusyCheck}
+assert.equal(roundCents(12.345), 12.35);
+assert.equal(clamp(5000, 1, 100), 100);
+console.log('TEST_SHARED_OK');`,
+    "tests/pricing.test.mjs": `import assert from 'node:assert/strict';
+import { processOrder } from '../src/pricing.mjs';
+${makeHeavyBusyCheck}
+assert.equal(processOrder({ qty: 2, unitPrice: 100, coupon: 'SAVE10' }).total, 180);
+console.log('TEST_PRICING_OK');`,
+    "tests/validator.test.mjs": `import assert from 'node:assert/strict';
+import { isValidQty } from '../src/validator.mjs';
+${makeHeavyBusyCheck}
+assert.equal(isValidQty(5), true);
+assert.equal(isValidQty(0), false);
+console.log('TEST_VALIDATOR_OK');`,
+    "tests/formatter.test.mjs": `import assert from 'node:assert/strict';
+import { formatUsd } from '../src/formatter.mjs';
+${makeHeavyBusyCheck}
+assert.ok(formatUsd(19.5).endsWith('19.50'));
+console.log('TEST_FORMATTER_OK');`,
+    "tests/integration.test.mjs": `import assert from 'node:assert/strict';
+import { processOrder } from '../src/pricing.mjs';
+import { formatUsd } from '../src/formatter.mjs';
+${makeHeavyBusyCheck}
+const { total } = processOrder({ qty: 3, unitPrice: 25, coupon: '' });
+assert.ok(formatUsd(total).includes('75.00'));
+console.log('TEST_INTEGRATION_OK');`
+  };
+}
+var BENCHMARK_TEST_CASES = [
+  {
+    testId: "bench-shared",
+    testVersion: "1.0.0",
+    title: "Shared Utility Unit Suite",
+    entryFile: "tests/shared.test.mjs",
+    command: "node",
+    args: ["tests/shared.test.mjs"],
+    rubricRequirementId: "req-shared"
+  },
+  {
+    testId: "bench-pricing",
+    testVersion: "1.0.0",
+    title: "Pricing Engine Suite",
+    entryFile: "tests/pricing.test.mjs",
+    command: "node",
+    args: ["tests/pricing.test.mjs"],
+    rubricRequirementId: "req-pricing"
+  },
+  {
+    testId: "bench-validator",
+    testVersion: "1.0.0",
+    title: "Input Validator Suite",
+    entryFile: "tests/validator.test.mjs",
+    command: "node",
+    args: ["tests/validator.test.mjs"],
+    rubricRequirementId: "req-validator"
+  },
+  {
+    testId: "bench-formatter",
+    testVersion: "1.0.0",
+    title: "Currency Formatter Suite",
+    entryFile: "tests/formatter.test.mjs",
+    command: "node",
+    args: ["tests/formatter.test.mjs"],
+    rubricRequirementId: "req-formatter"
+  },
+  {
+    testId: "bench-integration",
+    testVersion: "1.0.0",
+    title: "End-to-End Integration Suite",
+    entryFile: "tests/integration.test.mjs",
+    command: "node",
+    args: ["tests/integration.test.mjs"],
+    rubricRequirementId: "req-integration"
+  }
+];
+var BENCHMARK_RUBRIC = [
+  { requirementId: "req-shared", title: "Shared Math Utilities", maxPoints: 20, requiredTestIds: ["bench-shared"], minPassRatio: 1 },
+  { requirementId: "req-pricing", title: "Pricing & Discounts", maxPoints: 25, requiredTestIds: ["bench-pricing"], minPassRatio: 1 },
+  { requirementId: "req-validator", title: "Boundary Validation", maxPoints: 20, requiredTestIds: ["bench-validator"], minPassRatio: 1 },
+  { requirementId: "req-formatter", title: "Display Formatting", maxPoints: 15, requiredTestIds: ["bench-formatter"], minPassRatio: 1 },
+  { requirementId: "req-integration", title: "Integration Flow", maxPoints: 20, requiredTestIds: ["bench-integration"], minPassRatio: 1 }
+];
+async function runResubmissionBenchmarkSuite(params) {
+  const health = await checkSandboxRunnerHealth(params.sandboxRunnerUrl);
+  if (!health.available) {
+    throw new Error(
+      health.reason || "Sandbox runner service must be reachable to execute live A/B resubmission benchmarks."
+    );
+  }
+  const benchStorage = new VeieStorage(null);
+  const benchKeyring = new VeieKeyringManager({ storageFilePath: null });
+  const baseCommitSha = "1111111111111111111111111111111111111111";
+  const baseRun = await runVeieAssessmentPipeline(
+    {
+      submissionId: "bench-sub-v1",
+      studentIdentifier: "stu_bench_01",
+      studentName: "Benchmark Fixture",
+      domainId: "backend-systems",
+      domainName: "Backend Systems",
+      rubricVersion: "bench-rubric-1.0",
+      repositoryUrl: "https://github.com/virintern-rd/veie-bench-fixture",
+      commitSha: baseCommitSha,
+      files: buildBenchmarkFixtureFiles("baseline"),
+      testCases: BENCHMARK_TEST_CASES,
+      rubricRequirements: BENCHMARK_RUBRIC,
+      sandboxRunnerUrl: params.sandboxRunnerUrl,
+      sandboxRunnerToken: params.sandboxRunnerToken
+    },
+    { keyring: benchKeyring, storage: benchStorage }
+  );
+  const scenarios = [
+    {
+      label: "Leaf source file edit (formatter.mjs)",
+      variant: "leaf_edit",
+      commitSha: "2222222222222222222222222222222222222222",
+      expectedInvalidatedTests: ["bench-formatter", "bench-integration"]
+    },
+    {
+      label: "Transitive shared utility edit (shared.mjs)",
+      variant: "transitive_edit",
+      commitSha: "3333333333333333333333333333333333333333",
+      expectedInvalidatedTests: ["bench-shared", "bench-pricing", "bench-validator", "bench-integration"]
+    },
+    {
+      label: "Build config edit (package.json) conservative invalidation",
+      variant: "lockfile_edit",
+      commitSha: "4444444444444444444444444444444444444444",
+      expectedInvalidatedTests: ["bench-shared", "bench-pricing", "bench-validator", "bench-formatter", "bench-integration"]
+    },
+    {
+      label: "Dynamic import introduction conservative fallback",
+      variant: "dynamic_import",
+      commitSha: "5555555555555555555555555555555555555555",
+      expectedInvalidatedTests: ["bench-shared", "bench-pricing", "bench-validator", "bench-formatter", "bench-integration"]
+    }
+  ];
+  const trials = [];
+  for (const sc of scenarios) {
+    const files = buildBenchmarkFixtureFiles(sc.variant);
+    const fullStart = Date.now();
+    const fullRun = await runVeieAssessmentPipeline(
+      {
+        submissionId: `bench-full-${sc.variant}`,
+        studentIdentifier: "stu_bench_01",
+        studentName: "Benchmark Fixture",
+        domainId: "backend-systems",
+        domainName: "Backend Systems",
+        rubricVersion: "bench-rubric-1.0",
+        repositoryUrl: "https://github.com/virintern-rd/veie-bench-fixture",
+        commitSha: sc.commitSha,
+        files,
+        testCases: BENCHMARK_TEST_CASES,
+        rubricRequirements: BENCHMARK_RUBRIC,
+        baselineBundleId: baseRun.bundle.bundleId,
+        explicitFullRerun: true,
+        sandboxRunnerUrl: params.sandboxRunnerUrl,
+        sandboxRunnerToken: params.sandboxRunnerToken
+      },
+      { keyring: benchKeyring, storage: benchStorage }
+    );
+    const fullWallMs = Math.max(1, Date.now() - fullStart);
+    const fullCpuMicros = fullRun.sandboxExecutions.reduce(
+      (sum, r) => sum + r.resourceUsage.userCpuMicros + r.resourceUsage.systemCpuMicros,
+      0
+    );
+    const selStart = Date.now();
+    const selRun = await runVeieAssessmentPipeline(
+      {
+        submissionId: `bench-sel-${sc.variant}`,
+        studentIdentifier: "stu_bench_01",
+        studentName: "Benchmark Fixture",
+        domainId: "backend-systems",
+        domainName: "Backend Systems",
+        rubricVersion: "bench-rubric-1.0",
+        repositoryUrl: "https://github.com/virintern-rd/veie-bench-fixture",
+        commitSha: sc.commitSha,
+        files,
+        testCases: BENCHMARK_TEST_CASES,
+        rubricRequirements: BENCHMARK_RUBRIC,
+        baselineBundleId: baseRun.bundle.bundleId,
+        explicitFullRerun: false,
+        sandboxRunnerUrl: params.sandboxRunnerUrl,
+        sandboxRunnerToken: params.sandboxRunnerToken
+      },
+      { keyring: benchKeyring, storage: benchStorage }
+    );
+    const selWallMs = Math.max(1, Date.now() - selStart);
+    const selCpuMicros = selRun.sandboxExecutions.reduce(
+      (sum, r) => sum + r.resourceUsage.userCpuMicros + r.resourceUsage.systemCpuMicros,
+      0
+    );
+    const expectedInvalidSet = new Set(sc.expectedInvalidatedTests);
+    const actualExecutedSet = new Set(selRun.bundle.selectivePlan.testsToExecute);
+    let correctDecisions = 0;
+    let falseReuseCount = 0;
+    for (const tc of BENCHMARK_TEST_CASES) {
+      const shouldExec = expectedInvalidSet.has(tc.testId);
+      const didExec = actualExecutedSet.has(tc.testId);
+      if (shouldExec === didExec) correctDecisions += 1;
+      if (shouldExec && !didExec) falseReuseCount += 1;
+    }
+    const fullPassedMap = new Map(
+      fullRun.bundle.evidenceLeaves.map((l) => [l.testId, l.passed])
+    );
+    const falsePassCount = selRun.bundle.evidenceLeaves.filter(
+      (l) => l.passed && fullPassedMap.get(l.testId) === false
+    ).length;
+    const totalTests = BENCHMARK_TEST_CASES.length;
+    const timeSavedMs = fullWallMs - selWallMs;
+    const speedupPercent = Number(((fullWallMs - selWallMs) / fullWallMs * 100).toFixed(2));
+    const fullMetrics = {
+      mode: "full_execution",
+      submissionLabel: sc.label,
+      commitSha: sc.commitSha,
+      totalTests,
+      executedTests: fullRun.bundle.selectivePlan.testsToExecute.length,
+      reusedTests: fullRun.bundle.selectivePlan.testsEligibleForReuse.length,
+      passedTests: fullRun.bundle.evidenceLeaves.filter((l) => l.passed).length,
+      totalWallTimeMs: fullWallMs,
+      totalCpuMicros: fullCpuMicros,
+      timeSavedMs: 0,
+      speedupPercent: 0,
+      invalidationAccuracyPct: 100,
+      falseReuseCount: 0,
+      falseReuseRatePct: 0,
+      falsePassCount: 0,
+      falsePassRatePct: 0
+    };
+    const selectiveMetrics = {
+      mode: "selective_execution",
+      submissionLabel: sc.label,
+      commitSha: sc.commitSha,
+      totalTests,
+      executedTests: selRun.bundle.selectivePlan.testsToExecute.length,
+      reusedTests: selRun.bundle.selectivePlan.testsEligibleForReuse.length,
+      passedTests: selRun.bundle.evidenceLeaves.filter((l) => l.passed).length,
+      totalWallTimeMs: selWallMs,
+      totalCpuMicros: selCpuMicros,
+      timeSavedMs,
+      speedupPercent,
+      invalidationAccuracyPct: Number((correctDecisions / totalTests * 100).toFixed(2)),
+      falseReuseCount,
+      falseReuseRatePct: Number((falseReuseCount / totalTests * 100).toFixed(2)),
+      falsePassCount,
+      falsePassRatePct: Number((falsePassCount / totalTests * 100).toFixed(2))
+    };
+    trials.push({ scenario: sc.label, fullMode: fullMetrics, selectiveMode: selectiveMetrics });
+  }
+  const tamperExperiments = [];
+  const baselineCred = baseRun.credential;
+  const scoreTamper = structuredClone(baselineCred);
+  scoreTamper.payload.verifiedExecutionScore = baselineCred.payload.verifiedExecutionScore + 25;
+  scoreTamper.payload.maxExecutionScore = baselineCred.payload.maxExecutionScore + 25;
+  const r1 = verifyVeieCredential({
+    credentialId: scoreTamper.payload.credentialId,
+    credential: scoreTamper,
+    keyring: benchKeyring
+  });
+  tamperExperiments.push({
+    attackName: "Score inflation mutation on credential payload",
+    detected: !r1.overallValid,
+    detectedBy: "Ed25519 signature + score consistency verification",
+    details: r1.failureReasons.join(" | ")
+  });
+  const leafTamper = structuredClone(baselineCred);
+  leafTamper.publicBundleSummary.evidenceLeaves[0].outputDigest = sha256Hex("forged-output");
+  const r2 = verifyVeieCredential({
+    credentialId: leafTamper.payload.credentialId,
+    credential: leafTamper,
+    keyring: benchKeyring
+  });
+  tamperExperiments.push({
+    attackName: "Evidence leaf outputDigest post-execution mutation",
+    detected: !r2.overallValid,
+    detectedBy: "Leaf SHA-256 digest & RFC-6962 Merkle inclusion proof",
+    details: r2.failureReasons.join(" | ")
+  });
+  const commitTamper = structuredClone(baselineCred);
+  commitTamper.payload.commitSha = "main";
+  const r3 = verifyVeieCredential({
+    credentialId: commitTamper.payload.credentialId,
+    credential: commitTamper,
+    keyring: benchKeyring
+  });
+  tamperExperiments.push({
+    attackName: 'Replace pinned commit SHA with mutable branch "main"',
+    detected: !r3.overallValid,
+    detectedBy: "Immutable SHA-1/SHA-256 validator + Ed25519 signature",
+    details: r3.failureReasons.join(" | ")
+  });
+  const sigTamper = structuredClone(baselineCred);
+  sigTamper.signature.signatureBase64Url = "AAAA" + sigTamper.signature.signatureBase64Url.slice(4);
+  const r4 = verifyVeieCredential({
+    credentialId: sigTamper.payload.credentialId,
+    credential: sigTamper,
+    keyring: benchKeyring
+  });
+  tamperExperiments.push({
+    attackName: "Ed25519 signature forgery / bit-flip attack",
+    detected: !r4.overallValid,
+    detectedBy: "Ed25519 cryptographic signature verifier",
+    details: r4.failureReasons.join(" | ")
+  });
+  const avgWallTimeReductionPct = Number(
+    (trials.reduce((s, t) => s + t.selectiveMode.speedupPercent, 0) / trials.length).toFixed(2)
+  );
+  const avgCpuReductionPct = Number(
+    (trials.reduce((s, t) => {
+      const fCpu = Math.max(1, t.fullMode.totalCpuMicros);
+      return s + (fCpu - t.selectiveMode.totalCpuMicros) / fCpu * 100;
+    }, 0) / trials.length).toFixed(2)
+  );
+  const overallInvalidationAccuracyPct = Number(
+    (trials.reduce((s, t) => s + t.selectiveMode.invalidationAccuracyPct, 0) / trials.length).toFixed(2)
+  );
+  const overallFalseReuseRatePct = Number(
+    (trials.reduce((s, t) => s + t.selectiveMode.falseReuseRatePct, 0) / trials.length).toFixed(2)
+  );
+  const overallFalsePassRatePct = Number(
+    (trials.reduce((s, t) => s + t.selectiveMode.falsePassRatePct, 0) / trials.length).toFixed(2)
+  );
+  const tamperDetectionRatePct = Number(
+    (tamperExperiments.filter((e) => e.detected).length / tamperExperiments.length * 100).toFixed(2)
+  );
+  const report = {
+    schemaVersion: VEIE_SCHEMA_VERSION,
+    benchmarkId: `veie-bench-${sha256Hex((/* @__PURE__ */ new Date()).toISOString()).slice(0, 10)}`,
+    executedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    environmentFingerprint: health.environmentFingerprint,
+    sandboxIsolated: true,
+    trials,
+    aggregateMetrics: {
+      totalScenarios: trials.length,
+      avgWallTimeReductionPct,
+      avgCpuReductionPct,
+      overallInvalidationAccuracyPct,
+      overallFalseReuseRatePct,
+      overallFalsePassRatePct,
+      tamperDetectionRatePct
+    },
+    tamperExperiments
+  };
+  params.storage?.saveBenchmark(report);
+  params.storage?.appendAuditLog({
+    eventId: `veie-evt-${sha256Hex(report.benchmarkId).slice(0, 12)}`,
+    timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+    actorType: "system",
+    actorId: "veie-benchmark-runner",
+    action: "RESUBMISSION_BENCHMARK_COMPLETED",
+    details: `Executed ${trials.length} A/B resubmission scenarios (Invalidation Accuracy ${overallInvalidationAccuracyPct}%, Tamper Detection ${tamperDetectionRatePct}%).`
+  });
+  return report;
+}
+
+// src/veie/router.ts
+function createVeieRouter(deps) {
+  const router = express.Router();
+  const keyring = deps.keyring || new VeieKeyringManager();
+  const storage = deps.storage || new VeieStorage();
+  const resolveRunnerUrl = () => deps.getSandboxRunnerUrl?.() || process.env.SANDBOX_RUNNER_URL;
+  router.get("/status", async (_req, res) => {
+    try {
+      const health = await checkSandboxRunnerHealth(resolveRunnerUrl());
+      return res.json({
+        schemaVersion: VEIE_SCHEMA_VERSION,
+        signatureVersion: VEIE_SIGNATURE_VERSION,
+        sandboxHealth: health,
+        publicKeys: keyring.getPublicKeys(),
+        metrics: {
+          issuedCredentials: storage.listCredentials().length,
+          evidenceBundles: storage.listBundles().length,
+          benchmarksCompleted: storage.listBenchmarks().length
+        }
+      });
+    } catch (err) {
+      return res.status(500).json({ error: err?.message || "Unable to inspect VEIE status." });
+    }
+  });
+  router.get("/verify/:credentialId", (req, res) => {
+    try {
+      const credentialId = decodeURIComponent(String(req.params.credentialId || "")).trim();
+      if (!credentialId) {
+        return res.status(400).json({ error: "Credential ID is required." });
+      }
+      const credential = storage.getCredential(credentialId);
+      const bundle = credential ? storage.getBundle(credential.payload.bundleId) : void 0;
+      const report = verifyVeieCredential({
+        credentialId,
+        credential,
+        keyring,
+        bundle
+      });
+      if (!credential) {
+        return res.status(404).json({ report });
+      }
+      return res.json({
+        report,
+        publicBundleSummary: credential.publicBundleSummary
+      });
+    } catch (err) {
+      return res.status(500).json({ error: err?.message || "Verification failed." });
+    }
+  });
+  router.post("/verify/:credentialId/rerun", deps.requireAdmin, async (req, res) => {
+    try {
+      const credentialId = decodeURIComponent(String(req.params.credentialId || "")).trim();
+      const credential = storage.getCredential(credentialId);
+      if (!credential) {
+        return res.status(404).json({ error: "VEIE credential not found." });
+      }
+      const snapshot = storage.getWorkspaceSnapshot(credential.payload.sourceSnapshotId);
+      if (!snapshot) {
+        return res.status(409).json({
+          error: "Workspace files snapshot not stored locally for controlled rerun."
+        });
+      }
+      const health = await checkSandboxRunnerHealth(resolveRunnerUrl());
+      if (!health.available) {
+        return res.status(503).json({
+          error: health.reason || "Isolated sandbox runner service unavailable."
+        });
+      }
+      const rerunReport = await performControlledRerun({
+        credential,
+        files: snapshot.files,
+        testCases: snapshot.testCases,
+        environmentImage: health.environmentImage,
+        sandboxRunnerUrl: resolveRunnerUrl()
+      });
+      storage.appendAuditLog({
+        eventId: `veie-evt-${sha256Hex(`${credentialId}|rerun|${Date.now()}`).slice(0, 12)}`,
+        timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+        actorType: "verifier",
+        actorId: req.authUser?.uid || "admin",
+        action: "CONTROLLED_RERUN_EXECUTED",
+        details: `Controlled sandbox rerun for ${credentialId}: allMatchedOriginalDigests=${rerunReport.allMatchedOriginalDigests}.`,
+        digestRef: credential.payload.merkleRoot
+      });
+      return res.json({ rerunReport });
+    } catch (err) {
+      const msg = String(err?.message || "Controlled rerun failed.");
+      const status = msg.includes("SANDBOX_RUNNER_URL") || msg.includes("unavailable") ? 503 : 500;
+      return res.status(status).json({ error: msg });
+    }
+  });
+  router.post("/evaluate", deps.requireAuth, async (req, res) => {
+    try {
+      const authUser = req.authUser;
+      const isAdminCaller = Boolean(req.isAdminCaller);
+      const body = req.body || {};
+      if (!body.repositoryUrl || !Array.isArray(body.testCases) || !Array.isArray(body.rubricRequirements)) {
+        return res.status(400).json({
+          error: "repositoryUrl, testCases, and rubricRequirements are required."
+        });
+      }
+      if (!isAdminCaller && (body.deterministicHiddenSeed || body.humanApproval)) {
+        return res.status(403).json({
+          error: "Only administrators may override human approval decisions or hidden seed parameters."
+        });
+      }
+      const health = await checkSandboxRunnerHealth(resolveRunnerUrl());
+      if (!health.available) {
+        return res.status(503).json({
+          error: health.reason || "Isolated sandbox runner service is unavailable. Execution cannot run inside the API process."
+        });
+      }
+      const opaqueStudentId = isAdminCaller && typeof body.studentIdentifier === "string" && body.studentIdentifier.trim() ? body.studentIdentifier.trim() : `stu_${sha256Hex(`virintern-opaque:${authUser?.uid || "anonymous"}`).slice(0, 12)}`;
+      const result = await runVeieAssessmentPipeline(
+        {
+          submissionId: String(body.submissionId || `veie-sub-${Date.now()}`),
+          studentIdentifier: opaqueStudentId,
+          studentName: String(body.studentName || authUser?.name || "VirIntern Candidate"),
+          domainId: String(body.domainId || "software-engineering"),
+          domainName: String(body.domainName || "Software Engineering"),
+          rubricVersion: String(body.rubricVersion || "veie-rubric-1.0"),
+          repositoryUrl: String(body.repositoryUrl),
+          commitSha: body.commitSha ? String(body.commitSha) : void 0,
+          gitHubRef: body.gitHubRef ? String(body.gitHubRef) : void 0,
+          branchHint: body.branchHint ? String(body.branchHint) : void 0,
+          files: body.files,
+          testCases: body.testCases,
+          rubricRequirements: body.rubricRequirements,
+          includeHiddenTests: Boolean(body.includeHiddenTests),
+          deterministicHiddenSeed: isAdminCaller ? body.deterministicHiddenSeed : void 0,
+          baselineBundleId: body.baselineBundleId ? String(body.baselineBundleId) : void 0,
+          explicitFullRerun: Boolean(body.explicitFullRerun),
+          qualitativeFeedback: body.qualitativeFeedback,
+          humanApproval: isAdminCaller ? body.humanApproval : void 0,
+          sandboxRunnerUrl: resolveRunnerUrl(),
+          issueCredential: body.issueCredential !== false
+        },
+        { keyring, storage }
+      );
+      return res.json({
+        success: true,
+        sourceCapture: result.sourceCapture,
+        sourceDiff: result.sourceDiff,
+        dependencyGraph: result.dependencyGraph,
+        bundle: result.bundle,
+        credential: result.credential
+      });
+    } catch (err) {
+      const msg = String(err?.message || "VEIE evaluation failed.");
+      if (msg.includes("SANDBOX_RUNNER_URL") || msg.includes("unavailable")) {
+        return res.status(503).json({ error: msg });
+      }
+      if (msg.includes("Mutable") || msg.includes("GitHub") || msg.includes("required") || msg.includes("Invalid")) {
+        return res.status(400).json({ error: msg });
+      }
+      return res.status(500).json({ error: msg });
+    }
+  });
+  router.get("/admin/overview", deps.requireAdmin, async (_req, res) => {
+    try {
+      const sandboxHealth = await checkSandboxRunnerHealth(resolveRunnerUrl());
+      return res.json({
+        schemaVersion: VEIE_SCHEMA_VERSION,
+        signatureVersion: VEIE_SIGNATURE_VERSION,
+        sandboxHealth,
+        publicKeys: keyring.getPublicKeys(),
+        credentials: storage.listCredentials(),
+        bundles: storage.listBundles(),
+        hiddenCommitments: storage.listHiddenCommitments(),
+        benchmarks: storage.listBenchmarks(),
+        auditLogs: storage.listAuditLogs()
+      });
+    } catch (err) {
+      return res.status(500).json({ error: err?.message || "Unable to load VEIE admin overview." });
+    }
+  });
+  router.get("/admin/bundles/:bundleId", deps.requireAdmin, (req, res) => {
+    const bundle = storage.getBundle(String(req.params.bundleId || ""));
+    if (!bundle) {
+      return res.status(404).json({ error: "VEIE evidence bundle not found." });
+    }
+    return res.json({ bundle });
+  });
+  router.post("/admin/keys/rotate", deps.requireAdmin, (req, res) => {
+    try {
+      const nextKey = keyring.rotateKey();
+      storage.appendAuditLog({
+        eventId: `veie-evt-${sha256Hex(`${nextKey.keyId}|rotate|${Date.now()}`).slice(0, 12)}`,
+        timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+        actorType: "admin",
+        actorId: req.authUser?.uid || "admin",
+        action: "SIGNING_KEY_ROTATED",
+        details: `Rotated Ed25519 signing key; new active keyId=${nextKey.keyId}.`,
+        digestRef: nextKey.keyId
+      });
+      return res.json({
+        activeKey: nextKey,
+        publicKeys: keyring.getPublicKeys()
+      });
+    } catch (err) {
+      return res.status(500).json({ error: err?.message || "Key rotation failed." });
+    }
+  });
+  router.post("/admin/keys/:keyId/revoke", deps.requireAdmin, (req, res) => {
+    try {
+      const keyId = String(req.params.keyId || "").trim();
+      const revoked = keyring.revokeKey(keyId);
+      storage.appendAuditLog({
+        eventId: `veie-evt-${sha256Hex(`${keyId}|revoke|${Date.now()}`).slice(0, 12)}`,
+        timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+        actorType: "admin",
+        actorId: req.authUser?.uid || "admin",
+        action: "SIGNING_KEY_REVOKED",
+        details: `Revoked Ed25519 signing key ${keyId}; replacement active key issued.`,
+        digestRef: keyId
+      });
+      return res.json({
+        revokedKey: revoked,
+        publicKeys: keyring.getPublicKeys()
+      });
+    } catch (err) {
+      return res.status(404).json({ error: err?.message || "Signing key not found." });
+    }
+  });
+  router.post("/admin/credentials/:credentialId/revoke", deps.requireAdmin, (req, res) => {
+    try {
+      const credentialId = String(req.params.credentialId || "").trim();
+      const reason = String(req.body?.reason || "Revoked by administrator review.").trim();
+      const existing = storage.getCredential(credentialId);
+      if (!existing) {
+        return res.status(404).json({ error: "Credential not found." });
+      }
+      const updatedPayload = {
+        ...existing.payload,
+        status: "revoked",
+        revokedReason: reason
+      };
+      const updatedSig = keyring.signPayload(updatedPayload);
+      const updatedCred = {
+        ...existing,
+        payload: updatedPayload,
+        signature: updatedSig
+      };
+      storage.saveCredential(updatedCred);
+      storage.appendAuditLog({
+        eventId: `veie-evt-${sha256Hex(`${credentialId}|revoked|${Date.now()}`).slice(0, 12)}`,
+        timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+        actorType: "admin",
+        actorId: req.authUser?.uid || "admin",
+        action: "CREDENTIAL_REVOKED",
+        details: `Revoked VEIE credential ${credentialId}: ${reason}`,
+        digestRef: existing.payload.merkleRoot
+      });
+      return res.json({ credential: updatedCred });
+    } catch (err) {
+      return res.status(500).json({ error: err?.message || "Credential revocation failed." });
+    }
+  });
+  router.post("/admin/benchmarks/run", deps.requireAdmin, async (_req, res) => {
+    try {
+      const report = await runResubmissionBenchmarkSuite({
+        sandboxRunnerUrl: resolveRunnerUrl(),
+        storage
+      });
+      return res.json({ report });
+    } catch (err) {
+      const msg = String(err?.message || "Benchmark suite failed.");
+      const status = msg.includes("SANDBOX_RUNNER_URL") || msg.includes("reachable") ? 503 : 500;
+      return res.status(status).json({ error: msg });
+    }
+  });
+  return { router, keyring, storage };
+}
+
 // server.ts
 var hostHasRazorpayKeyId = Boolean(String(process.env.RAZORPAY_KEY_ID || "").trim());
 var hostHasRazorpayKeySecret = Boolean(String(process.env.RAZORPAY_KEY_SECRET || "").trim());
@@ -1791,7 +4312,7 @@ if (hasSplitRazorpayCredentialSource) {
     `[Razorpay][config] Credential source mismatch: keySource=${razorpayKeySource} secretSource=${razorpaySecretSource} keyId=${maskRazorpayKeyId(process.env.RAZORPAY_KEY_ID)}`
   );
 }
-var app = express();
+var app = express2();
 app.disable("x-powered-by");
 app.set("trust proxy", 1);
 var port = parseInt(process.env.PORT || "3000", 10);
@@ -1817,14 +4338,14 @@ app.use((req, _res, next) => {
   next();
 });
 app.use(
-  express.json({
+  express2.json({
     limit: "50mb",
     verify: (req, _res, buf) => {
       req.rawBody = buf.toString("utf8");
     }
   })
 );
-app.use(express.urlencoded({ extended: true, limit: "50mb" }));
+app.use(express2.urlencoded({ extended: true, limit: "50mb" }));
 var geminiApiKey = process.env.GEMINI_API_KEY;
 var aiClient = null;
 function getGeminiClient() {
@@ -1841,25 +4362,25 @@ function getGeminiClient() {
   }
   return aiClient;
 }
-var BUNDLED_DATA_DIR = path2.resolve(process.cwd(), ".data");
-var DATA_DIR = process.env.VIRINTERN_DATA_DIR ? path2.resolve(process.env.VIRINTERN_DATA_DIR) : isServerlessRuntime ? path2.join("/tmp", ".virintern-data") : BUNDLED_DATA_DIR;
-if (!fs.existsSync(DATA_DIR)) {
+var BUNDLED_DATA_DIR = path5.resolve(process.cwd(), ".data");
+var DATA_DIR = process.env.VIRINTERN_DATA_DIR ? path5.resolve(process.env.VIRINTERN_DATA_DIR) : isServerlessRuntime ? path5.join("/tmp", ".virintern-data") : BUNDLED_DATA_DIR;
+if (!fs3.existsSync(DATA_DIR)) {
   try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs3.mkdirSync(DATA_DIR, { recursive: true });
   } catch (e) {
   }
 }
 function loadJsonFile(filename, fallback) {
   try {
-    const filePath = path2.join(DATA_DIR, filename);
-    if (fs.existsSync(filePath)) {
-      const data = fs.readFileSync(filePath, "utf-8");
+    const filePath = path5.join(DATA_DIR, filename);
+    if (fs3.existsSync(filePath)) {
+      const data = fs3.readFileSync(filePath, "utf-8");
       return JSON.parse(data);
     }
     if (DATA_DIR !== BUNDLED_DATA_DIR) {
-      const bundledPath = path2.join(BUNDLED_DATA_DIR, filename);
-      if (fs.existsSync(bundledPath)) {
-        const data = fs.readFileSync(bundledPath, "utf-8");
+      const bundledPath = path5.join(BUNDLED_DATA_DIR, filename);
+      if (fs3.existsSync(bundledPath)) {
+        const data = fs3.readFileSync(bundledPath, "utf-8");
         return JSON.parse(data);
       }
     }
@@ -1870,17 +4391,17 @@ function loadJsonFile(filename, fallback) {
 }
 function saveJsonFile(filename, data) {
   try {
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
+    if (!fs3.existsSync(DATA_DIR)) {
+      fs3.mkdirSync(DATA_DIR, { recursive: true });
     }
-    const filePath = path2.join(DATA_DIR, filename);
+    const filePath = path5.join(DATA_DIR, filename);
     const tmpPath = `${filePath}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf-8");
-    fs.renameSync(tmpPath, filePath);
+    fs3.writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf-8");
+    fs3.renameSync(tmpPath, filePath);
   } catch (err) {
     try {
-      const filePath = path2.join(DATA_DIR, filename);
-      fs.writeFileSync(filePath, JSON.stringify(data, null, 2), "utf-8");
+      const filePath = path5.join(DATA_DIR, filename);
+      fs3.writeFileSync(filePath, JSON.stringify(data, null, 2), "utf-8");
     } catch (innerErr) {
       console.warn(`Could not save ${filename}:`, innerErr);
     }
@@ -2079,18 +4600,15 @@ var offersStore = new Map(
 var purchasesStore = new Map(
   Object.entries(loadJsonFile("purchases.json", {}))
 );
-var processedCashfreeEventsStore = new Set(
-  loadJsonFile("processed_cashfree_events.json", [])
-);
 var processedRazorpayEventsStore = new Set(
   loadJsonFile("processed_razorpay_events.json", [])
 );
-var STORE_ASSETS_PUBLIC_DIR = path2.join(DATA_DIR, "store_assets", "public");
-var STORE_ASSETS_PRIVATE_DIR = path2.join(DATA_DIR, "store_assets", "private");
+var STORE_ASSETS_PUBLIC_DIR = path5.join(DATA_DIR, "store_assets", "public");
+var STORE_ASSETS_PRIVATE_DIR = path5.join(DATA_DIR, "store_assets", "private");
 for (const dirPath of [STORE_ASSETS_PUBLIC_DIR, STORE_ASSETS_PRIVATE_DIR]) {
-  if (!fs.existsSync(dirPath)) {
+  if (!fs3.existsSync(dirPath)) {
     try {
-      fs.mkdirSync(dirPath, { recursive: true });
+      fs3.mkdirSync(dirPath, { recursive: true });
     } catch {
     }
   }
@@ -2250,7 +4768,7 @@ async function verifyFirebaseAuthRequest(req, options) {
       return null;
     }
   }
-  const tokenKey = crypto3.createHash("sha256").update(idToken).digest("hex");
+  const tokenKey = crypto6.createHash("sha256").update(idToken).digest("hex");
   const cached = verifiedTokenCache.get(tokenKey);
   if (cached && cached.expiresAt > Date.now()) {
     return cached.user;
@@ -2436,7 +4954,7 @@ async function getOptionalServiceAccountAccessToken() {
       })
     );
     const signingInput = `${header}.${payload}`;
-    const signer = crypto3.createSign("RSA-SHA256");
+    const signer = crypto6.createSign("RSA-SHA256");
     signer.update(signingInput);
     const signature = base64UrlEncode(signer.sign(parsed.private_key));
     const assertion = `${signingInput}.${signature}`;
@@ -3557,7 +6075,7 @@ app.post("/api/evaluations/submit-and-evaluate", requireAuth, async (req, res) =
     }
     const userId = isAdminCaller ? requestedUserId : authUser.uid;
     const rawSubId = String(submission.submissionId || submission.id || "").trim();
-    const submissionId = rawSubId && /^[a-zA-Z0-9_-]{1,128}$/.test(rawSubId) ? rawSubId : `sub_${crypto3.randomUUID()}`;
+    const submissionId = rawSubId && /^[a-zA-Z0-9_-]{1,128}$/.test(rawSubId) ? rawSubId : `sub_${crypto6.randomUUID()}`;
     const storedUser = usersStore.get(userId);
     const userName = String((submission.userName && submission.userName !== "Intern" ? submission.userName : "") || storedUser?.name || authUser.displayName || "Intern");
     const userEmail = String(submission.userEmail || storedUser?.email || authUser.email || "");
@@ -3775,7 +6293,7 @@ app.post("/api/submissions", requireAuth, (req, res) => {
       return res.status(403).json({ error: "Students cannot self-assign review or approval status." });
     }
     const rawSubId = String(submission.submissionId || submission.id || "").trim();
-    const submissionId = rawSubId && /^[a-zA-Z0-9_-]{1,128}$/.test(rawSubId) ? rawSubId : `sub_${crypto3.randomUUID()}`;
+    const submissionId = rawSubId && /^[a-zA-Z0-9_-]{1,128}$/.test(rawSubId) ? rawSubId : `sub_${crypto6.randomUUID()}`;
     const existing = submissionsStore.get(submissionId);
     if (existing && existing.userId !== targetUserId && !isAdminCaller) {
       return res.status(403).json({ error: "Submission ID belongs to another student." });
@@ -4006,7 +6524,7 @@ app.post("/api/admin/verify-submission", requireAdmin, (req, res) => {
     evaluationsStore.set(evalId, evaluationItem);
     saveJsonFile("evaluations.json", Object.fromEntries(evaluationsStore));
     const auditLog = {
-      id: `audit_${crypto3.randomUUID()}`,
+      id: `audit_${crypto6.randomUUID()}`,
       adminId,
       action: "ADMIN_MANUAL_VERIFICATION",
       targetType: "SUBMISSION",
@@ -4411,7 +6929,7 @@ app.post("/api/admin/override-evaluation", requireAdmin, (req, res) => {
       broadcastEvent("submission_verified", { submission: sub, evaluation });
     }
     const auditLog = {
-      id: `audit_${crypto3.randomUUID()}`,
+      id: `audit_${crypto6.randomUUID()}`,
       adminId,
       action: "ADMIN_SCORE_OVERRIDE",
       targetType: "EVALUATION",
@@ -4457,7 +6975,7 @@ app.post("/api/admin/flag-submission", requireAdmin, (req, res) => {
       saveJsonFile("submissions.json", Object.fromEntries(submissionsStore));
     }
     const auditLog = {
-      id: `audit_${crypto3.randomUUID()}`,
+      id: `audit_${crypto6.randomUUID()}`,
       adminId,
       action: "FLAG_SUSPICIOUS_SUBMISSION",
       targetType: "SUBMISSION",
@@ -5149,7 +7667,7 @@ app.post("/api/opportunities", async (req, res) => {
       validatedExternalUrl = check.normalizedUrl;
     }
     const requestedId = typeof data.id === "string" && /^[a-zA-Z0-9_\-]{1,128}$/.test(data.id.trim()) ? data.id.trim() : "";
-    const id = requestedId || `opp_${Date.now()}_${crypto3.randomBytes(4).toString("hex")}`;
+    const id = requestedId || `opp_${Date.now()}_${crypto6.randomBytes(4).toString("hex")}`;
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const toList = (val) => Array.isArray(val) ? val.map((v) => String(v).trim()).filter(Boolean).slice(0, 30) : [];
     const item = {
@@ -5569,7 +8087,7 @@ app.post("/api/document-templates", requireAdmin, async (req, res) => {
     documentTemplatesStore.set(templateId, savedTemplate);
     saveJsonFile("document_templates.json", Object.fromEntries(documentTemplatesStore));
     auditLogsStore.unshift({
-      id: `audit_${Date.now()}_${crypto3.randomBytes(4).toString("hex")}`,
+      id: `audit_${Date.now()}_${crypto6.randomBytes(4).toString("hex")}`,
       adminId: authUser.uid,
       action: existing ? "DOCUMENT_TEMPLATE_UPDATED" : "DOCUMENT_TEMPLATE_CREATED",
       targetType: "TEMPLATE",
@@ -5609,7 +8127,7 @@ app.patch("/api/document-templates/:templateId/status", requireAdmin, async (req
     documentTemplatesStore.set(templateId, updated);
     saveJsonFile("document_templates.json", Object.fromEntries(documentTemplatesStore));
     auditLogsStore.unshift({
-      id: `audit_${Date.now()}_${crypto3.randomBytes(4).toString("hex")}`,
+      id: `audit_${Date.now()}_${crypto6.randomBytes(4).toString("hex")}`,
       adminId: authUser.uid,
       action: isActive ? "DOCUMENT_TEMPLATE_ACTIVATED" : "DOCUMENT_TEMPLATE_DEACTIVATED",
       targetType: "TEMPLATE",
@@ -6128,7 +8646,7 @@ app.post("/api/documents/:documentId/reissue", async (req, res) => {
       ]);
     }
     auditLogsStore.unshift({
-      id: `audit_${Date.now()}_${crypto3.randomBytes(4).toString("hex")}`,
+      id: `audit_${Date.now()}_${crypto6.randomBytes(4).toString("hex")}`,
       adminId: authUser.uid,
       action: "DOCUMENT_REISSUED",
       targetType: "DOCUMENT",
@@ -6239,15 +8757,6 @@ app.post("/api/certificates", async (req, res) => {
     return res.status(500).json({ error: err.message });
   }
 });
-function getRequestOrigin(req) {
-  const originHeader = String(req.headers.origin || "").trim();
-  if (originHeader && /^https?:\/\//i.test(originHeader)) {
-    return originHeader.replace(/\/+$/, "");
-  }
-  const proto = String(req.headers["x-forwarded-proto"] || req.protocol || "http").split(",")[0].trim();
-  const host = String(req.headers["x-forwarded-host"] || req.headers.host || `localhost:${port}`).split(",")[0].trim();
-  return `${proto}://${host}`.replace(/\/+$/, "");
-}
 function sanitizeProductForCaller(p, isAdminCaller) {
   const hasGoogleDriveDelivery = Boolean(
     p.googleDriveFileId && isValidGoogleDriveFileId(p.googleDriveFileId) || p.googleDriveUrl && extractGoogleDriveFileId(p.googleDriveUrl).fileId
@@ -6297,8 +8806,6 @@ function finalizeVerifiedPurchase(purchase, details) {
     return false;
   }
   const now = (/* @__PURE__ */ new Date()).toISOString();
-  if (details.cfOrderId) purchase.cfOrderId = details.cfOrderId;
-  if (details.cfPaymentId) purchase.transactionId = details.cfPaymentId;
   if (details.razorpayOrderId) purchase.razorpayOrderId = details.razorpayOrderId;
   if (details.razorpayPaymentId) {
     purchase.razorpayPaymentId = details.razorpayPaymentId;
@@ -6340,22 +8847,14 @@ function finalizeVerifiedPurchase(purchase, details) {
   });
   return true;
 }
-function finalizeVerifiedCashfreePurchase(purchase, details) {
-  return finalizeVerifiedPurchase(purchase, details);
-}
 app.get("/api/payments/gateway-status", (_req, res) => {
-  const cf = getCashfreeConfig();
   const rzp = getRazorpayConfig();
   return res.json({
-    gateway: "cashfree",
-    configured: cf.configured,
-    env: cf.env,
-    mode: cf.mode,
-    cashfree: {
-      configured: cf.configured,
-      env: cf.env,
-      mode: cf.mode
-    },
+    gateway: "razorpay",
+    configured: rzp.configured,
+    env: rzp.env,
+    mode: rzp.mode,
+    keyId: rzp.configured ? rzp.keyId : void 0,
     razorpay: {
       configured: rzp.configured,
       env: rzp.env,
@@ -6626,7 +9125,7 @@ app.get("/api/store/assets/public/:assetId", (req, res) => {
       return res.status(404).json({ error: "Public store asset not found." });
     }
     const filePath = resolveContainedAssetPath(STORE_ASSETS_PUBLIC_DIR, meta.storedFileName);
-    if (!filePath || !fs.existsSync(filePath)) {
+    if (!filePath || !fs3.existsSync(filePath)) {
       return res.status(404).json({ error: "Asset file missing on disk." });
     }
     res.setHeader("Content-Type", meta.mimeType || "application/octet-stream");
@@ -6643,7 +9142,7 @@ app.get("/api/store/assets/public/:assetId", (req, res) => {
         `inline; filename="${sanitizeUploadFileName(meta.originalFileName)}"`
       );
     }
-    return fs.createReadStream(filePath).pipe(res);
+    return fs3.createReadStream(filePath).pipe(res);
   } catch (err) {
     return res.status(500).json({ error: err.message });
   }
@@ -6654,7 +9153,7 @@ function buildPurchaseAccessResponse(purchase) {
   const fileId = product?.digitalFileId || purchase.digitalFileIdSnapshot;
   const fileMeta = fileId && isValidAssetId(fileId) ? storeAssetsStore.get(fileId) : void 0;
   const deliverableAvailable = Boolean(
-    fileMeta && fileMeta.kind === "deliverable" && resolveContainedAssetPath(STORE_ASSETS_PRIVATE_DIR, fileMeta.storedFileName) && fs.existsSync(resolveContainedAssetPath(STORE_ASSETS_PRIVATE_DIR, fileMeta.storedFileName))
+    fileMeta && fileMeta.kind === "deliverable" && resolveContainedAssetPath(STORE_ASSETS_PRIVATE_DIR, fileMeta.storedFileName) && fs3.existsSync(resolveContainedAssetPath(STORE_ASSETS_PRIVATE_DIR, fileMeta.storedFileName))
   );
   return {
     success: true,
@@ -6791,12 +9290,12 @@ app.get("/api/store/purchases/:purchaseId/download", async (req, res) => {
     res.setHeader("Cache-Control", "private, no-store, max-age=0");
     if (fileMeta && fileMeta.kind === "deliverable") {
       const filePath = resolveContainedAssetPath(STORE_ASSETS_PRIVATE_DIR, fileMeta.storedFileName);
-      if (filePath && fs.existsSync(filePath)) {
+      if (filePath && fs3.existsSync(filePath)) {
         const safeName = sanitizeUploadFileName(fileMeta.originalFileName);
         const mode = req.query.mode === "inline" ? "inline" : "attachment";
         res.setHeader("Content-Type", fileMeta.mimeType || "application/octet-stream");
         res.setHeader("Content-Disposition", `${mode}; filename="${safeName}"`);
-        return fs.createReadStream(filePath).pipe(res);
+        return fs3.createReadStream(filePath).pipe(res);
       }
     }
     const escapeHtml = (s) => String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -7066,453 +9565,6 @@ app.get("/api/purchases", async (req, res) => {
         )
       )
     });
-  } catch (err) {
-    return res.status(500).json({ error: err.message });
-  }
-});
-app.post("/api/payments/cashfree/create-order", paymentRateLimiter, async (req, res) => {
-  try {
-    const authUser = await verifyFirebaseAuthRequest(req);
-    const { productId, couponCode, userName, customerEmail, customerPhone, returnTab } = req.body || {};
-    const requestedProductKey = String(productId || "").trim();
-    const fsAuth = await resolveFirestoreRestAuth(req);
-    let product = paidProductsStore.get(requestedProductKey);
-    if (!product && fsAuth && requestedProductKey) {
-      const isAdminCaller = await isServerAuthorizedAdminForRequest(req, authUser);
-      product = await fetchSingleFirestorePaidProduct(
-        requestedProductKey,
-        fsAuth.token,
-        fsAuth.isServiceAccount || isAdminCaller
-      ) || void 0;
-    }
-    if (!product) {
-      return res.status(404).json({ error: "Selected paid product was not found." });
-    }
-    if (fsAuth && couponCode) {
-      await syncOffersFromFirestoreRest(fsAuth.token, fsAuth.isServiceAccount);
-    }
-    if (!isProductActiveForPurchaseServer(product)) {
-      return res.status(400).json({ error: "This offering is inactive, unpublished, or its promotional window has expired." });
-    }
-    const isStoreOrder = product.catalogScope === "store" || returnTab === "store";
-    if (!authUser && !isStoreOrder) {
-      return res.status(401).json({ error: "Sign in with your verified account to start checkout." });
-    }
-    const requestedEmail = String(customerEmail || authUser?.email || "").trim().toLowerCase();
-    if (!isValidCustomerEmail(requestedEmail)) {
-      return res.status(400).json({
-        error: "A valid customer email address is required for order confirmation and access retrieval."
-      });
-    }
-    const emailHash = crypto3.createHash("sha256").update(requestedEmail).digest("hex").slice(0, 16);
-    const effectiveUid = authUser?.uid || `guest_${emailHash}`;
-    const effectiveName = String(
-      userName || authUser?.displayName || requestedEmail.split("@")[0] || "VirIntern Customer"
-    ).trim().slice(0, 100);
-    const existingActivePurchase = Array.from(purchasesStore.values()).find(
-      (p) => p.productId === product.id && p.status === "successful" && p.accessStatus === "granted" && (p.userId === effectiveUid || p.userEmail.trim().toLowerCase() === requestedEmail)
-    );
-    if (existingActivePurchase) {
-      return res.status(409).json({
-        error: `Active access for "${product.name}" has already been unlocked for ${requestedEmail}. Use Retrieve Purchase to open it.`,
-        purchase: sanitizePurchaseForClient(existingActivePurchase, true)
-      });
-    }
-    const evaluation = evaluateCouponOnServer(product, couponCode);
-    if (couponCode && !evaluation.valid) {
-      return res.status(400).json({ error: evaluation.reason || "Coupon validation failed." });
-    }
-    const cf = getCashfreeConfig();
-    const now = (/* @__PURE__ */ new Date()).toISOString();
-    const purchaseId = `pur_${effectiveUid}_${Date.now()}`;
-    const orderId = `CF_${effectiveUid.replace(/[^a-zA-Z0-9]/g, "").slice(0, 8)}_${Date.now()}`;
-    const parsedDrive = product.googleDriveUrl ? parseGoogleDriveProductUrl(product.googleDriveUrl) : null;
-    const resolvedDriveId = (product.googleDriveFileId && isValidGoogleDriveFileId(product.googleDriveFileId) ? product.googleDriveFileId : void 0) || (parsedDrive && parsedDrive.ok ? parsedDrive.fileId : void 0);
-    const resolvedDriveAccessUrl = resolvedDriveId ? buildGoogleDriveAccessUrl(resolvedDriveId, {
-      isFolder: parsedDrive && parsedDrive.ok ? parsedDrive.isFolder : false,
-      originalUrl: product.googleDriveUrl
-    }) : void 0;
-    const snapshotFields = {
-      catalogScopeSnapshot: product.catalogScope || "career_kit",
-      productThumbnailSnapshot: product.thumbnailUrl || void 0,
-      digitalFileIdSnapshot: product.digitalFileId || void 0,
-      digitalFileNameSnapshot: product.digitalFileName || void 0,
-      digitalFormatSnapshot: product.digitalFormat || void 0,
-      googleDriveUrlSnapshot: resolvedDriveAccessUrl,
-      googleDriveFileIdSnapshot: resolvedDriveId
-    };
-    if (!cf.configured) {
-      const pendingRecord = {
-        id: purchaseId,
-        orderId,
-        paymentGateway: "cashfree",
-        userId: effectiveUid,
-        userName: effectiveName,
-        userEmail: requestedEmail,
-        productId: product.id,
-        productName: product.name,
-        productCategory: product.category,
-        accessDuration: product.accessDuration || "Lifetime",
-        ...snapshotFields,
-        originalPrice: product.originalPrice,
-        sellingPriceAtPurchase: product.sellingPrice,
-        offerId: evaluation.offer?.id,
-        couponCode: evaluation.offer?.couponCode || (couponCode ? String(couponCode).trim().toUpperCase() : void 0),
-        offerTitle: evaluation.offer?.title,
-        offerDiscount: evaluation.discountAmount,
-        finalAmount: evaluation.finalAmount,
-        currency: "INR",
-        status: "pending",
-        accessStatus: "none",
-        failureReason: "Cashfree gateway credentials (CASHFREE_APP_ID / CASHFREE_SECRET_KEY / CASHFREE_ENV) are not configured on the server.",
-        createdAt: now,
-        updatedAt: now
-      };
-      purchasesStore.set(purchaseId, pendingRecord);
-      saveJsonFile("purchases.json", Object.fromEntries(purchasesStore));
-      const safePending2 = sanitizePurchaseForClient(pendingRecord, false);
-      broadcastEvent("purchases_updated", { purchase: safePending2 });
-      return res.status(503).json({
-        gateway: "cashfree",
-        gatewayConfigured: false,
-        error: "Cashfree Payment Gateway is not configured yet. Set CASHFREE_APP_ID, CASHFREE_SECRET_KEY, and CASHFREE_ENV on the server.",
-        purchase: safePending2
-      });
-    }
-    if (evaluation.finalAmount < 1) {
-      return res.status(400).json({
-        error: "Payable total is below gateway minimum (\u20B91.00). Contact administrator for zero-cost grant."
-      });
-    }
-    const origin = getRequestOrigin(req);
-    const safeReturnTab = isStoreOrder ? "store" : "career";
-    const returnUrl = `${origin}/?tab=${safeReturnTab}&payment_status=verify&order_id={order_id}&purchase_id=${encodeURIComponent(purchaseId)}`;
-    const orderMeta = {
-      return_url: returnUrl
-    };
-    if (origin.startsWith("https://")) {
-      orderMeta.notify_url = `${origin}/api/payments/cashfree/webhook`;
-    }
-    const cfRes = await fetch(`${cf.baseUrl}/orders`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-api-version": cf.apiVersion,
-        "x-client-id": cf.appId,
-        "x-client-secret": cf.secretKey
-      },
-      body: JSON.stringify({
-        order_id: orderId,
-        order_amount: Number(evaluation.finalAmount.toFixed(2)),
-        order_currency: "INR",
-        customer_details: {
-          customer_id: effectiveUid,
-          customer_name: effectiveName,
-          customer_email: requestedEmail,
-          customer_phone: sanitizeCustomerPhone(customerPhone)
-        },
-        order_meta: orderMeta,
-        order_note: `VirIntern purchase for ${product.name}`.slice(0, 200),
-        order_tags: {
-          purchaseId,
-          productId: product.id,
-          userId: effectiveUid,
-          customerEmail: requestedEmail,
-          couponCode: evaluation.offer?.couponCode || ""
-        }
-      })
-    });
-    const cfBody = await cfRes.json().catch(() => ({}));
-    if (!cfRes.ok || !cfBody?.payment_session_id) {
-      const reason = cfBody?.message || cfBody?.error?.message || "Failed to create Cashfree payment order.";
-      return res.status(502).json({ error: reason, gatewayConfigured: true });
-    }
-    const pendingPurchase = {
-      id: purchaseId,
-      orderId: String(cfBody.order_id || orderId),
-      cfOrderId: cfBody.cf_order_id ? String(cfBody.cf_order_id) : void 0,
-      paymentSessionId: String(cfBody.payment_session_id),
-      paymentGateway: "cashfree",
-      userId: effectiveUid,
-      userName: effectiveName,
-      userEmail: requestedEmail,
-      productId: product.id,
-      productName: product.name,
-      productCategory: product.category,
-      accessDuration: product.accessDuration || "Lifetime",
-      ...snapshotFields,
-      originalPrice: product.originalPrice,
-      sellingPriceAtPurchase: product.sellingPrice,
-      offerId: evaluation.offer?.id,
-      couponCode: evaluation.offer?.couponCode,
-      offerTitle: evaluation.offer?.title,
-      offerDiscount: evaluation.discountAmount,
-      finalAmount: evaluation.finalAmount,
-      currency: "INR",
-      status: "pending",
-      accessStatus: "none",
-      createdAt: now,
-      updatedAt: now
-    };
-    purchasesStore.set(purchaseId, pendingPurchase);
-    saveJsonFile("purchases.json", Object.fromEntries(purchasesStore));
-    const safePending = sanitizePurchaseForClient(pendingPurchase, false);
-    broadcastEvent("purchases_updated", { purchase: safePending });
-    return res.json({
-      success: true,
-      gateway: "cashfree",
-      gatewayConfigured: true,
-      mode: cf.mode,
-      env: cf.env,
-      orderId: pendingPurchase.orderId,
-      cfOrderId: pendingPurchase.cfOrderId || null,
-      paymentSessionId: pendingPurchase.paymentSessionId,
-      amount: pendingPurchase.finalAmount,
-      currency: pendingPurchase.currency,
-      purchase: safePending
-    });
-  } catch (err) {
-    return res.status(500).json({ error: err.message || "Unable to initiate Cashfree payment order" });
-  }
-});
-app.post("/api/payments/cashfree/verify", paymentRateLimiter, async (req, res) => {
-  try {
-    const authUser = await verifyFirebaseAuthRequest(req);
-    const { purchaseId, orderId, customerEmail } = req.body || {};
-    const cleanEmail = String(customerEmail || "").trim().toLowerCase();
-    const isAdminCaller = await isServerAuthorizedAdminForRequest(req, authUser);
-    let purchase = purchaseId ? purchasesStore.get(String(purchaseId)) : void 0;
-    if (!purchase && orderId) {
-      purchase = Array.from(purchasesStore.values()).find((p) => p.orderId === String(orderId));
-    }
-    if (!purchase) {
-      const fsAuth = await resolveFirestoreRestAuth(req);
-      if (fsAuth) {
-        purchase = await fetchFirestorePurchaseToStore(
-          { purchaseId: purchaseId ? String(purchaseId) : void 0, orderId: orderId ? String(orderId) : void 0 },
-          fsAuth.token,
-          fsAuth.isServiceAccount || isAdminCaller
-        ) || void 0;
-      }
-    }
-    if (!purchase) {
-      return res.status(404).json({ error: "Matching purchase order not found." });
-    }
-    const matchesAuthOwner = Boolean(
-      authUser && (purchase.userId === authUser.uid || authUser.email && purchase.userEmail.trim().toLowerCase() === authUser.email.trim().toLowerCase())
-    );
-    const matchesGuestVerifyToken = Boolean(
-      purchase.userId.startsWith("guest_") && (orderId && purchase.orderId === String(orderId) && purchaseId && purchase.id === String(purchaseId) || orderId && purchase.orderId === String(orderId) && cleanEmail && purchase.userEmail.trim().toLowerCase() === cleanEmail)
-    );
-    if (!isAdminCaller && !matchesAuthOwner && !matchesGuestVerifyToken) {
-      return res.status(authUser ? 403 : 401).json({
-        error: "Authentication or matching order reference and checkout email is required to verify payment."
-      });
-    }
-    if (purchase.status === "successful" && purchase.accessStatus === "granted") {
-      const accessPayload = buildPurchaseAccessResponse(purchase);
-      return res.json({
-        success: true,
-        alreadyVerified: true,
-        status: "successful",
-        message: "Payment already verified and digital access unlocked.",
-        purchase: accessPayload.purchase,
-        googleDriveAccessUrl: accessPayload.googleDriveAccessUrl
-      });
-    }
-    const cf = getCashfreeConfig();
-    if (!cf.configured) {
-      return res.status(503).json({
-        error: "Cashfree gateway credentials are not configured on the server."
-      });
-    }
-    const cfHeaders = {
-      "Content-Type": "application/json",
-      "x-api-version": cf.apiVersion,
-      "x-client-id": cf.appId,
-      "x-client-secret": cf.secretKey
-    };
-    const [orderRes, paymentsRes] = await Promise.all([
-      fetch(`${cf.baseUrl}/orders/${encodeURIComponent(purchase.orderId)}`, { headers: cfHeaders }),
-      fetch(`${cf.baseUrl}/orders/${encodeURIComponent(purchase.orderId)}/payments`, { headers: cfHeaders })
-    ]);
-    const orderJson = await orderRes.json().catch(() => ({}));
-    const paymentsJson = await paymentsRes.json().catch(() => []);
-    if (!orderRes.ok) {
-      return res.status(502).json({
-        error: orderJson?.message || "Could not retrieve order status from Cashfree."
-      });
-    }
-    const outcome = determineCashfreeOrderOutcome(orderJson, paymentsJson, purchase.finalAmount);
-    if (outcome.outcome === "paid") {
-      const newlyFinalized = finalizeVerifiedCashfreePurchase(purchase, {
-        cfOrderId: outcome.cfOrderId,
-        cfPaymentId: outcome.cfPaymentId
-      });
-      const accessPayload = buildPurchaseAccessResponse(purchase);
-      return res.json({
-        success: true,
-        alreadyVerified: !newlyFinalized,
-        status: "successful",
-        message: `Cashfree payment verified for "${purchase.productName}". Access unlocked!`,
-        purchase: accessPayload.purchase,
-        googleDriveAccessUrl: accessPayload.googleDriveAccessUrl
-      });
-    }
-    if (outcome.outcome === "failed") {
-      purchase.status = "failed";
-      purchase.accessStatus = "none";
-      if (outcome.cfOrderId) purchase.cfOrderId = outcome.cfOrderId;
-      if (outcome.cfPaymentId) purchase.transactionId = outcome.cfPaymentId;
-      purchase.failureReason = outcome.reason || "Cashfree payment failed or was cancelled.";
-      purchase.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-      purchasesStore.set(purchase.id, purchase);
-      saveJsonFile("purchases.json", Object.fromEntries(purchasesStore));
-      const safeFailed = sanitizePurchaseForClient(purchase, false);
-      broadcastEvent("purchases_updated", { purchase: safeFailed });
-      return res.json({
-        success: false,
-        status: "failed",
-        message: purchase.failureReason,
-        purchase: safeFailed
-      });
-    }
-    if (outcome.cfOrderId && outcome.cfOrderId !== purchase.cfOrderId) {
-      purchase.cfOrderId = outcome.cfOrderId;
-      purchase.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-      purchasesStore.set(purchase.id, purchase);
-      saveJsonFile("purchases.json", Object.fromEntries(purchasesStore));
-    }
-    return res.json({
-      success: false,
-      status: "pending",
-      message: outcome.reason || "Payment is still pending confirmation from Cashfree.",
-      purchase: sanitizePurchaseForClient(purchase, false)
-    });
-  } catch (err) {
-    return res.status(500).json({ error: err.message || "Cashfree payment verification failed" });
-  }
-});
-app.post("/api/payments/cashfree/fail", paymentRateLimiter, async (req, res) => {
-  try {
-    const authUser = await verifyFirebaseAuthRequest(req);
-    const { purchaseId, orderId, customerEmail, failureReason } = req.body || {};
-    const cleanEmail = String(customerEmail || "").trim().toLowerCase();
-    let purchase = purchaseId ? purchasesStore.get(String(purchaseId)) : void 0;
-    if (!purchase && orderId) {
-      purchase = Array.from(purchasesStore.values()).find((p) => p.orderId === String(orderId));
-    }
-    if (!purchase) {
-      return res.status(404).json({ error: "Purchase not found." });
-    }
-    const matchesOwner = Boolean(authUser && purchase.userId === authUser.uid);
-    const matchesGuest = Boolean(
-      purchase.userId.startsWith("guest_") && (purchaseId && purchase.id === String(purchaseId) || orderId && cleanEmail && purchase.orderId === String(orderId) && purchase.userEmail.trim().toLowerCase() === cleanEmail)
-    );
-    if (!matchesOwner && !matchesGuest) {
-      return res.status(authUser ? 403 : 401).json({ error: "Unauthorized order update." });
-    }
-    if (purchase.status === "pending") {
-      purchase.status = "failed";
-      purchase.accessStatus = "none";
-      purchase.failureReason = String(failureReason || "Checkout closed or declined at Cashfree.");
-      purchase.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-      purchasesStore.set(purchase.id, purchase);
-      saveJsonFile("purchases.json", Object.fromEntries(purchasesStore));
-      broadcastEvent("purchases_updated", { purchase: sanitizePurchaseForClient(purchase, false) });
-    }
-    return res.json({ success: true, purchase: sanitizePurchaseForClient(purchase, false) });
-  } catch (err) {
-    return res.status(500).json({ error: err.message });
-  }
-});
-app.post("/api/payments/cashfree/webhook", webhookRateLimiter, async (req, res) => {
-  try {
-    const cf = getCashfreeConfig();
-    const timestamp = String(req.headers["x-webhook-timestamp"] || "");
-    const signature = String(req.headers["x-webhook-signature"] || "");
-    const rawBody = String(req.rawBody || "");
-    if (!cf.secretKey || !timestamp || !signature || !rawBody) {
-      return res.status(401).json({ error: "Cashfree webhook credentials or signature headers missing." });
-    }
-    if (!verifyCashfreeWebhookSignature(timestamp, rawBody, signature, cf.secretKey)) {
-      return res.status(401).json({ error: "Invalid Cashfree webhook signature." });
-    }
-    const eventType = String(req.body?.type || "").toUpperCase();
-    const orderObj = req.body?.data?.order || {};
-    const paymentObj = req.body?.data?.payment || {};
-    const refundObj = req.body?.data?.refund || {};
-    const orderId = String(orderObj.order_id || "");
-    const cfOrderId = orderObj.cf_order_id ? String(orderObj.cf_order_id) : void 0;
-    const cfPaymentId = paymentObj.cf_payment_id ? String(paymentObj.cf_payment_id) : void 0;
-    const refundId = refundObj.cf_refund_id ? String(refundObj.cf_refund_id) : void 0;
-    const idempotencyKey = `${eventType}:${orderId}:${cfPaymentId || refundId || timestamp}`;
-    if (processedCashfreeEventsStore.has(idempotencyKey)) {
-      return res.json({ received: true, duplicate: true });
-    }
-    if (orderId) {
-      const target = Array.from(purchasesStore.values()).find((p) => p.orderId === orderId);
-      if (target) {
-        const now = (/* @__PURE__ */ new Date()).toISOString();
-        if (eventType === "PAYMENT_SUCCESS_WEBHOOK" || String(paymentObj.payment_status || "").toUpperCase() === "SUCCESS") {
-          const paidAmt = Number(orderObj.order_amount ?? paymentObj.payment_amount ?? target.finalAmount);
-          if (Math.abs(paidAmt - target.finalAmount) <= 0.01) {
-            finalizeVerifiedCashfreePurchase(target, {
-              cfOrderId,
-              cfPaymentId,
-              gatewaySignature: signature
-            });
-          } else {
-            target.status = "failed";
-            target.accessStatus = "none";
-            target.failureReason = `Webhook amount mismatch (${paidAmt} vs ${target.finalAmount}).`;
-            target.updatedAt = now;
-            purchasesStore.set(target.id, target);
-            saveJsonFile("purchases.json", Object.fromEntries(purchasesStore));
-            broadcastEvent("purchases_updated", { purchase: sanitizePurchaseForClient(target, false) });
-          }
-        } else if (eventType === "PAYMENT_FAILED_WEBHOOK" || eventType === "PAYMENT_USER_DROPPED_WEBHOOK") {
-          if (target.status === "pending") {
-            target.status = "failed";
-            target.accessStatus = "none";
-            if (cfOrderId) target.cfOrderId = cfOrderId;
-            if (cfPaymentId) target.transactionId = cfPaymentId;
-            target.failureReason = paymentObj.payment_message || (eventType === "PAYMENT_USER_DROPPED_WEBHOOK" ? "Customer closed or dropped Cashfree payment session." : "Cashfree payment failed.");
-            target.updatedAt = now;
-            purchasesStore.set(target.id, target);
-            saveJsonFile("purchases.json", Object.fromEntries(purchasesStore));
-            broadcastEvent("purchases_updated", { purchase: sanitizePurchaseForClient(target, false) });
-          }
-        } else if (eventType === "REFUND_STATUS_WEBHOOK" && String(refundObj.refund_status || "").toUpperCase() === "SUCCESS") {
-          target.status = "refunded";
-          target.accessStatus = "revoked";
-          target.revokedReason = refundObj.refund_note || "Refund processed by Cashfree";
-          target.updatedAt = now;
-          purchasesStore.set(target.id, target);
-          saveJsonFile("purchases.json", Object.fromEntries(purchasesStore));
-          const stillHasActive = Array.from(purchasesStore.values()).some(
-            (p) => p.userId === target.userId && p.status === "successful" && p.accessStatus === "granted"
-          );
-          const u = usersStore.get(target.userId);
-          if (u) {
-            u.hasPaidPackage = stillHasActive;
-            u.updatedAt = now;
-            usersStore.set(target.userId, u);
-            saveJsonFile("users.json", Object.fromEntries(usersStore));
-            broadcastEvent("user_updated", u);
-          }
-          broadcastEvent("purchases_updated", { purchase: sanitizePurchaseForClient(target, false) });
-        }
-      }
-    }
-    processedCashfreeEventsStore.add(idempotencyKey);
-    const trimmedEvents = Array.from(processedCashfreeEventsStore).slice(-2e3);
-    if (trimmedEvents.length !== processedCashfreeEventsStore.size) {
-      processedCashfreeEventsStore.clear();
-      trimmedEvents.forEach((k) => processedCashfreeEventsStore.add(k));
-    }
-    saveJsonFile("processed_cashfree_events.json", trimmedEvents);
-    return res.json({ received: true });
   } catch (err) {
     return res.status(500).json({ error: err.message });
   }
@@ -8296,6 +10348,11 @@ app.post("/api/admin/purchases/grant-direct", async (req, res) => {
     return res.status(500).json({ error: err.message });
   }
 });
+var veieInstance = createVeieRouter({
+  requireAuth,
+  requireAdmin
+});
+app.use("/api/veie", veieInstance.router);
 app.get("/api/health", (_req, res) => {
   return res.json({ status: "ok", port, timestamp: (/* @__PURE__ */ new Date()).toISOString() });
 });
@@ -8337,11 +10394,11 @@ function startServer() {
       }
     });
   } else {
-    const distPath = path2.resolve(process.cwd(), "dist");
-    if (fs.existsSync(distPath)) {
-      app.use(express.static(distPath));
+    const distPath = path5.resolve(process.cwd(), "dist");
+    if (fs3.existsSync(distPath)) {
+      app.use(express2.static(distPath));
       app.get("*", (_req, res) => {
-        res.sendFile(path2.resolve(distPath, "index.html"));
+        res.sendFile(path5.resolve(distPath, "index.html"));
       });
     }
   }
