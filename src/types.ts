@@ -456,14 +456,45 @@ export interface ReferralRecord {
   paidAt?: string;
 }
 
+export type NotificationType =
+  | 'task_unlocked'
+  | 'submission_received'
+  | 'submission_approved'
+  | 'submission_rejected'
+  | 'deadline'
+  | 'completed'
+  | 'reward'
+  | 'internship_started'
+  | 'application_submitted'
+  | 'application_status_updated'
+  | 'new_application'
+  | 'shortlisted'
+  | 'company_verification_updated'
+  | 'opportunity_moderated'
+  | 'admin_company_pending'
+  | 'admin_opportunity_pending'
+  | 'admin_submission_pending'
+  | 'purchase_unlocked';
+
 export interface AppNotification {
   id: string;
   userId: string;
   title: string;
   message: string;
-  type: 'task_unlocked' | 'submission_received' | 'submission_approved' | 'submission_rejected' | 'deadline' | 'completed' | 'reward' | 'internship_started' | 'application_submitted' | 'application_status_updated' | 'purchase_unlocked';
+  type: NotificationType | string;
   isRead: boolean;
+  readAt?: string;
+  isDismissed?: boolean;
+  dismissedAt?: string;
+  recipientRole?: UserRole;
+  eventKey?: string;
+  actorId?: string;
+  companyId?: string;
+  opportunityId?: string;
+  applicationId?: string;
+  shortlistId?: string;
   createdAt: string;
+  updatedAt?: string;
   link?: string;
 }
 
@@ -569,15 +600,23 @@ export interface CompanyProfile {
 
 export type ShortlistStatus = 'shortlisted' | 'under_review' | 'contacted' | 'rejected';
 
+export type ShortlistSource = 'leaderboard' | 'talent_discovery' | 'application';
+
 export interface ShortlistRecord {
   id: string;
   companyId: string;
   companyName: string;
   studentId: string;
   studentName: string;
-  studentEmail: string;
+  studentEmail?: string;
   studentDomain?: string;
   roleOrOpportunityTitle: string;
+  opportunityId?: string;
+  opportunityTitle?: string;
+  applicationId?: string;
+  source?: ShortlistSource;
+  shortlistedByUid?: string;
+  shortlistedByName?: string;
   status: ShortlistStatus;
   privateNotes?: string;
   createdAt: string;

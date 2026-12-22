@@ -1835,10 +1835,10 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
 
       {/* MODAL: ADD / EDIT PAID PRODUCT */}
       {editingProduct && (
-        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4 overflow-y-auto">
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-start sm:items-center justify-center p-3 sm:p-4 overflow-y-auto">
           <form
             onSubmit={handleSaveProduct}
-            className="bg-white rounded-2xl border border-[#E0DFDC] max-w-2xl w-full max-h-[90vh] overflow-y-auto p-6 space-y-4"
+            className="bg-white rounded-2xl border border-[#E0DFDC] max-w-2xl w-full my-auto max-h-[90dvh] overflow-y-auto p-5 sm:p-6 space-y-4"
           >
             <div className="flex items-center justify-between border-b border-[#E0DFDC] pb-3">
               <h3 className="text-base font-bold text-[#191919]">
@@ -2842,10 +2842,10 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
 
       {/* MODAL: QUICK SET PRICE */}
       {quickPriceTarget && (
-        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-start sm:items-center justify-center p-3 sm:p-4 overflow-y-auto">
           <form
             onSubmit={handleQuickPriceModalSave}
-            className="bg-white rounded-2xl border border-[#E0DFDC] max-w-md w-full p-5 space-y-4 text-xs"
+            className="bg-white rounded-2xl border border-[#E0DFDC] max-w-md w-full my-auto max-h-[90dvh] overflow-y-auto p-5 space-y-4 text-xs"
           >
             <h3 className="text-sm font-bold text-[#191919]">
               Adjust Pricing — {quickPriceTarget.name}
@@ -2901,10 +2901,10 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
 
       {/* MODAL: ADD / EDIT OFFER & COUPON */}
       {editingOffer && (
-        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4 overflow-y-auto">
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-start sm:items-center justify-center p-3 sm:p-4 overflow-y-auto">
           <form
             onSubmit={handleSaveOffer}
-            className="bg-white rounded-2xl border border-[#E0DFDC] max-w-xl w-full max-h-[90vh] overflow-y-auto p-6 space-y-4 text-xs"
+            className="bg-white rounded-2xl border border-[#E0DFDC] max-w-xl w-full my-auto max-h-[90dvh] overflow-y-auto p-5 sm:p-6 space-y-4 text-xs"
           >
             <div className="flex items-center justify-between border-b border-[#E0DFDC] pb-3">
               <h3 className="text-base font-bold text-[#191919]">
@@ -3132,10 +3132,10 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
 
       {/* MODAL: PURCHASE ACCESS ACTION CONFIRMATION */}
       {accessModal && (
-        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-start sm:items-center justify-center p-3 sm:p-4 overflow-y-auto">
           <form
             onSubmit={handleConfirmPurchaseAccess}
-            className="bg-white rounded-2xl border border-[#E0DFDC] max-w-md w-full p-5 space-y-4 text-xs"
+            className="bg-white rounded-2xl border border-[#E0DFDC] max-w-md w-full my-auto max-h-[90dvh] overflow-y-auto p-5 space-y-4 text-xs"
           >
             <h3 className="text-sm font-bold text-[#191919] capitalize">
               {accessModal.action} Access — {accessModal.purchase.userName}
@@ -3178,10 +3178,10 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
 
       {/* MODAL: MANUAL ADMIN ACCESS GRANT */}
       {showManualGrant && (
-        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-start sm:items-center justify-center p-3 sm:p-4 overflow-y-auto">
           <form
             onSubmit={handleManualGrantSubmit}
-            className="bg-white rounded-2xl border border-[#E0DFDC] max-w-md w-full p-5 space-y-4 text-xs"
+            className="bg-white rounded-2xl border border-[#E0DFDC] max-w-md w-full my-auto max-h-[90dvh] overflow-y-auto p-5 space-y-4 text-xs"
           >
             <h3 className="text-sm font-bold text-[#191919]">
               Grant Manual Paid Content Access
@@ -3261,8 +3261,8 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
 
       {/* MODAL: CONFIRM DELETE / DEACTIVATE */}
       {confirmDelete && (
-        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl border border-[#E0DFDC] max-w-sm w-full p-5 space-y-4 text-xs">
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-start sm:items-center justify-center p-3 sm:p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl border border-[#E0DFDC] max-w-sm w-full my-auto max-h-[90dvh] overflow-y-auto p-5 space-y-4 text-xs">
             <div className="flex items-start gap-2.5">
               <AlertTriangle className="w-5 h-5 text-red-600 shrink-0" />
               <div>

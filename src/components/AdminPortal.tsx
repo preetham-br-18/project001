@@ -1429,26 +1429,26 @@ export const AdminPortal: React.FC = () => {
 
       {/* Company Full Details Modal */}
       {selectedCompanyDetail && (
-        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl border border-[#E0DFDC] shadow-2xl w-full max-w-xl overflow-hidden">
-            <div className="px-6 py-4 border-b border-[#E0DFDC] flex items-center justify-between bg-slate-50">
-              <div>
-                <h3 className="font-bold text-base text-[#191919]">
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-start sm:items-center justify-center p-3 sm:p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl border border-[#E0DFDC] shadow-2xl w-full max-w-xl overflow-hidden my-auto max-h-[90dvh] flex flex-col">
+            <div className="px-5 sm:px-6 py-4 border-b border-[#E0DFDC] flex items-center justify-between gap-2 bg-slate-50 shrink-0">
+              <div className="min-w-0">
+                <h3 className="font-bold text-base text-[#191919] truncate">
                   {selectedCompanyDetail.name}
                 </h3>
-                <p className="text-xs text-[#666666]">
+                <p className="text-xs text-[#666666] truncate">
                   Company UID: <code>{selectedCompanyDetail.id}</code>
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => setSelectedCompanyDetail(null)}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/60 cursor-pointer"
+                className="min-w-[40px] min-h-[40px] inline-flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/60 cursor-pointer shrink-0"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <div className="p-6 space-y-4 text-xs max-h-[75vh] overflow-y-auto">
+            <div className="p-5 sm:p-6 space-y-4 text-xs overflow-y-auto">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-slate-50 border border-[#E0DFDC] rounded-xl p-4">
                 <div>
                   <span className="text-slate-500 block">Verification Status</span>
@@ -1573,8 +1573,8 @@ export const AdminPortal: React.FC = () => {
 
       {/* Company Rejection Reason Modal */}
       {rejectTargetCompany && (
-        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl border border-[#E0DFDC] shadow-2xl w-full max-w-md overflow-hidden">
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-start sm:items-center justify-center p-3 sm:p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl border border-[#E0DFDC] shadow-2xl w-full max-w-md overflow-hidden my-auto max-h-[90dvh] overflow-y-auto">
             <div className="px-6 py-4 border-b border-[#E0DFDC] flex items-center justify-between bg-red-50">
               <h3 className="font-bold text-sm text-red-900">
                 Reject Verification: {rejectTargetCompany.name}
@@ -1642,8 +1642,8 @@ export const AdminPortal: React.FC = () => {
 
       {/* Opportunity Delete Confirmation Modal */}
       {deleteTargetOpp && (
-        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl border border-[#E0DFDC] shadow-2xl w-full max-w-md overflow-hidden">
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-start sm:items-center justify-center p-3 sm:p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl border border-[#E0DFDC] shadow-2xl w-full max-w-md overflow-hidden my-auto max-h-[90dvh] overflow-y-auto">
             <div className="px-6 py-4 border-b border-[#E0DFDC] flex items-center justify-between bg-red-50">
               <h3 className="font-bold text-sm text-red-900">
                 Remove Opportunity: {deleteTargetOpp.title}

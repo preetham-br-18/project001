@@ -1068,19 +1068,19 @@ export const AdminDocumentTemplates: React.FC<{
 
       {/* ADD DYNAMIC DOMAIN & TEMPLATES MODAL */}
       {showAddDomain && (
-        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-start sm:items-center justify-center p-3 sm:p-4 overflow-y-auto">
           <form
             onSubmit={handleCreateDynamicDomain}
-            className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-md p-6 space-y-4"
+            className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-md p-5 sm:p-6 space-y-4 my-auto max-h-[90dvh] overflow-y-auto"
           >
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <h3 className="font-bold text-base text-slate-900">
                 Add New Domain & Document Templates
               </h3>
               <button
                 type="button"
                 onClick={() => setShowAddDomain(false)}
-                className="p-1 rounded-lg hover:bg-slate-100 text-slate-500 cursor-pointer"
+                className="min-w-[40px] min-h-[40px] inline-flex items-center justify-center rounded-lg hover:bg-slate-100 text-slate-500 cursor-pointer shrink-0"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1094,27 +1094,27 @@ export const AdminDocumentTemplates: React.FC<{
               value={newDomainName}
               onChange={(e) => setNewDomainName(e.target.value)}
               placeholder="Domain Name (e.g. Quantum Computing)"
-              className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs"
+              className="w-full px-3 py-2.5 rounded-xl border border-slate-200 text-xs"
             />
             <textarea
               rows={3}
               value={newDomainDesc}
               onChange={(e) => setNewDomainDesc(e.target.value)}
               placeholder="Track curriculum overview..."
-              className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs"
+              className="w-full px-3 py-2.5 rounded-xl border border-slate-200 text-xs"
             />
             <div className="flex justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setShowAddDomain(false)}
-                className="px-4 py-2 rounded-full border border-slate-200 text-xs font-semibold text-slate-700 cursor-pointer"
+                className="min-h-[40px] px-4 py-2 rounded-full border border-slate-200 text-xs font-semibold text-slate-700 cursor-pointer"
               >
                 Cancel
               </button>
               <button
                 type="submit"
                 disabled={creatingDomain}
-                className="px-5 py-2 rounded-full bg-[#0A66C2] text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+                className="min-h-[40px] px-5 py-2 rounded-full bg-[#0A66C2] text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
               >
                 {creatingDomain ? 'Creating...' : 'Create Domain & Templates'}
               </button>
@@ -1125,10 +1125,10 @@ export const AdminDocumentTemplates: React.FC<{
 
       {/* REVOKE DOCUMENT MODAL */}
       {revokeTarget && (
-        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-start sm:items-center justify-center p-3 sm:p-4 overflow-y-auto">
           <form
             onSubmit={handleConfirmRevoke}
-            className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-md p-6 space-y-4"
+            className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-md p-5 sm:p-6 space-y-4 my-auto max-h-[90dvh] overflow-y-auto"
           >
             <h3 className="font-bold text-base text-slate-900">
               Revoke Credential {revokeTarget.documentId}
@@ -1142,20 +1142,20 @@ export const AdminDocumentTemplates: React.FC<{
               value={revokeReason}
               onChange={(e) => setRevokeReason(e.target.value)}
               placeholder="Enter official revocation reason..."
-              className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs"
+              className="w-full px-3 py-2.5 rounded-xl border border-slate-200 text-xs"
             />
             <div className="flex justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setRevokeTarget(null)}
-                className="px-4 py-2 rounded-full border border-slate-200 text-xs font-semibold text-slate-700 cursor-pointer"
+                className="min-h-[40px] px-4 py-2 rounded-full border border-slate-200 text-xs font-semibold text-slate-700 cursor-pointer"
               >
                 Cancel
               </button>
               <button
                 type="submit"
                 disabled={revokeReason.trim().length < 3 || busyDocId === revokeTarget.documentId}
-                className="px-5 py-2 rounded-full bg-red-600 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+                className="min-h-[40px] px-5 py-2 rounded-full bg-red-600 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
               >
                 Confirm Revocation
               </button>
@@ -1166,16 +1166,16 @@ export const AdminDocumentTemplates: React.FC<{
 
       {/* FULL PREVIEW MODAL FOR ISSUED DOCUMENT */}
       {previewIssuedDoc && (
-        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-slate-100 rounded-2xl border border-slate-200 shadow-2xl w-full max-w-4xl p-6 my-8 space-y-4">
-            <div className="flex items-center justify-between no-print">
-              <span className="font-bold text-sm text-slate-900">
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-start sm:items-center justify-center p-3 sm:p-4 overflow-y-auto">
+          <div className="bg-slate-100 rounded-2xl border border-slate-200 shadow-2xl w-full max-w-4xl p-4 sm:p-6 my-auto max-h-[90dvh] overflow-y-auto space-y-4">
+            <div className="flex items-center justify-between gap-2 no-print">
+              <span className="font-bold text-sm text-slate-900 truncate">
                 {getDocumentTypeLabel(previewIssuedDoc.documentType)} · {previewIssuedDoc.documentId}
               </span>
               <button
                 type="button"
                 onClick={() => setPreviewIssuedDoc(null)}
-                className="p-1.5 rounded-lg bg-white border border-slate-200 text-slate-600 hover:bg-slate-50 cursor-pointer"
+                className="min-w-[40px] min-h-[40px] inline-flex items-center justify-center rounded-lg bg-white border border-slate-200 text-slate-600 hover:bg-slate-50 cursor-pointer shrink-0"
               >
                 <X className="w-4 h-4" />
               </button>

@@ -25,6 +25,7 @@ import {
   JobApplicationStatus,
   OpportunityEmploymentType,
   RecruitmentOpportunity,
+  ShortlistRecord,
 } from '../types';
 import { useAuth } from '../contexts/AuthContext';
 import { dataService } from '../services/dataService';
@@ -120,6 +121,7 @@ export const OpportunitiesPortal: React.FC<OpportunitiesPortalProps> = ({
   const [section, setSection] = useState<'browse' | 'applications'>(initialView);
   const [opps, setOpps] = useState<RecruitmentOpportunity[]>([]);
   const [myApplications, setMyApplications] = useState<JobApplication[]>([]);
+  const [myShortlists, setMyShortlists] = useState<ShortlistRecord[]>([]);
   const [loadError, setLoadError] = useState('');
 
   // Search & filters
@@ -186,10 +188,11 @@ export const OpportunitiesPortal: React.FC<OpportunitiesPortalProps> = ({
   useEffect(() => {
     if (!user?.uid || user.role === 'company') {
       setMyApplications([]);
+      setMyShortlists([]);
       return;
     }
     let active = true;
-    const unsub = dataService.subscribeApplications(
+    const unsubApps = dataService.subscribeApplications(
       (list) => {
         if (active) setMyApplications(list);
       },
@@ -200,9 +203,13 @@ export const OpportunitiesPortal: React.FC<OpportunitiesPortalProps> = ({
         },
       }
     );
+    const unsubShortlists = dataService.subscribeStudentShortlists(user.uid, (list) => {
+      if (active) setMyShortlists(list);
+    });
     return () => {
       active = false;
-      unsub();
+      unsubApps();
+      unsubShortlists();
     };
   }, [user?.uid, user?.role]);
 
@@ -1002,30 +1009,103 @@ export const OpportunitiesPortal: React.FC<OpportunitiesPortalProps> = ({
       {/* MY APPLICATIONS DASHBOARD */}
       {section === 'applications' && isStudentApplicant && (
         <div className="space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <div className="bg-white rounded-2xl border border-[#E0DFDC] p-4">
-              <p className="text-xs text-[#666666] font-medium">Total Applications</p>
-              <p className="text-2xl font-extrabold text-[#191919] mt-1 tabular-nums">
-                {myApplications.length}
-              </p>
-            </div>
-            <div className="bg-white rounded-2xl border border-[#E0DFDC] p-4">
-              <p className="text-xs text-[#666666] font-medium">Shortlisted / Interviews</p>
-              <p className="text-2xl font-extrabold text-[#0A66C2] mt-1 tabular-nums">
-                {
-                  myApplications.filter(
-                    (a) => a.status === 'Shortlisted' || a.status === 'Interview Scheduled'
-                  ).length
-                }
-              </p>
-            </div>
-            <div className="bg-white rounded-2xl border border-[#E0DFDC] p-4">
-              <p className="text-xs text-[#666666] font-medium">Offers / Selected</p>
-              <p className="text-2xl font-extrabold text-[#057642] mt-1 tabular-nums">
-                {myApplications.filter((a) => a.status === 'Selected').length}
-              </p>
-            </div>
-          </div>
+          {(() => {
+            const activeShortlists = myShortlists.filter(
+              (s) => String(s.status || '').toLowerCase() !== 'rejected'
+            );
+            const directOnlyShortlists = activeShortlists.filter(
+              (s) => !s.applicationId || !myApplications.some((a) => a.id === s.applicationId)
+            );
+            const shortlistedAppsCount = myApplications.filter(
+              (a) => a.status === 'Shortlisted' || a.status === 'Interview Scheduled'
+            ).length;
+            return (
+              <>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="bg-white rounded-2xl border border-[#E0DFDC] p-4">
+                    <p className="text-xs text-[#666666] font-medium">Total Applications</p>
+                    <p className="text-2xl font-extrabold text-[#191919] mt-1 tabular-nums">
+                      {myApplications.length}
+                    </p>
+                  </div>
+                  <div className="bg-white rounded-2xl border border-[#E0DFDC] p-4">
+                    <p className="text-xs text-[#666666] font-medium">Shortlisted / Interviews</p>
+                    <p className="text-2xl font-extrabold text-[#0A66C2] mt-1 tabular-nums">
+                      {shortlistedAppsCount + directOnlyShortlists.length}
+                    </p>
+                  </div>
+                  <div className="bg-white rounded-2xl border border-[#E0DFDC] p-4">
+                    <p className="text-xs text-[#666666] font-medium">Offers / Selected</p>
+                    <p className="text-2xl font-extrabold text-[#057642] mt-1 tabular-nums">
+                      {myApplications.filter((a) => a.status === 'Selected').length}
+                    </p>
+                  </div>
+                </div>
+
+                {activeShortlists.length > 0 && (
+                  <div className="bg-white rounded-2xl border border-[#B8D4F1] p-4 sm:p-5 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h2 className="text-sm font-bold text-[#191919] flex items-center gap-1.5">
+                          <BadgeCheck className="w-4 h-4 text-[#0A66C2]" />
+                          Shortlisted by Partner Companies
+                        </h2>
+                        <p className="text-xs text-[#666666]">
+                          Real-time shortlists synced from Applications, Talent Discovery, and Leaderboard
+                        </p>
+                      </div>
+                      <span className="px-2.5 py-1 rounded-full bg-blue-50 text-[#0A66C2] text-xs font-bold tabular-nums">
+                        {activeShortlists.length} Active
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      {activeShortlists.map((s) => {
+                        const rawStatus = String(s.status || 'Shortlisted');
+                        const displayStatus =
+                          rawStatus === 'shortlisted'
+                            ? 'Shortlisted'
+                            : rawStatus === 'under_review'
+                            ? 'Under Review'
+                            : rawStatus === 'contacted'
+                            ? 'Contacted'
+                            : rawStatus === 'hired'
+                            ? 'Hired'
+                            : rawStatus;
+                        const sourceLabel =
+                          s.source === 'leaderboard'
+                            ? 'Leaderboard'
+                            : s.source === 'application'
+                            ? 'Application'
+                            : 'Talent Discovery';
+                        return (
+                          <div
+                            key={s.id}
+                            className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 flex items-start justify-between gap-3 text-xs"
+                          >
+                            <div className="min-w-0 space-y-1">
+                              <p className="font-bold text-sm text-[#191919] truncate">
+                                {s.opportunityTitle || s.roleOrOpportunityTitle}
+                              </p>
+                              <p className="font-semibold text-[#0A66C2] truncate">
+                                {s.companyName}
+                              </p>
+                              <p className="text-[11px] text-slate-500 tabular-nums">
+                                {sourceLabel} · Updated{' '}
+                                {new Date(s.updatedAt || s.createdAt).toLocaleDateString()}
+                              </p>
+                            </div>
+                            <span className="px-2.5 py-1 rounded-full bg-blue-100 text-[#0A66C2] text-[10px] font-bold uppercase whitespace-nowrap shrink-0">
+                              {displayStatus}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </>
+            );
+          })()}
 
           <div className="bg-white rounded-2xl border border-[#E0DFDC] p-4 flex flex-wrap items-center justify-between gap-3">
             <span className="text-xs font-bold text-[#191919]">Filter by Status:</span>

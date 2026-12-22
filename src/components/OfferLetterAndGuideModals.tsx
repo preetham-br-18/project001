@@ -61,28 +61,29 @@ export const OfferLetterModal: React.FC<{
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+    <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-start sm:items-center justify-center p-3 sm:p-4 overflow-y-auto">
       <motion.div
         initial={{ opacity: 0, scale: 0.96, y: 8 }}
         animate={{ opacity: 1, scale: 1, y: 0 }}
         transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-        className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-4xl overflow-hidden my-8"
+        className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-4xl overflow-hidden my-auto max-h-[90dvh] flex flex-col"
       >
-        <div className="px-6 py-4 border-b border-[#E0DFDC] flex items-center justify-between bg-slate-50 no-print">
-          <div className="flex items-center gap-2 font-bold text-[#191919]">
-            <FileText className="w-5 h-5 text-[#0A66C2]" />
-            Official {internship.domainName} Offer Letter
+        <div className="px-4 sm:px-6 py-3.5 border-b border-[#E0DFDC] flex items-center justify-between gap-2 bg-slate-50 no-print shrink-0">
+          <div className="flex items-center gap-2 font-bold text-[#191919] text-sm sm:text-base min-w-0">
+            <FileText className="w-5 h-5 text-[#0A66C2] shrink-0" />
+            <span className="truncate">Official {internship.domainName} Offer Letter</span>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-200 cursor-pointer"
+            className="min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-200 cursor-pointer shrink-0"
+            aria-label="Close offer letter"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        <div className="p-4 sm:p-8 bg-slate-100 max-h-[82vh] overflow-y-auto">
+        <div className="p-4 sm:p-8 bg-slate-100 overflow-y-auto">
           {loading ? (
             <div className="py-16 flex flex-col items-center justify-center gap-2 text-xs text-slate-600">
               <Loader2 className="w-6 h-6 animate-spin text-[#0A66C2]" />
@@ -119,22 +120,22 @@ export const TasksGuideModal: React.FC<{
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+    <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-start sm:items-center justify-center p-3 sm:p-4 overflow-y-auto">
       <motion.div
         initial={{ opacity: 0, scale: 0.96, y: 8 }}
         animate={{ opacity: 1, scale: 1, y: 0 }}
         transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-        className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-4xl overflow-hidden my-8"
+        className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-4xl overflow-hidden my-auto max-h-[90dvh] flex flex-col"
       >
-        <div className="px-6 py-4 border-b border-[#E0DFDC] flex items-center justify-between bg-slate-50 no-print">
-          <div className="font-bold text-[#191919]">
+        <div className="px-4 sm:px-6 py-3.5 border-b border-[#E0DFDC] flex flex-wrap items-center justify-between gap-2 bg-slate-50 no-print shrink-0">
+          <div className="font-bold text-[#191919] text-sm sm:text-base min-w-0 truncate">
             {domainName} — Complete Tasks Guide
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={() => window.print()}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[#0A66C2] hover:bg-[#004182] text-white text-xs font-semibold cursor-pointer"
+              className="inline-flex items-center gap-1.5 min-h-[40px] px-3.5 py-1.5 rounded-full bg-[#0A66C2] hover:bg-[#004182] text-white text-xs font-semibold cursor-pointer"
             >
               <Printer className="w-3.5 h-3.5" />
               Print / Save PDF
@@ -142,14 +143,15 @@ export const TasksGuideModal: React.FC<{
             <button
               type="button"
               onClick={onClose}
-              className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-200 cursor-pointer"
+              className="min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-200 cursor-pointer"
+              aria-label="Close tasks guide"
             >
               <X className="w-5 h-5" />
             </button>
           </div>
         </div>
 
-        <div id="printable-guide" className="p-6 sm:p-10 space-y-6 max-h-[80vh] overflow-y-auto">
+        <div id="printable-guide" className="p-5 sm:p-10 space-y-6 overflow-y-auto">
           <div className="border-b border-[#E0DFDC] pb-4">
             <h1 className="text-2xl font-extrabold text-[#191919]">
               VirIntern Tasks Guide: {domainName}
@@ -306,30 +308,33 @@ export const CertificateModal: React.FC<{
   if (!certificate && !issuedDocument) return null;
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+    <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-start sm:items-center justify-center p-3 sm:p-4 overflow-y-auto">
       <motion.div
         initial={{ opacity: 0, scale: 0.96, y: 8 }}
         animate={{ opacity: 1, scale: 1, y: 0 }}
         transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-        className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-5xl overflow-hidden my-8"
+        className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-5xl overflow-hidden my-auto max-h-[90dvh] flex flex-col"
       >
-        <div className="px-6 py-4 border-b border-[#E0DFDC] flex items-center justify-between bg-slate-50 no-print">
-          <div className="flex items-center gap-2 font-bold text-[#191919]">
-            <Award className="w-5 h-5 text-[#0A66C2]" />
-            {resolvedDoc
-              ? getDocumentTypeLabel(resolvedDoc.documentType)
-              : `Verified Certificate of ${certificate?.type}`}
+        <div className="px-4 sm:px-6 py-3.5 border-b border-[#E0DFDC] flex items-center justify-between gap-2 bg-slate-50 no-print shrink-0">
+          <div className="flex items-center gap-2 font-bold text-[#191919] text-sm sm:text-base min-w-0">
+            <Award className="w-5 h-5 text-[#0A66C2] shrink-0" />
+            <span className="truncate">
+              {resolvedDoc
+                ? getDocumentTypeLabel(resolvedDoc.documentType)
+                : `Verified Certificate of ${certificate?.type}`}
+            </span>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-200 cursor-pointer"
+            className="min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-200 cursor-pointer shrink-0"
+            aria-label="Close certificate preview"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        <div className="p-4 sm:p-8 bg-slate-100 max-h-[84vh] overflow-y-auto">
+        <div className="p-4 sm:p-8 bg-slate-100 overflow-y-auto">
           {resolvedDoc ? (
             <OfficialDocumentPreview documentRecord={resolvedDoc} />
           ) : (

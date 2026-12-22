@@ -655,7 +655,8 @@ describe('VirIntern Production Firestore Security Rules', () => {
       })
     );
 
-    await assertSucceeds(updateDoc(doc(aDb, 'notifications', 'notif_a_1'), { isRead: true }));
+    await assertSucceeds(updateDoc(doc(aDb, 'notifications', 'notif_a_1'), { isRead: true, readAt: NOW_ISO, updatedAt: NOW_ISO }));
+    await assertSucceeds(updateDoc(doc(aDb, 'notifications', 'notif_a_1'), { isDismissed: true, dismissedAt: NOW_ISO, updatedAt: NOW_ISO }));
     await assertFails(updateDoc(doc(aDb, 'notifications', 'notif_a_1'), { message: 'Tampered' }));
     await assertFails(getDoc(doc(bDb, 'notifications', 'notif_a_1')));
 
@@ -1441,7 +1442,8 @@ describe('VirIntern Production Firestore Security Rules', () => {
       })
     );
 
-    await assertSucceeds(
+    // /shortlists MUST reject privateNotes or studentEmail so student-readable records stay safe
+    await assertFails(
       setDoc(doc(compDb, 'shortlists', shortlistId), {
         id: shortlistId,
         companyId: COMPANY_UID,
@@ -1450,14 +1452,43 @@ describe('VirIntern Production Firestore Security Rules', () => {
         studentName: 'Intern Alpha',
         roleOrOpportunityTitle: 'Frontend Intern',
         status: 'shortlisted',
+        privateNotes: 'Should be rejected on /shortlists',
+        createdAt: NOW_ISO,
+        updatedAt: NOW_ISO,
+      })
+    );
+
+    await assertSucceeds(
+      setDoc(doc(compDb, 'shortlists', shortlistId), {
+        id: shortlistId,
+        companyId: COMPANY_UID,
+        companyName: 'Acme Talent Corp',
+        studentId: INTERN_A_UID,
+        studentName: 'Intern Alpha',
+        roleOrOpportunityTitle: 'Frontend Intern',
+        source: 'leaderboard',
+        status: 'shortlisted',
+        createdAt: NOW_ISO,
+        updatedAt: NOW_ISO,
+      })
+    );
+
+    await assertSucceeds(
+      setDoc(doc(compDb, 'shortlistNotes', shortlistId), {
+        id: shortlistId,
+        shortlistId,
+        companyId: COMPANY_UID,
+        studentId: INTERN_A_UID,
         privateNotes: 'Strong TypeScript architecture in Task 3',
         createdAt: NOW_ISO,
         updatedAt: NOW_ISO,
       })
     );
 
-    // Student MUST NOT read company shortlist privateNotes
-    await assertFails(getDoc(doc(dbA, 'shortlists', shortlistId)));
+    // Shortlisted student CAN read their own shortlist status, CANNOT read private notes or another student's shortlist
+    await assertSucceeds(getDoc(doc(dbA, 'shortlists', shortlistId)));
+    await assertFails(getDoc(doc(internBDb(), 'shortlists', shortlistId)));
+    await assertFails(getDoc(doc(dbA, 'shortlistNotes', shortlistId)));
 
     // Student CANNOT forge referral with rewardAmount > 0 or status: 'purchased'
     await assertFails(

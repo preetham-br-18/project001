@@ -29,6 +29,7 @@ import {
   InternshipRecord,
   IssuedDocumentRecord,
   ProjectTask,
+  ShortlistRecord,
   TaskSubmission,
 } from '../types';
 import { useAuth } from '../contexts/AuthContext';
@@ -73,6 +74,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   const [submissions, setSubmissions] = useState<TaskSubmission[]>([]);
   const [cohortLeaderboard, setCohortLeaderboard] = useState<DomainLeaderboardEntry[]>([]);
   const [issuedDocs, setIssuedDocs] = useState<IssuedDocumentRecord[]>([]);
+  const [studentShortlists, setStudentShortlists] = useState<ShortlistRecord[]>([]);
   const [previewDocModal, setPreviewDocModal] = useState<IssuedDocumentRecord | null>(null);
   const [selectedTaskNum, setSelectedTaskNum] = useState<number>(1);
   const [showOfferModal, setShowOfferModal] = useState(false);
@@ -111,13 +113,18 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
       }
     });
     const unsubSubs = dataService.subscribeSubmissions(user.uid, setSubmissions);
+    const unsubShortlists =
+      user.role !== 'company'
+        ? dataService.subscribeStudentShortlists(user.uid, setStudentShortlists)
+        : () => {};
 
     return () => {
       unsubDoms();
       unsubInt();
       unsubSubs();
+      unsubShortlists();
     };
-  }, [user?.uid]);
+  }, [user?.uid, user?.role]);
 
   useEffect(() => {
     if (!internship?.domainId || !user?.uid) return;
@@ -485,10 +492,87 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
     );
   }
 
+  const activeStudentShortlists = useMemo(
+    () =>
+      studentShortlists.filter(
+        (s) => String(s.status || '').toLowerCase() !== 'rejected'
+      ),
+    [studentShortlists]
+  );
+
+  const renderShortlistsCard = () => {
+    if (activeStudentShortlists.length === 0) return null;
+    return (
+      <div className="vi-card rounded-2xl border border-[#B8D4F1] p-5 sm:p-6 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="font-bold text-sm sm:text-base text-slate-900 flex items-center gap-2">
+              <Briefcase className="w-4 h-4 text-[#0A66C2]" />
+              Shortlisted by Companies
+            </h2>
+            <p className="text-xs text-slate-600 mt-0.5">
+              Verified partner recruiters who shortlisted your profile or applications
+            </p>
+          </div>
+          {onNavigateOpportunities && (
+            <button
+              type="button"
+              onClick={() => onNavigateOpportunities('applications')}
+              className="min-h-[36px] inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-blue-50 hover:bg-blue-100 text-[#0A66C2] text-xs font-semibold cursor-pointer"
+            >
+              View Pipeline <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          {activeStudentShortlists.map((s) => {
+            const rawStatus = String(s.status || 'Shortlisted');
+            const displayStatus =
+              rawStatus === 'shortlisted'
+                ? 'Shortlisted'
+                : rawStatus === 'under_review'
+                ? 'Under Review'
+                : rawStatus === 'contacted'
+                ? 'Contacted'
+                : rawStatus === 'hired'
+                ? 'Hired'
+                : rawStatus;
+            const sourceLabel =
+              s.source === 'leaderboard'
+                ? 'Leaderboard'
+                : s.source === 'application'
+                ? 'Application'
+                : 'Talent Discovery';
+            return (
+              <div
+                key={s.id}
+                className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5 flex items-start justify-between gap-3 text-xs"
+              >
+                <div className="min-w-0 space-y-1">
+                  <p className="font-bold text-sm text-slate-900 truncate">
+                    {s.opportunityTitle || s.roleOrOpportunityTitle}
+                  </p>
+                  <p className="font-semibold text-[#0A66C2] truncate">{s.companyName}</p>
+                  <p className="text-[11px] text-slate-500 tabular-nums">
+                    {sourceLabel} · {new Date(s.updatedAt || s.createdAt).toLocaleDateString()}
+                  </p>
+                </div>
+                <span className="px-2.5 py-1 rounded-full bg-blue-100 text-[#0A66C2] text-[10px] font-bold uppercase whitespace-nowrap shrink-0">
+                  {displayStatus}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    );
+  };
+
   // 2. Domain Picker if no internship started yet
   if (!internship) {
     return (
       <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8 space-y-6 animate-fadeIn">
+        {renderShortlistsCard()}
         <div className="vi-card rounded-2xl p-6 sm:p-8 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
             <p className="text-[11px] font-bold uppercase tracking-wider text-[#0A66C2] flex items-center gap-1.5">
@@ -761,6 +845,8 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
               <AnimatedCounter value={clampedProgress} suffix="% Completed" />
             </span>
           </div>
+
+          {renderShortlistsCard()}
 
           {/* 5-node stepper */}
           <div className="relative pt-2">

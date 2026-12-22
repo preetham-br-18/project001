@@ -290,7 +290,7 @@ export const LandingView: React.FC<{
       </section>
 
       {/* STICKY 3D ARCHITECTURE WALKTHROUGH (Sections A, B, C, D, E) */}
-      <section className="max-w-7xl mx-auto px-4 sm:px-6 space-y-8">
+      <section id="about-virintern" className="max-w-7xl mx-auto px-4 sm:px-6 space-y-8 scroll-mt-24">
         <RevealSection className="flex flex-col md:flex-row md:items-end justify-between gap-4">
           <div className="max-w-2xl space-y-2">
             <p className="text-xs font-bold uppercase tracking-wider text-[#0A66C2]">

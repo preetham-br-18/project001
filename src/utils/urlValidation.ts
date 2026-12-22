@@ -70,6 +70,46 @@ export function buildDeterministicApplicationId(opportunityId: string, studentId
   return `app_${cleanOpp}_${cleanUid}`.slice(0, 128);
 }
 
+export function buildDeterministicShortlistId(
+  companyId: string,
+  studentId: string,
+  opportunityId?: string
+): string {
+  const cleanComp = String(companyId || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 44);
+  const cleanStu = String(studentId || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 44);
+  const cleanOpp = String(opportunityId || '').trim().replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40);
+  if (!cleanOpp) {
+    return `shortlist_${cleanComp}_${cleanStu}`.slice(0, 128);
+  }
+  const base = `shortlist_${cleanComp.slice(0, 34)}_${cleanStu.slice(0, 34)}_${cleanOpp}`;
+  return base.slice(0, 128);
+}
+
+export function buildDeterministicNotificationId(userId: string, eventKey?: string): string {
+  const cleanUid = String(userId || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40);
+  if (!eventKey || !String(eventKey).trim()) {
+    return `notif_${cleanUid}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`.slice(0, 128);
+  }
+  const cleanKey = String(eventKey).trim().replace(/[^a-zA-Z0-9_:-]/g, '_');
+  if (cleanKey.length <= 74) {
+    return `notif_${cleanUid}_${cleanKey.replace(/:/g, '_')}`.slice(0, 128);
+  }
+  // Stable deterministic FNV-1a hex suffix when key is long
+  let hash = 2166136261;
+  for (let i = 0; i < cleanKey.length; i++) {
+    hash ^= cleanKey.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const suffix = (hash >>> 0).toString(16).padStart(8, '0');
+  return `notif_${cleanUid}_${cleanKey.replace(/:/g, '_').slice(0, 62)}_${suffix}`.slice(0, 128);
+}
+
+export function stripPrivateShortlistFields<T extends Record<string, any>>(record: T): Omit<T, 'privateNotes' | 'studentEmail'> {
+  if (!record || typeof record !== 'object') return record as any;
+  const { privateNotes: _pn, studentEmail: _se, ...studentSafe } = record;
+  return studentSafe;
+}
+
 export function isOpportunityDeadlineExpired(deadline?: string): boolean {
   if (!deadline) return false;
   const parsed = Date.parse(`${deadline}T23:59:59Z`);

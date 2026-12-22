@@ -244,6 +244,38 @@ function buildDeterministicApplicationId(opportunityId, studentId) {
   const cleanUid = String(studentId || "").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 60);
   return `app_${cleanOpp}_${cleanUid}`.slice(0, 128);
 }
+function buildDeterministicShortlistId(companyId, studentId, opportunityId) {
+  const cleanComp = String(companyId || "").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 44);
+  const cleanStu = String(studentId || "").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 44);
+  const cleanOpp = String(opportunityId || "").trim().replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 40);
+  if (!cleanOpp) {
+    return `shortlist_${cleanComp}_${cleanStu}`.slice(0, 128);
+  }
+  const base = `shortlist_${cleanComp.slice(0, 34)}_${cleanStu.slice(0, 34)}_${cleanOpp}`;
+  return base.slice(0, 128);
+}
+function buildDeterministicNotificationId(userId, eventKey) {
+  const cleanUid = String(userId || "").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 40);
+  if (!eventKey || !String(eventKey).trim()) {
+    return `notif_${cleanUid}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`.slice(0, 128);
+  }
+  const cleanKey = String(eventKey).trim().replace(/[^a-zA-Z0-9_:-]/g, "_");
+  if (cleanKey.length <= 74) {
+    return `notif_${cleanUid}_${cleanKey.replace(/:/g, "_")}`.slice(0, 128);
+  }
+  let hash = 2166136261;
+  for (let i = 0; i < cleanKey.length; i++) {
+    hash ^= cleanKey.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const suffix = (hash >>> 0).toString(16).padStart(8, "0");
+  return `notif_${cleanUid}_${cleanKey.replace(/:/g, "_").slice(0, 62)}_${suffix}`.slice(0, 128);
+}
+function stripPrivateShortlistFields(record) {
+  if (!record || typeof record !== "object") return record;
+  const { privateNotes: _pn, studentEmail: _se, ...studentSafe } = record;
+  return studentSafe;
+}
 
 // src/utils/storeAssetSecurity.ts
 import path from "path";
@@ -4452,6 +4484,9 @@ var companiesStore = new Map(
 var shortlistsStore = new Map(
   Object.entries(loadJsonFile("shortlists.json", {}))
 );
+var notificationsStore = new Map(
+  Object.entries(loadJsonFile("notifications.json", {}))
+);
 var opportunitiesStore = new Map(
   Object.entries(loadJsonFile("opportunities.json", {}))
 );
@@ -4666,10 +4701,10 @@ function broadcastEvent(eventType, data, options) {
       inferredTargetUid = safeData.purchase?.userId;
     } else if (eventType === "issued_documents_updated") {
       inferredTargetUid = safeData.document?.userId || safeData.userId;
+    } else if (eventType === "notification_created") {
+      inferredTargetUid = safeData.userId;
     } else if (eventType === "shortlist_updated") {
-      inferredTargetUid = safeData.companyId;
     } else if (eventType === "shortlist_deleted") {
-      inferredAdminOnly = true;
     } else if (eventType === "application_updated") {
     } else if (eventType === "company_updated" && safeData.verificationStatus !== "approved") {
       inferredTargetUid = safeData.userId || safeData.id;
@@ -4677,25 +4712,71 @@ function broadcastEvent(eventType, data, options) {
       inferredTargetUid = safeData.companyId;
     }
   }
-  const payload = `event: ${eventType}
-data: ${JSON.stringify(safeData)}
-
-`;
   for (const client of sseClients) {
+    let clientData = safeData;
     if (!client.isAdmin) {
       if (inferredAdminOnly) continue;
       if (eventType === "application_updated") {
         if (safeData?.studentId !== client.uid && safeData?.companyId !== client.uid) continue;
+      } else if (eventType === "shortlist_updated") {
+        const isOwningCompany = safeData?.companyId === client.uid;
+        const isTargetStudent = safeData?.studentId === client.uid;
+        if (!isOwningCompany && !isTargetStudent) continue;
+        if (!isOwningCompany && isTargetStudent) {
+          clientData = stripPrivateShortlistFields(safeData);
+        }
+      } else if (eventType === "shortlist_deleted") {
+        if (safeData?.companyId !== client.uid && safeData?.studentId !== client.uid) continue;
       } else if (inferredTargetUid && inferredTargetUid !== client.uid) {
         continue;
       }
     }
+    const payload = `event: ${eventType}
+data: ${JSON.stringify(clientData)}
+
+`;
     try {
       client.res.write(payload);
     } catch {
       sseClients.delete(client);
     }
   }
+}
+function dispatchServerNotification(input) {
+  const userId = String(input.userId || "").trim();
+  if (!userId) {
+    throw new Error("Notification userId is required.");
+  }
+  const eventKey = input.eventKey ? String(input.eventKey).trim() : void 0;
+  const deterministicId = input.id && /^[a-zA-Z0-9_-]{1,128}$/.test(String(input.id)) ? String(input.id) : buildDeterministicNotificationId(userId, eventKey);
+  const existing = notificationsStore.get(deterministicId);
+  if (existing && eventKey) {
+    return { notification: existing, created: false };
+  }
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const notif = {
+    id: deterministicId,
+    userId,
+    title: String(input.title || "Notification").trim().slice(0, 200),
+    message: String(input.message || "").trim().slice(0, 2e3),
+    type: String(input.type || "reward").trim().slice(0, 64),
+    isRead: false,
+    isDismissed: false,
+    ...input.recipientRole ? { recipientRole: input.recipientRole } : {},
+    ...eventKey ? { eventKey: eventKey.slice(0, 160) } : {},
+    ...input.actorId ? { actorId: String(input.actorId).slice(0, 128) } : {},
+    ...input.companyId ? { companyId: String(input.companyId).slice(0, 128) } : {},
+    ...input.opportunityId ? { opportunityId: String(input.opportunityId).slice(0, 128) } : {},
+    ...input.applicationId ? { applicationId: String(input.applicationId).slice(0, 128) } : {},
+    ...input.shortlistId ? { shortlistId: String(input.shortlistId).slice(0, 128) } : {},
+    ...input.link ? { link: String(input.link).slice(0, 1024) } : {},
+    createdAt: existing?.createdAt || now,
+    updatedAt: now
+  };
+  notificationsStore.set(deterministicId, notif);
+  saveJsonFile("notifications.json", Object.fromEntries(notificationsStore));
+  broadcastEvent("notification_created", notif, { targetUid: userId });
+  return { notification: notif, created: true };
 }
 var ADMIN_UID = "fEzJGHdgeASWWwE86wkUqhJ2Vs92";
 var ADMIN_UIDS = [ADMIN_UID, "5zMyE0jJrHM55OVfCYCShOOS1hx1"];
@@ -7505,6 +7586,15 @@ app.get("/api/candidates", requireApprovedCompanyOrAdmin, (req, res) => {
     return res.status(500).json({ error: err.message });
   }
 });
+app.get("/api/shortlists/mine", requireAuth, (req, res) => {
+  try {
+    const authUser = req.authUser;
+    const mine = Array.from(shortlistsStore.values()).filter((s) => s.studentId === authUser.uid).map((s) => stripPrivateShortlistFields(s)).sort((a, b) => Date.parse(b.updatedAt || b.createdAt || "") - Date.parse(a.updatedAt || a.createdAt || ""));
+    return res.json({ success: true, shortlists: mine });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
 app.get("/api/shortlists", requireApprovedCompanyOrAdmin, (req, res) => {
   try {
     const authUser = req.authUser;
@@ -7535,29 +7625,63 @@ app.post("/api/shortlists", requireApprovedCompanyOrAdmin, async (req, res) => {
     if (!isAdminCaller && String(data.companyId) !== authUser.uid) {
       return res.status(403).json({ error: "Company UID mismatch for shortlist creation." });
     }
-    const id = data.id || `shortlist_${data.companyId}_${data.studentId}`;
+    const targetCompanyId = isAdminCaller ? String(data.companyId) : authUser.uid;
+    const opportunityId = data.opportunityId ? String(data.opportunityId).trim().slice(0, 128) : void 0;
+    const id = data.id && /^[a-zA-Z0-9_-]{1,128}$/.test(String(data.id)) ? String(data.id) : buildDeterministicShortlistId(targetCompanyId, String(data.studentId), opportunityId);
     const existing = shortlistsStore.get(id);
     if (existing && !isAdminCaller && existing.companyId !== authUser.uid) {
       return res.status(403).json({ error: "Cannot overwrite another company shortlist entry." });
     }
+    if (existing && data.preventDuplicate && existing.status === "shortlisted") {
+      return res.status(409).json({
+        error: "Candidate is already shortlisted for this role.",
+        shortlist: existing
+      });
+    }
     const now = (/* @__PURE__ */ new Date()).toISOString();
+    const roleTitle = String(
+      data.opportunityTitle || data.roleOrOpportunityTitle || existing?.roleOrOpportunityTitle || "Internship / Junior Role"
+    ).trim().slice(0, 200);
+    const source = data.source && ["leaderboard", "talent_discovery", "application"].includes(String(data.source)) ? data.source : existing?.source || "talent_discovery";
     const item = {
       id,
-      companyId: isAdminCaller ? String(data.companyId) : authUser.uid,
-      companyName: String(data.companyName || "Verified Partner"),
-      studentId: String(data.studentId),
-      studentName: String(data.studentName || "Student Candidate"),
-      studentEmail: String(data.studentEmail || ""),
-      studentDomain: data.studentDomain,
-      roleOrOpportunityTitle: String(data.roleOrOpportunityTitle || "Internship / Junior Role"),
+      companyId: targetCompanyId,
+      companyName: String(data.companyName || existing?.companyName || "Verified Partner").slice(0, 200),
+      studentId: String(data.studentId).slice(0, 128),
+      studentName: String(data.studentName || existing?.studentName || "Student Candidate").slice(0, 150),
+      ...data.studentEmail || existing?.studentEmail ? { studentEmail: String(data.studentEmail || existing?.studentEmail || "").slice(0, 254) } : {},
+      ...data.studentDomain || existing?.studentDomain ? { studentDomain: String(data.studentDomain || existing?.studentDomain).slice(0, 160) } : {},
+      roleOrOpportunityTitle: roleTitle,
+      ...opportunityId ? { opportunityId } : {},
+      ...data.opportunityTitle || existing?.opportunityTitle ? { opportunityTitle: String(data.opportunityTitle || existing?.opportunityTitle).slice(0, 200) } : {},
+      ...data.applicationId || existing?.applicationId ? { applicationId: String(data.applicationId || existing?.applicationId).slice(0, 128) } : {},
+      source,
+      shortlistedByUid: String(data.shortlistedByUid || authUser.uid).slice(0, 128),
+      ...data.shortlistedByName || authUser.displayName || authUser.email ? { shortlistedByName: String(data.shortlistedByName || authUser.displayName || authUser.email).slice(0, 150) } : {},
       status: data.status || "shortlisted",
-      privateNotes: data.privateNotes || "",
+      ...data.privateNotes !== void 0 ? { privateNotes: String(data.privateNotes || "").slice(0, 2e3) } : existing?.privateNotes !== void 0 ? { privateNotes: existing.privateNotes } : {},
       createdAt: existing ? existing.createdAt : now,
       updatedAt: now
     };
     shortlistsStore.set(id, item);
     saveJsonFile("shortlists.json", Object.fromEntries(shortlistsStore));
     broadcastEvent("shortlist_updated", item);
+    if (!data.skipNotification && item.status === "shortlisted" && (!existing || existing.status !== "shortlisted")) {
+      const originLabel = source === "leaderboard" ? "from the Verified Intern Leaderboard" : source === "application" ? "for your application" : "from Talent Discovery";
+      dispatchServerNotification({
+        userId: item.studentId,
+        recipientRole: "student",
+        title: `Shortlisted by ${item.companyName}`,
+        message: `${item.companyName} shortlisted you ${originLabel} for "${item.opportunityTitle || item.roleOrOpportunityTitle}".`,
+        type: "shortlisted",
+        companyId: item.companyId,
+        opportunityId: item.opportunityId,
+        applicationId: item.applicationId,
+        shortlistId: item.id,
+        link: "dashboard:shortlists",
+        eventKey: `shortlist_${item.id}_${now}`
+      });
+    }
     return res.json({ success: true, shortlist: item });
   } catch (err) {
     return res.status(500).json({ error: err.message });
@@ -7575,18 +7699,35 @@ app.put("/api/shortlists/:id", requireApprovedCompanyOrAdmin, (req, res) => {
     if (!isAdminCaller && existing.companyId !== authUser.uid) {
       return res.status(403).json({ error: "Cannot update another company shortlist entry." });
     }
-    const { companyId: _c, studentId: _s, id: _i, ...allowedUpdates } = req.body || {};
+    const { companyId: _c, studentId: _s, id: _i, createdAt: _ca, ...allowedUpdates } = req.body || {};
+    const now = (/* @__PURE__ */ new Date()).toISOString();
     const updated = {
       ...existing,
       ...allowedUpdates,
       id,
       companyId: existing.companyId,
       studentId: existing.studentId,
-      updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+      updatedAt: now
     };
     shortlistsStore.set(id, updated);
     saveJsonFile("shortlists.json", Object.fromEntries(shortlistsStore));
     broadcastEvent("shortlist_updated", updated);
+    if (updated.applicationId && applicationsStore.has(updated.applicationId)) {
+      const linkedApp = applicationsStore.get(updated.applicationId);
+      if (updated.status === "rejected" && linkedApp.status === "Shortlisted") {
+        linkedApp.status = "Rejected";
+        linkedApp.updatedAt = now;
+        applicationsStore.set(linkedApp.id, linkedApp);
+        saveJsonFile("applications.json", Object.fromEntries(applicationsStore));
+        broadcastEvent("application_updated", linkedApp);
+      } else if (updated.status === "shortlisted" && linkedApp.status !== "Shortlisted" && linkedApp.status !== "Selected" && linkedApp.status !== "Interview Scheduled") {
+        linkedApp.status = "Shortlisted";
+        linkedApp.updatedAt = now;
+        applicationsStore.set(linkedApp.id, linkedApp);
+        saveJsonFile("applications.json", Object.fromEntries(applicationsStore));
+        broadcastEvent("application_updated", linkedApp);
+      }
+    }
     return res.json({ success: true, shortlist: updated });
   } catch (err) {
     return res.status(500).json({ error: err.message });
@@ -7606,8 +7747,170 @@ app.delete("/api/shortlists/:id", requireApprovedCompanyOrAdmin, (req, res) => {
     }
     shortlistsStore.delete(id);
     saveJsonFile("shortlists.json", Object.fromEntries(shortlistsStore));
-    broadcastEvent("shortlist_deleted", { id });
+    broadcastEvent("shortlist_deleted", {
+      id,
+      companyId: existing.companyId,
+      studentId: existing.studentId
+    });
     return res.json({ success: true, id });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+app.get("/api/notifications", requireAuth, (req, res) => {
+  try {
+    const authUser = req.authUser;
+    const roleFilter = req.query.role ? String(req.query.role) : void 0;
+    const includeDismissed = req.query.includeDismissed === "true";
+    const list = Array.from(notificationsStore.values()).filter((n) => {
+      if (n.userId !== authUser.uid) return false;
+      if (!includeDismissed && n.isDismissed) return false;
+      if (roleFilter && n.recipientRole && n.recipientRole !== roleFilter) return false;
+      return true;
+    }).sort((a, b) => Date.parse(b.createdAt || "") - Date.parse(a.createdAt || ""));
+    return res.json({ success: true, notifications: list });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+app.post("/api/notifications", requireAuth, async (req, res) => {
+  try {
+    const authUser = req.authUser;
+    const isAdminCaller = Boolean(req.isAdminCaller);
+    const body = req.body || {};
+    const targetUserId = String(body.userId || "").trim();
+    const type = String(body.type || "reward").trim();
+    if (!targetUserId || !body.title || !body.message) {
+      return res.status(400).json({ error: "userId, title, and message are required." });
+    }
+    const isSelf = targetUserId === authUser.uid;
+    const comp = companiesStore.get(authUser.uid);
+    const isApprovedCompanyCaller = Boolean(comp && comp.verificationStatus === "approved");
+    const isCompanyStudentNotification = isApprovedCompanyCaller && ["shortlisted", "application_status_updated", "reward"].includes(type);
+    const isAdminAlert = ADMIN_UIDS.includes(targetUserId) && ["admin_company_pending", "admin_opportunity_pending", "admin_submission_pending"].includes(type);
+    const isStudentNewAppAlert = type === "new_application" && body.opportunityId && opportunitiesStore.get(String(body.opportunityId))?.companyId === targetUserId && applicationsStore.get(buildDeterministicApplicationId(String(body.opportunityId), authUser.uid))?.studentId === authUser.uid;
+    if (!isAdminCaller && !isSelf && !isCompanyStudentNotification && !isAdminAlert && !isStudentNewAppAlert) {
+      return res.status(403).json({ error: "Not authorized to dispatch this notification." });
+    }
+    const result = dispatchServerNotification({
+      id: body.id,
+      userId: targetUserId,
+      title: body.title,
+      message: body.message,
+      type,
+      recipientRole: body.recipientRole,
+      eventKey: body.eventKey,
+      actorId: authUser.uid,
+      companyId: body.companyId,
+      opportunityId: body.opportunityId,
+      applicationId: body.applicationId,
+      shortlistId: body.shortlistId,
+      link: body.link
+    });
+    return res.json({ success: true, ...result });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+app.patch("/api/notifications/:id/read", requireAuth, (req, res) => {
+  try {
+    const authUser = req.authUser;
+    const id = String(req.params.id);
+    const existing = notificationsStore.get(id);
+    if (!existing) {
+      return res.status(404).json({ error: "Notification not found" });
+    }
+    if (existing.userId !== authUser.uid && !req.isAdminCaller) {
+      return res.status(403).json({ error: "Cannot update another user notification." });
+    }
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const updated = {
+      ...existing,
+      isRead: true,
+      readAt: existing.readAt || now,
+      updatedAt: now
+    };
+    notificationsStore.set(id, updated);
+    saveJsonFile("notifications.json", Object.fromEntries(notificationsStore));
+    return res.json({ success: true, notification: updated });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+app.patch("/api/notifications/:id/dismiss", requireAuth, (req, res) => {
+  try {
+    const authUser = req.authUser;
+    const id = String(req.params.id);
+    const existing = notificationsStore.get(id);
+    if (!existing) {
+      return res.status(404).json({ error: "Notification not found" });
+    }
+    if (existing.userId !== authUser.uid && !req.isAdminCaller) {
+      return res.status(403).json({ error: "Cannot dismiss another user notification." });
+    }
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const updated = {
+      ...existing,
+      isRead: true,
+      readAt: existing.readAt || now,
+      isDismissed: true,
+      dismissedAt: now,
+      updatedAt: now
+    };
+    notificationsStore.set(id, updated);
+    saveJsonFile("notifications.json", Object.fromEntries(notificationsStore));
+    return res.json({ success: true, notification: updated });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+app.post("/api/notifications/mark-all-read", requireAuth, (req, res) => {
+  try {
+    const authUser = req.authUser;
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    let count = 0;
+    for (const [id, n] of notificationsStore.entries()) {
+      if (n.userId === authUser.uid && !n.isRead) {
+        notificationsStore.set(id, {
+          ...n,
+          isRead: true,
+          readAt: n.readAt || now,
+          updatedAt: now
+        });
+        count++;
+      }
+    }
+    if (count > 0) {
+      saveJsonFile("notifications.json", Object.fromEntries(notificationsStore));
+    }
+    return res.json({ success: true, updatedCount: count });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+app.post("/api/notifications/dismiss-all", requireAuth, (req, res) => {
+  try {
+    const authUser = req.authUser;
+    const onlyRead = req.body?.onlyRead === true;
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    let count = 0;
+    for (const [id, n] of notificationsStore.entries()) {
+      if (n.userId === authUser.uid && !n.isDismissed && (!onlyRead || n.isRead)) {
+        notificationsStore.set(id, {
+          ...n,
+          isRead: true,
+          readAt: n.readAt || now,
+          isDismissed: true,
+          dismissedAt: now,
+          updatedAt: now
+        });
+        count++;
+      }
+    }
+    if (count > 0) {
+      saveJsonFile("notifications.json", Object.fromEntries(notificationsStore));
+    }
+    return res.json({ success: true, dismissedCount: count });
   } catch (err) {
     return res.status(500).json({ error: err.message });
   }
@@ -7939,6 +8242,19 @@ app.post("/api/applications", async (req, res) => {
     applicationsStore.set(deterministicId, item);
     saveJsonFile("applications.json", Object.fromEntries(applicationsStore));
     broadcastEvent("application_updated", item);
+    dispatchServerNotification({
+      userId: item.companyId,
+      recipientRole: "company",
+      title: "New Application Received",
+      message: `${item.studentName} applied for "${item.opportunityTitle}".`,
+      type: "new_application",
+      companyId: item.companyId,
+      opportunityId: item.opportunityId,
+      applicationId: item.id,
+      actorId: item.studentId,
+      link: "company:applications",
+      eventKey: `new_app_${item.id}`
+    });
     return res.json({ success: true, application: item });
   } catch (err) {
     return res.status(500).json({ error: err.message });
@@ -8015,6 +8331,57 @@ app.post("/api/applications/:id/status", async (req, res) => {
     applicationsStore.set(id, appItem);
     saveJsonFile("applications.json", Object.fromEntries(applicationsStore));
     broadcastEvent("application_updated", appItem);
+    const linkedShortlistId = buildDeterministicShortlistId(
+      appItem.companyId,
+      appItem.studentId,
+      appItem.opportunityId
+    );
+    const existingShortlist = shortlistsStore.get(linkedShortlistId);
+    if (status === "Shortlisted") {
+      const shortlistItem = {
+        id: linkedShortlistId,
+        companyId: appItem.companyId,
+        companyName: appItem.companyName,
+        studentId: appItem.studentId,
+        studentName: appItem.studentName,
+        studentEmail: appItem.studentEmail,
+        studentDomain: appItem.studentDomain,
+        roleOrOpportunityTitle: appItem.opportunityTitle,
+        opportunityId: appItem.opportunityId,
+        opportunityTitle: appItem.opportunityTitle,
+        applicationId: appItem.id,
+        source: "application",
+        shortlistedByUid: authUser.uid,
+        shortlistedByName: appItem.reviewedBy,
+        status: "shortlisted",
+        privateNotes: existingShortlist?.privateNotes || "",
+        createdAt: existingShortlist ? existingShortlist.createdAt : now,
+        updatedAt: now
+      };
+      shortlistsStore.set(linkedShortlistId, shortlistItem);
+      saveJsonFile("shortlists.json", Object.fromEntries(shortlistsStore));
+      broadcastEvent("shortlist_updated", shortlistItem);
+    } else if (existingShortlist) {
+      if (status === "Rejected") {
+        existingShortlist.status = "rejected";
+        existingShortlist.updatedAt = now;
+        shortlistsStore.set(linkedShortlistId, existingShortlist);
+        saveJsonFile("shortlists.json", Object.fromEntries(shortlistsStore));
+        broadcastEvent("shortlist_updated", existingShortlist);
+      } else if (status === "Interview Scheduled" || status === "Selected") {
+        existingShortlist.status = "contacted";
+        existingShortlist.updatedAt = now;
+        shortlistsStore.set(linkedShortlistId, existingShortlist);
+        saveJsonFile("shortlists.json", Object.fromEntries(shortlistsStore));
+        broadcastEvent("shortlist_updated", existingShortlist);
+      } else if (status === "Under Review" || status === "Applied") {
+        existingShortlist.status = "under_review";
+        existingShortlist.updatedAt = now;
+        shortlistsStore.set(linkedShortlistId, existingShortlist);
+        saveJsonFile("shortlists.json", Object.fromEntries(shortlistsStore));
+        broadcastEvent("shortlist_updated", existingShortlist);
+      }
+    }
     return res.json({ success: true, application: appItem });
   } catch (err) {
     return res.status(500).json({ error: err.message });

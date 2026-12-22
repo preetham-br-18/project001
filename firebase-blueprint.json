@@ -138,15 +138,28 @@
     },
     "AppNotification": {
       "title": "AppNotification",
-      "description": "User notification entry",
+      "description": "Persistent user notification entry with read/dismissal tracking and role isolation",
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128 },
         "userId": { "type": "string", "maxLength": 128 },
         "title": { "type": "string", "maxLength": 200 },
-        "message": { "type": "string", "maxLength": 1000 },
+        "message": { "type": "string", "maxLength": 2000 },
+        "type": { "type": "string", "maxLength": 64 },
         "isRead": { "type": "boolean" },
-        "createdAt": { "type": "string", "maxLength": 64 }
+        "readAt": { "type": "string", "maxLength": 64 },
+        "isDismissed": { "type": "boolean" },
+        "dismissedAt": { "type": "string", "maxLength": 64 },
+        "recipientRole": { "type": "string", "enum": ["student", "company", "admin"] },
+        "eventKey": { "type": "string", "maxLength": 160 },
+        "actorId": { "type": "string", "maxLength": 128 },
+        "companyId": { "type": "string", "maxLength": 128 },
+        "opportunityId": { "type": "string", "maxLength": 128 },
+        "applicationId": { "type": "string", "maxLength": 128 },
+        "shortlistId": { "type": "string", "maxLength": 128 },
+        "link": { "type": "string", "maxLength": 1024 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
       },
       "required": ["id", "userId", "title", "message", "isRead"]
     },
@@ -574,7 +587,7 @@
     },
     "ShortlistRecord": {
       "title": "ShortlistRecord",
-      "description": "Corporate partner private candidate shortlist and internal hiring notes",
+      "description": "Student-safe corporate partner candidate shortlist synchronized between recruiters and shortlisted students",
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128 },
@@ -582,15 +595,34 @@
         "companyName": { "type": "string", "maxLength": 200 },
         "studentId": { "type": "string", "maxLength": 128 },
         "studentName": { "type": "string", "maxLength": 150 },
-        "studentEmail": { "type": "string", "format": "email", "maxLength": 254 },
         "studentDomain": { "type": "string", "maxLength": 160 },
         "roleOrOpportunityTitle": { "type": "string", "maxLength": 200 },
+        "opportunityId": { "type": "string", "maxLength": 128 },
+        "opportunityTitle": { "type": "string", "maxLength": 200 },
+        "applicationId": { "type": "string", "maxLength": 128 },
+        "source": { "type": "string", "enum": ["application", "talent_discovery", "leaderboard", "direct"] },
         "status": { "type": "string", "enum": ["shortlisted", "under_review", "contacted", "rejected"] },
-        "privateNotes": { "type": "string", "maxLength": 2000 },
+        "shortlistedByUid": { "type": "string", "maxLength": 128 },
+        "shortlistedByName": { "type": "string", "maxLength": 150 },
         "createdAt": { "type": "string", "maxLength": 64 },
         "updatedAt": { "type": "string", "maxLength": 64 }
       },
       "required": ["id", "companyId", "companyName", "studentId", "studentName", "roleOrOpportunityTitle", "status", "createdAt", "updatedAt"]
+    },
+    "ShortlistNote": {
+      "title": "ShortlistNote",
+      "description": "Private recruiter hiring notes isolated strictly from students",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "shortlistId": { "type": "string", "maxLength": 128 },
+        "companyId": { "type": "string", "maxLength": 128 },
+        "studentId": { "type": "string", "maxLength": 128 },
+        "privateNotes": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "shortlistId", "companyId", "createdAt", "updatedAt"]
     },
     "EmailLog": {
       "title": "EmailLog",
@@ -759,7 +791,11 @@
     },
     "/shortlists/{shortlistId}": {
       "schema": { "$ref": "#/entities/ShortlistRecord" },
-      "description": "Approved company candidate shortlists with private hiring notes isolated from students"
+      "description": "Approved company candidate shortlists readable by owning company, shortlisted student, and admins (never containing privateNotes or studentEmail)"
+    },
+    "/shortlistNotes/{shortlistId}": {
+      "schema": { "$ref": "#/entities/ShortlistNote" },
+      "description": "Private corporate shortlist hiring notes isolated strictly to owning approved companies and admins"
     },
     "/documentTemplates/{templateId}": {
       "schema": { "$ref": "#/entities/DocumentTemplate" },

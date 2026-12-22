@@ -12,7 +12,10 @@ export type OfficialAppTab =
   | 'opportunities'
   | 'admin'
   | 'company'
-  | 'profile';
+  | 'profile'
+  | 'privacy-policy'
+  | 'terms-and-conditions'
+  | 'refund-policy';
 
 export type StoreSectionMode = 'catalog' | 'my-purchases' | 'retrieve-order';
 
@@ -37,6 +40,16 @@ export function isProtectedAppTab(tab: OfficialAppTab): boolean {
   return PROTECTED_APP_TABS.has(tab);
 }
 
+const LEGAL_APP_TABS: ReadonlySet<OfficialAppTab> = new Set([
+  'privacy-policy',
+  'terms-and-conditions',
+  'refund-policy',
+]);
+
+export function isLegalAppTab(tab: OfficialAppTab): boolean {
+  return LEGAL_APP_TABS.has(tab);
+}
+
 const VALID_QUERY_TABS: OfficialAppTab[] = [
   'home',
   'dashboard',
@@ -49,6 +62,9 @@ const VALID_QUERY_TABS: OfficialAppTab[] = [
   'admin',
   'company',
   'profile',
+  'privacy-policy',
+  'terms-and-conditions',
+  'refund-policy',
 ];
 
 export function resolveStoreProductSlug(product: Pick<PaidProduct, 'id' | 'slug' | 'name'>): string {
@@ -247,6 +263,36 @@ export function parseOfficialRoute(
   if (/^\/leaderboard$/i.test(pathname)) {
     return {
       tab: 'leaderboard',
+      storeSection: 'catalog',
+      productSlug: null,
+      hasPaymentReturn,
+      verifyCredentialId,
+    };
+  }
+
+  if (/^\/privacy-policy$/i.test(pathname)) {
+    return {
+      tab: 'privacy-policy',
+      storeSection: 'catalog',
+      productSlug: null,
+      hasPaymentReturn,
+      verifyCredentialId,
+    };
+  }
+
+  if (/^\/terms-and-conditions$/i.test(pathname)) {
+    return {
+      tab: 'terms-and-conditions',
+      storeSection: 'catalog',
+      productSlug: null,
+      hasPaymentReturn,
+      verifyCredentialId,
+    };
+  }
+
+  if (/^\/refund-policy$/i.test(pathname)) {
+    return {
+      tab: 'refund-policy',
       storeSection: 'catalog',
       productSlug: null,
       hasPaymentReturn,

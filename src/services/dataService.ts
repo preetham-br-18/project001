@@ -8,6 +8,7 @@ import {
   CertificateRecord,
   ReferralRecord,
   AppNotification,
+  NotificationType,
   InterviewQuestionItem,
   EmailLog,
   UserProfile,
@@ -22,6 +23,7 @@ import {
   CompanyProfile,
   CompanyVerificationStatus,
   ShortlistRecord,
+  ShortlistSource,
   ShortlistStatus,
   RecruitmentOpportunity,
   OpportunityApprovalStatus,
@@ -79,8 +81,11 @@ import {
 import { findStoreProductBySlugOrId } from '../utils/storeRouting';
 import {
   buildDeterministicApplicationId,
+  buildDeterministicNotificationId,
+  buildDeterministicShortlistId,
   normalizeAndValidateExternalUrl,
-  normalizeResumeInput
+  normalizeResumeInput,
+  stripPrivateShortlistFields
 } from '../utils/urlValidation';
 
 export const FULL_ADMIN_PERMISSIONS: AdminPermission[] = [
@@ -125,7 +130,7 @@ export const DEFAULT_SETTINGS: SystemSettings = {
   crossStudentBalancing: true
 };
 import { db, auth, checkFirestoreServiceAvailability, canQueryFirestoreWithAuth } from '../firebase/firebase';
-import { ADMIN_UID, firebaseConfig, isAuthorizedAdmin, isBootstrapAdminEmail } from '../firebase/config';
+import { ADMIN_UID, ADMIN_UIDS, firebaseConfig, isAuthorizedAdmin, isBootstrapAdminEmail } from '../firebase/config';
 import {
   collection,
   doc,
@@ -1348,6 +1353,59 @@ class DataService {
         }
       });
 
+      es.addEventListener('shortlist_updated', (evt) => {
+        const payload = parsePayload(evt as MessageEvent) as ShortlistRecord | null;
+        if (payload?.id) {
+          if (payload.companyId) {
+            const curComp = this.getLocal<ShortlistRecord[]>(`shortlists_${payload.companyId}`, []);
+            const mergedComp = this.mergeShortlistsList(curComp, [payload]);
+            this.setLocal(`shortlists_${payload.companyId}`, mergedComp);
+            this.emitLocal(`shortlists_${payload.companyId}`, mergedComp);
+          }
+          if (payload.studentId) {
+            const safeStudentItem = stripPrivateShortlistFields(payload);
+            const curStu = this.getLocal<ShortlistRecord[]>(`student_shortlists_${payload.studentId}`, []);
+            const mergedStu = this.mergeShortlistsList(curStu, [safeStudentItem]);
+            this.setLocal(`student_shortlists_${payload.studentId}`, mergedStu);
+            this.emitLocal(`student_shortlists_${payload.studentId}`, mergedStu);
+          }
+        }
+      });
+
+      es.addEventListener('shortlist_deleted', (evt) => {
+        const payload = parsePayload(evt as MessageEvent) as {
+          id?: string;
+          companyId?: string;
+          studentId?: string;
+        } | null;
+        if (payload?.id) {
+          if (payload.companyId) {
+            const filteredComp = this.getLocal<ShortlistRecord[]>(`shortlists_${payload.companyId}`, []).filter(
+              (s) => s.id !== payload.id
+            );
+            this.setLocal(`shortlists_${payload.companyId}`, filteredComp);
+            this.emitLocal(`shortlists_${payload.companyId}`, filteredComp);
+          }
+          if (payload.studentId) {
+            const filteredStu = this.getLocal<ShortlistRecord[]>(`student_shortlists_${payload.studentId}`, []).filter(
+              (s) => s.id !== payload.id
+            );
+            this.setLocal(`student_shortlists_${payload.studentId}`, filteredStu);
+            this.emitLocal(`student_shortlists_${payload.studentId}`, filteredStu);
+          }
+        }
+      });
+
+      es.addEventListener('notification_created', (evt) => {
+        const payload = parsePayload(evt as MessageEvent) as AppNotification | null;
+        if (payload?.id && payload?.userId) {
+          const cur = this.getLocal<AppNotification[]>(`notifications_${payload.userId}`, []);
+          const merged = this.mergeNotificationsList(cur, [payload]);
+          this.setLocal(`notifications_${payload.userId}`, merged);
+          this.emitLocal(`notifications_${payload.userId}`, merged.filter((n) => !n.isDismissed));
+        }
+      });
+
       es.addEventListener('paid_products_updated', () => {
         this.getPaidProducts(true).catch(() => {});
         this.emitLocal('paid_products_refresh', Date.now());
@@ -1679,12 +1737,35 @@ class DataService {
     this.sseUid = null;
     this.disposeAllSharedFirestoreListeners();
     this.verifiedAdminUids.clear();
-    // Clear user-specific keys while preserving global configuration
-    const preservePrefixes = ['domains', 'projects', 'package', 'package_benefits', 'system_settings'];
+    // Clear user-specific keys in memory AND localStorage while preserving global catalog/config
+    const preservePrefixes = [
+      'domains',
+      'projects',
+      'package',
+      'package_benefits',
+      'system_settings',
+      'paid_products',
+      'offers',
+      'document_templates',
+      'leaderboard',
+    ];
     for (const key of Array.from(this.memoryStore.keys())) {
-      if (!preservePrefixes.some(p => key.startsWith(p))) {
+      if (!preservePrefixes.some((p) => key.startsWith(p))) {
         this.memoryStore.delete(key);
       }
+    }
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.removeItem('virintern_cached_internship');
+        for (let i = localStorage.length - 1; i >= 0; i--) {
+          const fullKey = localStorage.key(i);
+          if (!fullKey || !fullKey.startsWith(this.localPrefix)) continue;
+          const shortKey = fullKey.slice(this.localPrefix.length);
+          if (!preservePrefixes.some((p) => shortKey.startsWith(p))) {
+            localStorage.removeItem(fullKey);
+          }
+        }
+      } catch {}
     }
   }
 
@@ -2369,7 +2450,10 @@ class DataService {
         userId: user.uid,
         title: 'Internship Started! 🚀',
         message: `Welcome to your 1-month ${domain.name} virtual internship. Task 1: Foundation Project is now unlocked!`,
-        type: 'internship_started'
+        type: 'internship_started',
+        recipientRole: 'student',
+        eventKey: `internship_started_${user.uid}_${domain.id}`,
+        link: 'dashboard',
       }).catch(() => {}),
       this.logEmail({
         to: user.email,
@@ -3231,13 +3315,25 @@ class DataService {
       attemptNumber: authoritativeSub.attemptNumber || 1,
     });
 
-    // Non-fatal notification (never fail an already-confirmed submission)
+    // Non-fatal notifications (never fail an already-confirmed submission)
     try {
+      const attemptSuffix = `v${authoritativeSub.attemptNumber || 1}`;
       await this.addNotification({
         userId: authoritativeSub.userId,
         title: `Task ${authoritativeSub.taskNumber} Submitted for Admin Review ⏳`,
         message: `Your project submission for Task ${authoritativeSub.taskNumber} has been received and is queued for manual verification by the VirIntern Admin team. Once approved, your score, feedback, and leaderboard points will be assigned.`,
         type: 'submission_received',
+        recipientRole: 'student',
+        eventKey: `submission_received_${authoritativeSub.id}_${attemptSuffix}`,
+        link: 'dashboard',
+      });
+      await this.notifyAdmins({
+        title: `New Task ${authoritativeSub.taskNumber} Submission Pending Review`,
+        message: `${authoritativeSub.userName || 'Student'} submitted Task ${authoritativeSub.taskNumber} (${authoritativeSub.domainName || authoritativeSub.domainId || 'Internship'}).`,
+        type: 'admin_submission_pending',
+        actorId: authoritativeSub.userId,
+        eventKey: `admin_submission_pending_${authoritativeSub.id}_${attemptSuffix}`,
+        link: 'admin',
       });
     } catch {}
 
@@ -4421,13 +4517,17 @@ class DataService {
     });
 
     // 5. Notifications & emails for student
+    const reviewEventKey = `submission_reviewed_${target.id}_v${target.attemptNumber || 1}_${decision}_${target.reviewedAt || Date.now()}`;
     if (decision === 'approved') {
       await this.addNotification({
         userId: target.userId,
         title: `Task ${target.taskNumber} Approved! 🎉`,
         message: feedback || `Great job! Your submission for Task ${target.taskNumber} was approved (Score: ${score}/100). You've earned +20% progress.`,
-        type: 'submission_approved'
-      });
+        type: 'submission_approved',
+        recipientRole: 'student',
+        eventKey: reviewEventKey,
+        link: 'dashboard',
+      }).catch(() => {});
 
       await this.logEmail({
         to: target.userEmail,
@@ -4441,15 +4541,21 @@ class DataService {
           userId: target.userId,
           title: `Task ${target.taskNumber + 1} Unlocked 🔓`,
           message: `You can now start working on Task ${target.taskNumber + 1}: Check out the instructions on your dashboard.`,
-          type: 'task_unlocked'
-        });
+          type: 'task_unlocked',
+          recipientRole: 'student',
+          eventKey: `task_unlocked_${target.userId}_${target.domainId || 'default'}_t${target.taskNumber + 1}`,
+          link: 'dashboard',
+        }).catch(() => {});
       } else {
         await this.addNotification({
           userId: target.userId,
           title: `Internship 100% Completed! 🎓`,
           message: `Congratulations! You have completed all 5 milestone projects of your VirIntern virtual internship.`,
-          type: 'completed'
-        });
+          type: 'completed',
+          recipientRole: 'student',
+          eventKey: `internship_completed_${target.userId}_${target.domainId || 'default'}`,
+          link: 'dashboard',
+        }).catch(() => {});
 
         await this.logEmail({
           to: target.userEmail,
@@ -4463,8 +4569,11 @@ class DataService {
         userId: target.userId,
         title: `Task ${target.taskNumber} Requires Changes ⚠️`,
         message: feedback || 'Please review the feedback from your mentor and resubmit your project.',
-        type: 'submission_rejected'
-      });
+        type: 'submission_rejected',
+        recipientRole: 'student',
+        eventKey: reviewEventKey,
+        link: 'dashboard',
+      }).catch(() => {});
 
       await this.logEmail({
         to: target.userEmail,
@@ -5145,126 +5254,440 @@ class DataService {
     });
   }
 
-  // NOTIFICATIONS
-  public async getNotifications(userId: string): Promise<AppNotification[]> {
-    if (!userId || typeof userId !== 'string' || !userId.trim()) return [];
-    let all = this.getLocal<AppNotification[]>('notifications', []);
-    let userNotifs = all.filter(n => n.userId === userId);
-    if (!userNotifs.length) {
-      const defaultNotif: AppNotification = {
-        id: `notif_welcome_${userId}`,
-        userId,
-        title: 'Welcome to VirIntern! 🎉',
-        message: 'Your virtual internship portal is active. Review your pre-attached offer letter, check your assigned domain milestones, and submit Task 1.',
-        type: 'internship_started',
-        isRead: false,
-        createdAt: new Date().toISOString()
-      };
-      all.unshift(defaultNotif);
-      this.setLocal('notifications', all.slice(0, 50));
-      userNotifs = [defaultNotif];
-      try {
-        const ref = safeDoc('notifications', defaultNotif.id);
-        if (ref) setDoc(ref, cleanFirestoreData(defaultNotif)).catch(() => {});
-      } catch {}
-    }
-    return userNotifs.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  // NOTIFICATIONS (Persistent in Firestore + Express + user-scoped local cache, zero fake resets)
+  private normalizeNotificationRecord(n: any): AppNotification {
+    const readAt = n?.readAt || (n?.isRead ? n?.updatedAt || n?.createdAt : undefined);
+    const dismissedAt = n?.dismissedAt || (n?.isDismissed ? n?.updatedAt || n?.createdAt : undefined);
+    return {
+      ...n,
+      id: String(n?.id || ''),
+      userId: String(n?.userId || ''),
+      title: String(n?.title || ''),
+      message: String(n?.message || ''),
+      type: (n?.type || 'system') as NotificationType,
+      isRead: Boolean(n?.isRead || readAt),
+      ...(readAt ? { readAt } : {}),
+      isDismissed: Boolean(n?.isDismissed || dismissedAt),
+      ...(dismissedAt ? { dismissedAt } : {}),
+      createdAt: n?.createdAt || new Date().toISOString(),
+      ...(n?.updatedAt ? { updatedAt: n.updatedAt } : {}),
+    };
   }
 
-  public async addNotification(item: Omit<AppNotification, 'id' | 'createdAt' | 'isRead'>): Promise<void> {
-    const notif: AppNotification = {
-      ...item,
-      id: `notif_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-      isRead: false,
-      createdAt: new Date().toISOString()
-    };
-    const all = this.getLocal<AppNotification[]>('notifications', []);
-    all.unshift(notif);
-    this.setLocal('notifications', all.slice(0, 50)); // limit 50
+  private mergeNotificationsList(...lists: AppNotification[][]): AppNotification[] {
+    const byId = new Map<string, AppNotification>();
+    const byEventKey = new Map<string, string>();
+    for (const list of lists) {
+      if (!Array.isArray(list)) continue;
+      for (const raw of list) {
+        if (!raw || !raw.id || !raw.userId) continue;
+        const item = this.normalizeNotificationRecord(raw);
+        const mappedId = item.eventKey ? byEventKey.get(`${item.userId}:${item.eventKey}`) : undefined;
+        const targetId = mappedId || item.id;
+        const prev = byId.get(targetId);
+        if (!prev) {
+          byId.set(item.id, item);
+          if (item.eventKey) byEventKey.set(`${item.userId}:${item.eventKey}`, item.id);
+          continue;
+        }
+        const isRead = Boolean(prev.isRead || item.isRead);
+        const isDismissed = Boolean(prev.isDismissed || item.isDismissed);
+        const prevMs = Date.parse(prev.updatedAt || prev.createdAt || '') || 0;
+        const itemMs = Date.parse(item.updatedAt || item.createdAt || '') || 0;
+        const base = itemMs >= prevMs ? item : prev;
+        const readAt = base.readAt || prev.readAt || item.readAt;
+        const dismissedAt = base.dismissedAt || prev.dismissedAt || item.dismissedAt;
+        byId.set(targetId, {
+          ...prev,
+          ...item,
+          id: targetId,
+          isRead,
+          ...(readAt ? { readAt } : {}),
+          isDismissed,
+          ...(dismissedAt ? { dismissedAt } : {}),
+          updatedAt: itemMs >= prevMs ? item.updatedAt || prev.updatedAt : prev.updatedAt || item.updatedAt,
+        });
+      }
+    }
+    return Array.from(byId.values()).sort(
+      (a, b) => (Date.parse(b.createdAt || '') || 0) - (Date.parse(a.createdAt || '') || 0)
+    );
+  }
+
+  private filterVisibleNotifications(
+    list: AppNotification[],
+    userId: string,
+    role?: 'student' | 'company' | 'admin'
+  ): AppNotification[] {
+    return (list || [])
+      .filter((n) => {
+        if (!n || n.userId !== userId) return false;
+        if (n.isDismissed) return false;
+        if (role && n.recipientRole && n.recipientRole !== role) return false;
+        return true;
+      })
+      .sort((a, b) => (Date.parse(b.createdAt || '') || 0) - (Date.parse(a.createdAt || '') || 0));
+  }
+
+  public async getNotifications(
+    userId: string,
+    options?: { role?: 'student' | 'company' | 'admin'; includeDismissed?: boolean }
+  ): Promise<AppNotification[]> {
+    if (!userId || typeof userId !== 'string' || !userId.trim()) return [];
+    const cacheKey = `notifications_${userId}`;
+    let merged = this.getLocal<AppNotification[]>(cacheKey, []).filter((n) => n.userId === userId);
+
+    // Migrate legacy shared notifications key once if scoped cache empty, preserving isRead/isDismissed
+    const legacy = this.getLocal<AppNotification[]>('notifications', []).filter((n) => n.userId === userId);
+    if (legacy.length > 0) {
+      merged = this.mergeNotificationsList(merged, legacy);
+    }
 
     try {
-      const ref = safeDoc('notifications', notif.id);
-      if (ref) {
-        await withTimeout(setDoc(ref, cleanFirestoreData(notif)), 3000);
+      const headers = await this.getAuthHeaders();
+      const res = await fetchWithTimeout('/api/notifications?includeDismissed=true', { headers, cache: 'no-store' }, 3500);
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data?.notifications)) {
+          merged = this.mergeNotificationsList(merged, data.notifications as AppNotification[]);
+        }
       }
-    } catch {
-      // fallback
-    }
+    } catch {}
 
-    const userNotifs = all.filter(n => n.userId === item.userId);
-    this.emit(`notifications_${item.userId}`, userNotifs);
+    try {
+      if (await canQueryFirestoreWithAuth()) {
+        const snap = await withTimeout(
+          getDocs(query(collection(db, 'notifications'), where('userId', '==', userId))),
+          5000
+        );
+        const fsList: AppNotification[] = [];
+        snap.forEach((d) => {
+          const data = d.data() as AppNotification;
+          if (data) fsList.push({ ...data, id: data.id || d.id });
+        });
+        merged = this.mergeNotificationsList(merged, fsList);
+      }
+    } catch {}
+
+    const trimmed = merged.slice(0, 100);
+    this.setLocal(cacheKey, trimmed);
+    if (options?.includeDismissed) {
+      return trimmed.filter(
+        (n) => !options?.role || !n.recipientRole || n.recipientRole === options.role
+      );
+    }
+    return this.filterVisibleNotifications(trimmed, userId, options?.role);
   }
 
-  public async markNotificationAsRead(id: string): Promise<void> {
-    if (!id || typeof id !== 'string' || !id.trim()) return;
-    const all = this.getLocal<AppNotification[]>('notifications', []);
-    const n = all.find(item => item.id === id);
-    if (n) {
-      n.isRead = true;
-      this.setLocal('notifications', all);
-      try {
-        const ref = safeDoc('notifications', id);
-        if (ref) {
-          await updateDoc(ref, { isRead: true });
-        }
-      } catch (e) {
-        // fallback
-      }
-      this.emit(`notifications_${n.userId}`, all.filter(item => item.userId === n.userId));
+  public async notifyAdmins(
+    item: Omit<AppNotification, 'id' | 'userId' | 'createdAt' | 'isRead'>
+  ): Promise<void> {
+    await Promise.all(
+      ADMIN_UIDS.map((adminUid) =>
+        this.addNotification({
+          ...item,
+          userId: adminUid,
+          recipientRole: 'admin',
+          eventKey: item.eventKey ? `${item.eventKey}_${adminUid}` : undefined,
+        }).catch(() => {})
+      )
+    );
+  }
+
+  public async addNotification(
+    item: Omit<AppNotification, 'id' | 'createdAt' | 'isRead'> & { id?: string }
+  ): Promise<AppNotification | null> {
+    if (!item?.userId || typeof item.userId !== 'string' || !item.userId.trim()) return null;
+
+    const notifId = item.eventKey
+      ? buildDeterministicNotificationId(item.userId, item.eventKey)
+      : item.id || `notif_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+    const cacheKey = `notifications_${item.userId}`;
+    const existingLocalList = this.getLocal<AppNotification[]>(cacheKey, []);
+    const existingLocal = existingLocalList.find(
+      (n) => n.id === notifId || (item.eventKey && n.eventKey === item.eventKey && n.userId === item.userId)
+    );
+    if (existingLocal && item.eventKey) {
+      return existingLocal;
     }
+
+    // If deterministic eventKey is used, verify Firestore does not already hold a read/dismissed copy
+    const ref = safeDoc('notifications', notifId);
+    if (ref && item.eventKey && (await canQueryFirestoreWithAuth())) {
+      try {
+        const snap = await withTimeout(getDoc(ref), 3000);
+        if (snap.exists()) {
+          const existingRemote = this.normalizeNotificationRecord({
+            ...(snap.data() as AppNotification),
+            id: snap.id,
+          });
+          const updatedCache = this.mergeNotificationsList(existingLocalList, [existingRemote]).slice(0, 100);
+          this.setLocal(cacheKey, updatedCache);
+          this.emit(cacheKey, this.filterVisibleNotifications(updatedCache, item.userId));
+          return existingRemote;
+        }
+      } catch {
+        // Non-owner cross-user writes cannot read another user's notification doc; safe to continue to setDoc
+      }
+    }
+
+    const now = new Date().toISOString();
+    const notif: AppNotification = {
+      ...item,
+      id: notifId,
+      isRead: false,
+      isDismissed: false,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const nextList = this.mergeNotificationsList([notif], existingLocalList).slice(0, 100);
+    this.setLocal(cacheKey, nextList);
+    this.emit(cacheKey, this.filterVisibleNotifications(nextList, item.userId));
+
+    try {
+      if (ref && (await canQueryFirestoreWithAuth())) {
+        await withTimeout(setDoc(ref, cleanFirestoreData(notif)), 4000);
+      }
+    } catch {}
+
+    try {
+      const headers = await this.getAuthHeaders();
+      await fetchWithTimeout(
+        '/api/notifications',
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(notif),
+        },
+        4000
+      );
+    } catch {}
+
+    return notif;
+  }
+
+  public async markNotificationAsRead(id: string, userIdHint?: string): Promise<void> {
+    if (!id || typeof id !== 'string' || !id.trim()) return;
+    const resolvedUid = userIdHint || auth?.currentUser?.uid || '';
+    const cacheKey = resolvedUid ? `notifications_${resolvedUid}` : 'notifications';
+    const currentList = this.getLocal<AppNotification[]>(cacheKey, []);
+    const now = new Date().toISOString();
+    const existing = currentList.find((item) => item.id === id);
+
+    const updatedItem: AppNotification = existing
+      ? { ...existing, isRead: true, readAt: existing.readAt || now, updatedAt: now }
+      : {
+          id,
+          userId: resolvedUid,
+          title: '',
+          message: '',
+          type: 'system',
+          isRead: true,
+          readAt: now,
+          createdAt: now,
+          updatedAt: now,
+        };
+
+    if (resolvedUid) {
+      const nextList = existing
+        ? this.mergeNotificationsList(currentList, [updatedItem])
+        : currentList;
+      this.setLocal(cacheKey, nextList);
+      this.emit(cacheKey, this.filterVisibleNotifications(nextList, resolvedUid));
+    }
+
+    try {
+      const ref = safeDoc('notifications', id);
+      if (ref && (await canQueryFirestoreWithAuth())) {
+        await withTimeout(
+          updateDoc(ref, { isRead: true, readAt: updatedItem.readAt, updatedAt: now }),
+          4000
+        );
+      }
+    } catch {}
+
+    try {
+      const headers = await this.getAuthHeaders();
+      await fetchWithTimeout(`/api/notifications/${encodeURIComponent(id)}/read`, {
+        method: 'PATCH',
+        headers,
+      }, 4000);
+    } catch {}
   }
 
   public async markAllNotificationsAsRead(userId: string): Promise<void> {
     if (!userId || typeof userId !== 'string' || !userId.trim()) return;
-    const all = this.getLocal<AppNotification[]>('notifications', []);
-    all.forEach(n => {
-      if (n.userId === userId) {
-        n.isRead = true;
-        try {
-          const ref = safeDoc('notifications', n.id);
-          if (ref) {
-            updateDoc(ref, { isRead: true }).catch(() => {});
+    const cacheKey = `notifications_${userId}`;
+    const now = new Date().toISOString();
+    const currentList = this.getLocal<AppNotification[]>(cacheKey, []);
+    const updatedList = currentList.map((n) =>
+      n.userId === userId ? { ...n, isRead: true, readAt: n.readAt || now, updatedAt: now } : n
+    );
+    this.setLocal(cacheKey, updatedList);
+    this.emit(cacheKey, this.filterVisibleNotifications(updatedList, userId));
+
+    try {
+      if (await canQueryFirestoreWithAuth()) {
+        const snap = await withTimeout(
+          getDocs(query(collection(db, 'notifications'), where('userId', '==', userId))),
+          5000
+        );
+        const writes: Promise<any>[] = [];
+        snap.forEach((d) => {
+          const data = d.data() as AppNotification;
+          if (!data.isRead) {
+            writes.push(updateDoc(d.ref, { isRead: true, readAt: now, updatedAt: now }).catch(() => {}));
           }
-        } catch {
-          // fallback
-        }
+        });
+        if (writes.length > 0) await withTimeout(Promise.all(writes), 5000);
       }
-    });
-    this.setLocal('notifications', all);
-    this.emit(`notifications_${userId}`, all.filter(item => item.userId === userId));
+    } catch {}
+
+    try {
+      const headers = await this.getAuthHeaders();
+      await fetchWithTimeout('/api/notifications/mark-all-read', {
+        method: 'POST',
+        headers,
+      }, 4000);
+    } catch {}
   }
 
-  public subscribeNotifications(userId: string, callback: (notifs: AppNotification[]) => void): () => void {
-    if (!userId || typeof userId !== 'string' || !userId.trim()) return () => {};
+  public async dismissNotification(id: string, userIdHint?: string): Promise<void> {
+    if (!id || typeof id !== 'string' || !id.trim()) return;
+    const resolvedUid = userIdHint || auth?.currentUser?.uid || '';
+    const cacheKey = resolvedUid ? `notifications_${resolvedUid}` : 'notifications';
+    const currentList = this.getLocal<AppNotification[]>(cacheKey, []);
+    const now = new Date().toISOString();
+    const existing = currentList.find((item) => item.id === id);
 
-    const getFiltered = () => {
-      let all = this.getLocal<AppNotification[]>('notifications', []);
-      let userNotifs = all.filter(n => n.userId === userId);
-      if (!userNotifs.length) {
-        const defaultNotif: AppNotification = {
-          id: `notif_welcome_${userId}`,
-          userId,
-          title: 'Welcome to VirIntern! 🎉',
-          message: 'Your virtual internship portal is active. Review your pre-attached offer letter, check your assigned domain milestones, and submit Task 1.',
-          type: 'internship_started',
-          isRead: false,
-          createdAt: new Date().toISOString()
-        };
-        all.unshift(defaultNotif);
-        this.setLocal('notifications', all.slice(0, 50));
-        userNotifs = [defaultNotif];
-        try {
-          const ref = safeDoc('notifications', defaultNotif.id);
-          if (ref) setDoc(ref, cleanFirestoreData(defaultNotif)).catch(() => {});
-        } catch {}
+    if (resolvedUid && existing) {
+      const dismissedItem: AppNotification = {
+        ...existing,
+        isRead: true,
+        readAt: existing.readAt || now,
+        isDismissed: true,
+        dismissedAt: now,
+        updatedAt: now,
+      };
+      const nextList = this.mergeNotificationsList(currentList, [dismissedItem]);
+      this.setLocal(cacheKey, nextList);
+      this.emit(cacheKey, this.filterVisibleNotifications(nextList, resolvedUid));
+    }
+
+    try {
+      const ref = safeDoc('notifications', id);
+      if (ref && (await canQueryFirestoreWithAuth())) {
+        await withTimeout(
+          updateDoc(ref, {
+            isRead: true,
+            readAt: now,
+            isDismissed: true,
+            dismissedAt: now,
+            updatedAt: now,
+          }),
+          4000
+        );
       }
-      return userNotifs.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-    };
-    callback(getFiltered());
+    } catch {}
+
+    try {
+      const headers = await this.getAuthHeaders();
+      await fetchWithTimeout(`/api/notifications/${encodeURIComponent(id)}/dismiss`, {
+        method: 'PATCH',
+        headers,
+      }, 4000);
+    } catch {}
+  }
+
+  public async dismissAllNotifications(userId: string, onlyRead = false): Promise<void> {
+    if (!userId || typeof userId !== 'string' || !userId.trim()) return;
+    const cacheKey = `notifications_${userId}`;
+    const now = new Date().toISOString();
+    const currentList = this.getLocal<AppNotification[]>(cacheKey, []);
+    const updatedList = currentList.map((n) => {
+      if (n.userId !== userId) return n;
+      if (onlyRead && !n.isRead) return n;
+      return {
+        ...n,
+        isRead: true,
+        readAt: n.readAt || now,
+        isDismissed: true,
+        dismissedAt: now,
+        updatedAt: now,
+      };
+    });
+    this.setLocal(cacheKey, updatedList);
+    this.emit(cacheKey, this.filterVisibleNotifications(updatedList, userId));
+
+    try {
+      if (await canQueryFirestoreWithAuth()) {
+        const snap = await withTimeout(
+          getDocs(query(collection(db, 'notifications'), where('userId', '==', userId))),
+          5000
+        );
+        const writes: Promise<any>[] = [];
+        snap.forEach((d) => {
+          const data = d.data() as AppNotification;
+          if (data.isDismissed) return;
+          if (onlyRead && !data.isRead) return;
+          writes.push(
+            updateDoc(d.ref, {
+              isRead: true,
+              readAt: data.readAt || now,
+              isDismissed: true,
+              dismissedAt: now,
+              updatedAt: now,
+            }).catch(() => {})
+          );
+        });
+        if (writes.length > 0) await withTimeout(Promise.all(writes), 5000);
+      }
+    } catch {}
+
+    try {
+      const headers = await this.getAuthHeaders();
+      await fetchWithTimeout('/api/notifications/dismiss-all', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ onlyRead }),
+      }, 4000);
+    } catch {}
+  }
+
+  public subscribeNotifications(
+    userId: string,
+    callback: (notifs: AppNotification[]) => void,
+    options?: { role?: 'student' | 'company' | 'admin' }
+  ): () => void {
+    if (!userId || typeof userId !== 'string' || !userId.trim()) return () => {};
+    this.ensureLiveEvents();
+
+    const cacheKey = `notifications_${userId}`;
+    const roleFilter = options?.role;
+
+    const cached = this.filterVisibleNotifications(
+      this.getLocal<AppNotification[]>(cacheKey, []),
+      userId,
+      roleFilter
+    );
+    callback(cached);
 
     let disposed = false;
-    const unsubLocal = this.on(`notifications_${userId}`, (data) => {
-      if (!disposed) callback(data);
+    this.getNotifications(userId, { role: roleFilter })
+      .then((list) => {
+        if (!disposed) callback(list);
+      })
+      .catch(() => {});
+
+    const unsubLocal = this.on(cacheKey, () => {
+      if (disposed) return;
+      const freshLocal = this.filterVisibleNotifications(
+        this.getLocal<AppNotification[]>(cacheKey, []),
+        userId,
+        roleFilter
+      );
+      callback(freshLocal);
     });
 
     const unsubFirestore = this.subscribeSharedFirestore(
@@ -5272,21 +5695,15 @@ class DataService {
       () => query(collection(db, 'notifications'), where('userId', '==', userId)),
       (snap) => {
         if (disposed) return;
-        if (!snap.empty) {
-          const list: AppNotification[] = [];
-          snap.forEach((d: any) => list.push(d.data() as AppNotification));
-          const localList = this.getLocal<AppNotification[]>('notifications', []);
-          const mergedMap = new Map<string, AppNotification>();
-          localList.filter(n => n.userId === userId).forEach(n => mergedMap.set(n.id, n));
-          list.forEach(n => mergedMap.set(n.id, n));
-          const merged = Array.from(mergedMap.values()).sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-          callback(merged);
-        } else {
-          const localList = getFiltered();
-          if (localList.length > 0) {
-            callback(localList);
-          }
-        }
+        const fsList: AppNotification[] = [];
+        snap.forEach((d: any) => {
+          const data = d.data() as AppNotification;
+          if (data) fsList.push({ ...data, id: data.id || d.id });
+        });
+        const localAll = this.getLocal<AppNotification[]>(cacheKey, []);
+        const mergedAll = this.mergeNotificationsList(localAll, fsList).slice(0, 100);
+        this.setLocal(cacheKey, mergedAll);
+        callback(this.filterVisibleNotifications(mergedAll, userId, roleFilter));
       },
       (err) => {
         console.warn('Firestore notifications subscription fallback:', err?.message || err);
@@ -6564,6 +6981,17 @@ class DataService {
       this.setLocal('all_companies', all);
       this.emit('all_companies', all);
       this.emit(`company_${uid}`, finalRecord);
+
+      this.notifyAdmins({
+        title: 'Company Verification Request Pending',
+        message: `${finalRecord.name} submitted verification details (${finalRecord.officialEmail}) for admin approval.`,
+        type: 'admin_company_pending',
+        actorId: uid,
+        companyId: finalRecord.id,
+        eventKey: `admin_company_pending_${finalRecord.id}_${finalRecord.submittedAt || finalRecord.updatedAt}`,
+        link: 'admin',
+      }).catch(() => {});
+
       return finalRecord;
     })();
 
@@ -6756,6 +7184,10 @@ class DataService {
             ? `Your company verification for ${updated.name} was not approved. Reason: ${cleanReason}`
             : `Your company verification status is now ${status}.`,
         type: status === 'approved' ? 'submission_approved' : 'submission_rejected',
+        recipientRole: 'company',
+        companyId,
+        eventKey: `company_verified_${companyId}_${status}_${now}`,
+        link: 'company',
       }).catch(() => {});
     }
 
@@ -6941,35 +7373,278 @@ class DataService {
     return this.on('talent_candidates', callback);
   }
 
-  // Shortlisting
+  // Shortlisting (Dual-synced with Firestore /shortlists + isolated /shortlistNotes + Express /api/shortlists)
+  private mergeShortlistsList(...lists: ShortlistRecord[][]): ShortlistRecord[] {
+    const map = new Map<string, ShortlistRecord>();
+    for (const list of lists) {
+      if (!Array.isArray(list)) continue;
+      for (const item of list) {
+        if (!item?.id) continue;
+        const prev = map.get(item.id);
+        if (!prev) {
+          map.set(item.id, { ...item });
+          continue;
+        }
+        const prevTime = Date.parse(prev.updatedAt || prev.createdAt || '') || 0;
+        const itemTime = Date.parse(item.updatedAt || item.createdAt || '') || 0;
+        const merged =
+          itemTime >= prevTime
+            ? { ...prev, ...item, privateNotes: item.privateNotes ?? prev.privateNotes }
+            : { ...item, ...prev, privateNotes: prev.privateNotes ?? item.privateNotes };
+        map.set(item.id, merged);
+      }
+    }
+    return Array.from(map.values()).sort(
+      (a, b) =>
+        (Date.parse(b.updatedAt || b.createdAt || '') || 0) -
+        (Date.parse(a.updatedAt || a.createdAt || '') || 0)
+    );
+  }
+
+  private buildFirestoreShortlistDoc(record: ShortlistRecord): Record<string, any> {
+    const clean = stripPrivateShortlistFields(record) as Record<string, any>;
+    delete clean.privateNotes;
+    delete clean.studentEmail;
+    return cleanFirestoreData(clean);
+  }
+
   public async getShortlists(companyId?: string): Promise<ShortlistRecord[]> {
+    const key = companyId ? `shortlists_${companyId}` : 'all_shortlists';
+    let merged = this.getLocal<ShortlistRecord[]>(key, []);
+
     try {
-      const url = companyId ? `/api/shortlists?companyId=${companyId}` : '/api/shortlists';
+      const url = companyId
+        ? `/api/shortlists?companyId=${encodeURIComponent(companyId)}`
+        : '/api/shortlists';
       const headers = await this.getAuthHeaders();
-      const res = await fetch(url, { headers });
+      const res = await fetchWithTimeout(url, { headers, cache: 'no-store' }, 4000);
       if (res.ok) {
         const data = await res.json();
-        if (data.shortlists) {
-          const key = companyId ? `shortlists_${companyId}` : 'all_shortlists';
-          this.setLocal(key, data.shortlists);
-          return data.shortlists;
+        if (Array.isArray(data?.shortlists)) {
+          merged = this.mergeShortlistsList(merged, data.shortlists as ShortlistRecord[]);
         }
       }
     } catch {}
-    const key = companyId ? `shortlists_${companyId}` : 'all_shortlists';
-    return this.getLocal<ShortlistRecord[]>(key, []);
+
+    try {
+      if (await canQueryFirestoreWithAuth()) {
+        const adminCaller = this.isCallerAdmin(
+          auth?.currentUser?.uid,
+          auth?.currentUser?.email,
+          auth?.currentUser?.emailVerified
+        );
+        const fsQuery = companyId
+          ? query(collection(db, 'shortlists'), where('companyId', '==', companyId))
+          : adminCaller
+          ? collection(db, 'shortlists')
+          : null;
+        if (fsQuery) {
+          const snap = await withTimeout(getDocs(fsQuery), 5500);
+          const fsList: ShortlistRecord[] = [];
+          snap.forEach((d) => {
+            const item = d.data() as ShortlistRecord;
+            if (item) fsList.push({ ...item, id: item.id || d.id });
+          });
+
+          // Merge confidential company hiring notes from isolated shortlistNotes collection
+          try {
+            const notesQuery = companyId
+              ? query(collection(db, 'shortlistNotes'), where('companyId', '==', companyId))
+              : collection(db, 'shortlistNotes');
+            const notesSnap = await withTimeout(getDocs(notesQuery), 4500);
+            const notesById = new Map<string, string>();
+            notesSnap.forEach((nd) => {
+              const ndata = nd.data() as any;
+              if (ndata?.privateNotes !== undefined) {
+                notesById.set(ndata.shortlistId || nd.id, String(ndata.privateNotes));
+              }
+            });
+            fsList.forEach((item) => {
+              if (notesById.has(item.id)) {
+                item.privateNotes = notesById.get(item.id);
+              }
+            });
+          } catch {}
+
+          merged = this.mergeShortlistsList(merged, fsList);
+        }
+      }
+    } catch {}
+
+    const filtered = companyId ? merged.filter((s) => s.companyId === companyId) : merged;
+    this.setLocal(key, filtered);
+    return filtered;
   }
 
-  public async addToShortlist(item: Omit<ShortlistRecord, 'id' | 'createdAt' | 'updatedAt'>): Promise<ShortlistRecord> {
-    const id = `shortlist_${item.companyId}_${item.studentId}`;
+  public async getStudentShortlists(studentId: string): Promise<ShortlistRecord[]> {
+    if (!studentId || typeof studentId !== 'string' || !studentId.trim()) return [];
+    const key = `student_shortlists_${studentId}`;
+    let merged = this.getLocal<ShortlistRecord[]>(key, []).map(stripPrivateShortlistFields);
+
+    try {
+      const headers = await this.getAuthHeaders();
+      const res = await fetchWithTimeout('/api/shortlists/mine', { headers, cache: 'no-store' }, 4000);
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data?.shortlists)) {
+          merged = this.mergeShortlistsList(
+            merged,
+            (data.shortlists as ShortlistRecord[]).map(stripPrivateShortlistFields)
+          );
+        }
+      }
+    } catch {}
+
+    try {
+      if (await canQueryFirestoreWithAuth()) {
+        const snap = await withTimeout(
+          getDocs(query(collection(db, 'shortlists'), where('studentId', '==', studentId))),
+          5500
+        );
+        const fsList: ShortlistRecord[] = [];
+        snap.forEach((d) => {
+          const item = d.data() as ShortlistRecord;
+          if (item) fsList.push(stripPrivateShortlistFields({ ...item, id: item.id || d.id }));
+        });
+        merged = this.mergeShortlistsList(merged, fsList);
+      }
+    } catch {}
+
+    const filtered = merged.filter((s) => s.studentId === studentId).map(stripPrivateShortlistFields);
+    this.setLocal(key, filtered);
+    return filtered;
+  }
+
+  public subscribeStudentShortlists(
+    studentId: string,
+    callback: (shortlists: ShortlistRecord[]) => void
+  ): () => void {
+    if (!studentId || typeof studentId !== 'string' || !studentId.trim()) return () => {};
+    this.ensureLiveEvents();
+    const key = `student_shortlists_${studentId}`;
+    const cached = this.getLocal<ShortlistRecord[]>(key, []).map(stripPrivateShortlistFields);
+    callback(cached);
+
+    let disposed = false;
+    this.getStudentShortlists(studentId)
+      .then((list) => {
+        if (!disposed) callback(list);
+      })
+      .catch(() => {});
+
+    const unsubLocal = this.on(key, (data: ShortlistRecord[]) => {
+      if (!disposed) callback((data || []).map(stripPrivateShortlistFields));
+    });
+
+    const unsubFs = this.subscribeSharedFirestore(
+      `shortlists_student:${studentId}`,
+      () => query(collection(db, 'shortlists'), where('studentId', '==', studentId)),
+      (snap) => {
+        if (disposed) return;
+        const fsList: ShortlistRecord[] = [];
+        snap.forEach((d: any) => {
+          const item = d.data() as ShortlistRecord;
+          if (item) fsList.push(stripPrivateShortlistFields({ ...item, id: item.id || d.id }));
+        });
+        const merged = this.mergeShortlistsList(
+          this.getLocal<ShortlistRecord[]>(key, []),
+          fsList
+        )
+          .filter((s) => s.studentId === studentId)
+          .map(stripPrivateShortlistFields);
+        this.setLocal(key, merged);
+        callback(merged);
+      },
+      (err) => {
+        console.warn('Firestore student shortlists subscription fallback:', err?.message || err);
+      }
+    );
+
+    return () => {
+      disposed = true;
+      unsubLocal();
+      unsubFs();
+    };
+  }
+
+  public async addToShortlist(
+    item: Omit<ShortlistRecord, 'id' | 'createdAt' | 'updatedAt'>,
+    options?: { skipNotification?: boolean; preventDuplicate?: boolean }
+  ): Promise<ShortlistRecord> {
+    const uid = auth?.currentUser?.uid || '';
+    const adminCaller = this.isCallerAdmin(
+      uid,
+      auth?.currentUser?.email,
+      auth?.currentUser?.emailVerified
+    );
+
+    if (!adminCaller) {
+      const comp = await this.getCompany(item.companyId);
+      if (!comp || comp.verificationStatus !== 'approved') {
+        throw new Error('Only verified and approved companies can shortlist candidates.');
+      }
+    }
+
+    const id = buildDeterministicShortlistId(item.companyId, item.studentId, item.opportunityId);
+    const existingList = this.getLocal<ShortlistRecord[]>(`shortlists_${item.companyId}`, []);
+    const existingLocal = existingList.find((s) => s.id === id);
+
+    if (
+      options?.preventDuplicate &&
+      existingLocal &&
+      existingLocal.status !== 'rejected'
+    ) {
+      throw new Error(
+        `This candidate is already shortlisted for "${existingLocal.opportunityTitle || existingLocal.roleOrOpportunityTitle}".`
+      );
+    }
+
     const now = new Date().toISOString();
     const record: ShortlistRecord = {
       ...item,
       id,
-      createdAt: now,
-      updatedAt: now
+      source: (item.source || (item.applicationId ? 'application' : 'talent_discovery')) as ShortlistSource,
+      opportunityTitle: item.opportunityTitle || item.roleOrOpportunityTitle,
+      shortlistedByUid: item.shortlistedByUid || uid || item.companyId,
+      shortlistedByName:
+        item.shortlistedByName ||
+        auth?.currentUser?.displayName ||
+        item.companyName,
+      createdAt: existingLocal?.createdAt || now,
+      updatedAt: now,
     };
 
+    const fsAuthed = await canQueryFirestoreWithAuth();
+    let savedInFirestore = false;
+    let lastFsErr: any = null;
+    if (fsAuthed) {
+      try {
+        const fsDoc = this.buildFirestoreShortlistDoc(record);
+        await withTimeout(setDoc(doc(db, 'shortlists', id), fsDoc), 5500);
+        if (record.privateNotes && String(record.privateNotes).trim()) {
+          await withTimeout(
+            setDoc(
+              doc(db, 'shortlistNotes', id),
+              cleanFirestoreData({
+                id,
+                shortlistId: id,
+                companyId: record.companyId,
+                studentId: record.studentId,
+                privateNotes: String(record.privateNotes).trim().slice(0, 2000),
+                createdAt: record.createdAt,
+                updatedAt: now,
+              })
+            ),
+            4500
+          ).catch(() => {});
+        }
+        savedInFirestore = true;
+      } catch (err) {
+        lastFsErr = err;
+      }
+    }
+
+    let serverSaved: ShortlistRecord | null = null;
     try {
       const headers = await this.getAuthHeaders();
       const res = await fetchWithTimeout(
@@ -6977,7 +7652,11 @@ class DataService {
         {
           method: 'POST',
           headers,
-          body: JSON.stringify(record)
+          body: JSON.stringify({
+            ...record,
+            preventDuplicate: options?.preventDuplicate,
+            skipNotification: options?.skipNotification,
+          }),
         },
         5000
       );
@@ -6986,72 +7665,286 @@ class DataService {
         if (res.status === 401 || res.status === 403) {
           throw new Error(errData.error || 'Company verification approval is required before shortlisting candidates.');
         }
+        if (res.status === 409) {
+          throw new Error(errData.error || 'Candidate is already shortlisted for this role.');
+        }
+      } else {
+        const d = await res.json().catch(() => ({}));
+        if (d?.shortlist) serverSaved = d.shortlist as ShortlistRecord;
       }
     } catch (err: any) {
-      if (err?.message?.includes('approval') || err?.message?.includes('Authentication')) {
+      if (
+        err?.message?.includes('approval') ||
+        err?.message?.includes('Authentication') ||
+        err?.message?.includes('already shortlisted')
+      ) {
         throw err;
       }
     }
 
-    const list = await this.getShortlists(item.companyId);
-    const existingIdx = list.findIndex(s => s.id === id);
-    if (existingIdx >= 0) list[existingIdx] = record;
-    else list.push(record);
-    this.setLocal(`shortlists_${item.companyId}`, list);
-    this.emit(`shortlists_${item.companyId}`, list);
-
-    // Notify student about recruitment shortlist opportunity
-    await this.addNotification({
-      userId: item.studentId,
-      title: '🎉 Corporate Shortlist Notification!',
-      message: `${item.companyName} reviewed your performance and shortlisted you for "${item.roleOrOpportunityTitle}". Keep up the great work!`,
-      type: 'reward'
-    });
-
-    return record;
-  }
-
-  public async updateShortlist(id: string, updates: Partial<ShortlistRecord>): Promise<void> {
-    const all = this.getLocal<ShortlistRecord[]>('all_shortlists', []);
-    const target = all.find(s => s.id === id);
-    if (target) {
-      Object.assign(target, updates, { updatedAt: new Date().toISOString() });
-      this.setLocal('all_shortlists', all);
-      if (target.companyId) {
-        const compList = this.getLocal<ShortlistRecord[]>(`shortlists_${target.companyId}`, []);
-        const idx = compList.findIndex(s => s.id === id);
-        if (idx >= 0) compList[idx] = target;
-        this.setLocal(`shortlists_${target.companyId}`, compList);
-        this.emit(`shortlists_${target.companyId}`, compList);
+    if (!savedInFirestore && !serverSaved && fsAuthed && lastFsErr) {
+      const classified = classifyFirestoreError(lastFsErr);
+      if (classified.code !== 'service-disabled') {
+        throw new Error(`Unable to save shortlist (${classified.code}): ${classified.message}`);
       }
     }
-    try {
-      const headers = await this.getAuthHeaders();
-      await fetch(`/api/shortlists/${id}`, {
-        method: 'PUT',
-        headers,
-        body: JSON.stringify(updates)
-      });
-    } catch {}
+
+    const finalRecord = serverSaved || record;
+
+    const compList = this.mergeShortlistsList(existingList, [finalRecord]);
+    this.setLocal(`shortlists_${item.companyId}`, compList);
+    this.emit(`shortlists_${item.companyId}`, compList);
+
+    const allList = this.mergeShortlistsList(
+      this.getLocal<ShortlistRecord[]>('all_shortlists', []),
+      [finalRecord]
+    );
+    this.setLocal('all_shortlists', allList);
+
+    const safeStudentRecord = stripPrivateShortlistFields(finalRecord);
+    const stuList = this.mergeShortlistsList(
+      this.getLocal<ShortlistRecord[]>(`student_shortlists_${item.studentId}`, []),
+      [safeStudentRecord]
+    );
+    this.setLocal(`student_shortlists_${item.studentId}`, stuList);
+    this.emit(`student_shortlists_${item.studentId}`, stuList);
+
+    if (!options?.skipNotification) {
+      await this.addNotification({
+        userId: item.studentId,
+        title: '🎉 Corporate Shortlist Notification!',
+        message: `${item.companyName} shortlisted you for "${finalRecord.opportunityTitle || finalRecord.roleOrOpportunityTitle}"${finalRecord.source === 'leaderboard' ? ' from the Leaderboard' : ''}.`,
+        type: 'shortlisted',
+        recipientRole: 'student',
+        actorId: uid || item.companyId,
+        companyId: item.companyId,
+        opportunityId: item.opportunityId,
+        applicationId: item.applicationId,
+        shortlistId: finalRecord.id,
+        eventKey: `shortlisted_${finalRecord.id}`,
+        link: 'opportunities',
+      }).catch(() => {});
+    }
+
+    return finalRecord;
   }
 
-  public async removeFromShortlist(id: string, companyId?: string): Promise<void> {
-    if (companyId) {
-      const list = await this.getShortlists(companyId);
-      const filtered = list.filter(s => s.id !== id);
-      this.setLocal(`shortlists_${companyId}`, filtered);
-      this.emit(`shortlists_${companyId}`, filtered);
+  public async updateShortlist(
+    id: string,
+    updates: Partial<ShortlistRecord>,
+    companyIdHint?: string
+  ): Promise<void> {
+    const compKey = companyIdHint ? `shortlists_${companyIdHint}` : '';
+    const compCached = compKey ? this.getLocal<ShortlistRecord[]>(compKey, []) : [];
+    const allCached = this.getLocal<ShortlistRecord[]>('all_shortlists', []);
+    let target = compCached.find((s) => s.id === id) || allCached.find((s) => s.id === id);
+
+    const fsAuthed = await canQueryFirestoreWithAuth();
+    if (!target && fsAuthed) {
+      try {
+        const snap = await withTimeout(getDoc(doc(db, 'shortlists', id)), 4500);
+        if (snap.exists()) {
+          target = { ...(snap.data() as ShortlistRecord), id: snap.id };
+        }
+      } catch {}
     }
+
+    const now = new Date().toISOString();
+    const updated: ShortlistRecord | null = target
+      ? { ...target, ...updates, id, updatedAt: now }
+      : null;
+
+    if (fsAuthed) {
+      const publicPatch: Record<string, any> = { updatedAt: now };
+      if (updates.status !== undefined) publicPatch.status = updates.status;
+      if (updates.roleOrOpportunityTitle !== undefined) {
+        publicPatch.roleOrOpportunityTitle = updates.roleOrOpportunityTitle;
+      }
+      if (updates.opportunityTitle !== undefined) {
+        publicPatch.opportunityTitle = updates.opportunityTitle;
+      }
+      try {
+        await withTimeout(updateDoc(doc(db, 'shortlists', id), cleanFirestoreData(publicPatch)), 5000);
+      } catch {}
+
+      if (updates.privateNotes !== undefined && (target?.companyId || companyIdHint)) {
+        try {
+          await withTimeout(
+            setDoc(
+              doc(db, 'shortlistNotes', id),
+              cleanFirestoreData({
+                id,
+                shortlistId: id,
+                companyId: target?.companyId || companyIdHint,
+                studentId: target?.studentId || '',
+                privateNotes: String(updates.privateNotes || '').trim().slice(0, 2000),
+                createdAt: target?.createdAt || now,
+                updatedAt: now,
+              }),
+              { merge: true }
+            ),
+            4500
+          );
+        } catch {}
+      }
+    }
+
     try {
       const headers = await this.getAuthHeaders();
-      await fetch(`/api/shortlists/${id}`, { method: 'DELETE', headers });
+      await fetchWithTimeout(`/api/shortlists/${encodeURIComponent(id)}`, {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify(updates),
+      }, 4500);
     } catch {}
+
+    if (updated) {
+      const nextAll = this.mergeShortlistsList(allCached, [updated]);
+      this.setLocal('all_shortlists', nextAll);
+
+      const resolvedCompanyId = updated.companyId || companyIdHint;
+      if (resolvedCompanyId) {
+        const nextComp = this.mergeShortlistsList(
+          this.getLocal<ShortlistRecord[]>(`shortlists_${resolvedCompanyId}`, []),
+          [updated]
+        );
+        this.setLocal(`shortlists_${resolvedCompanyId}`, nextComp);
+        this.emit(`shortlists_${resolvedCompanyId}`, nextComp);
+      }
+      if (updated.studentId) {
+        const safeStu = stripPrivateShortlistFields(updated);
+        const nextStu = this.mergeShortlistsList(
+          this.getLocal<ShortlistRecord[]>(`student_shortlists_${updated.studentId}`, []),
+          [safeStu]
+        );
+        this.setLocal(`student_shortlists_${updated.studentId}`, nextStu);
+        this.emit(`student_shortlists_${updated.studentId}`, nextStu);
+      }
+    }
+  }
+
+  public async removeFromShortlist(id: string, companyId?: string, studentIdHint?: string): Promise<void> {
+    const compList = companyId
+      ? this.getLocal<ShortlistRecord[]>(`shortlists_${companyId}`, [])
+      : this.getLocal<ShortlistRecord[]>('all_shortlists', []);
+    const matched = compList.find((s) => s.id === id);
+    const resolvedCompanyId = companyId || matched?.companyId;
+    const resolvedStudentId = studentIdHint || matched?.studentId;
+
+    const fsAuthed = await canQueryFirestoreWithAuth();
+    if (fsAuthed) {
+      await withTimeout(deleteDoc(doc(db, 'shortlists', id)), 5000).catch(() => {});
+      await withTimeout(deleteDoc(doc(db, 'shortlistNotes', id)), 4000).catch(() => {});
+    }
+
+    try {
+      const headers = await this.getAuthHeaders();
+      await fetchWithTimeout(`/api/shortlists/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers,
+      }, 4500);
+    } catch {}
+
+    const nextAll = this.getLocal<ShortlistRecord[]>('all_shortlists', []).filter((s) => s.id !== id);
+    this.setLocal('all_shortlists', nextAll);
+
+    if (resolvedCompanyId) {
+      const nextComp = this.getLocal<ShortlistRecord[]>(`shortlists_${resolvedCompanyId}`, []).filter(
+        (s) => s.id !== id
+      );
+      this.setLocal(`shortlists_${resolvedCompanyId}`, nextComp);
+      this.emit(`shortlists_${resolvedCompanyId}`, nextComp);
+    }
+
+    if (resolvedStudentId) {
+      const nextStu = this.getLocal<ShortlistRecord[]>(`student_shortlists_${resolvedStudentId}`, []).filter(
+        (s) => s.id !== id
+      );
+      this.setLocal(`student_shortlists_${resolvedStudentId}`, nextStu);
+      this.emit(`student_shortlists_${resolvedStudentId}`, nextStu);
+    }
   }
 
   public subscribeShortlists(companyId: string, callback: (shortlists: ShortlistRecord[]) => void): () => void {
-    callback(this.getLocal<ShortlistRecord[]>(`shortlists_${companyId}`, []));
-    this.getShortlists(companyId).then(callback).catch(() => {});
-    return this.on(`shortlists_${companyId}`, callback);
+    if (!companyId || typeof companyId !== 'string' || !companyId.trim()) return () => {};
+    this.ensureLiveEvents();
+    const key = `shortlists_${companyId}`;
+    callback(this.getLocal<ShortlistRecord[]>(key, []));
+
+    let disposed = false;
+    this.getShortlists(companyId)
+      .then((list) => {
+        if (!disposed) callback(list);
+      })
+      .catch(() => {});
+
+    const unsubLocal = this.on(key, (data) => {
+      if (!disposed) callback(data);
+    });
+
+    const unsubFs = this.subscribeSharedFirestore(
+      `shortlists_company:${companyId}`,
+      () => query(collection(db, 'shortlists'), where('companyId', '==', companyId)),
+      (snap) => {
+        if (disposed) return;
+        const fsList: ShortlistRecord[] = [];
+        snap.forEach((d: any) => {
+          const item = d.data() as ShortlistRecord;
+          if (item) fsList.push({ ...item, id: item.id || d.id });
+        });
+        const merged = this.mergeShortlistsList(this.getLocal<ShortlistRecord[]>(key, []), fsList).filter(
+          (s) => s.companyId === companyId
+        );
+        this.setLocal(key, merged);
+        callback(merged);
+      },
+      (err) => {
+        console.warn('Firestore company shortlists subscription fallback:', err?.message || err);
+      }
+    );
+
+    return () => {
+      disposed = true;
+      unsubLocal();
+      unsubFs();
+    };
+  }
+
+  public async getCandidatePublicProfile(
+    studentId: string,
+    leaderboardEntry?: LeaderboardRecord
+  ): Promise<CandidateProfileView | null> {
+    if (!studentId) return null;
+    try {
+      const candidates = await this.getCandidates();
+      const matched = candidates.find((c) => c.studentId === studentId);
+      if (matched) return matched;
+    } catch {}
+
+    if (leaderboardEntry) {
+      return {
+        studentId,
+        displayName: leaderboardEntry.userName || 'Student Intern',
+        photoURL: leaderboardEntry.userPhoto,
+        domainId: leaderboardEntry.domainId || 'general',
+        domainName: leaderboardEntry.domainName || leaderboardEntry.domainId || 'Virtual Internship',
+        progress: Math.min(100, (leaderboardEntry.tasksCompleted || 0) * 20),
+        averageScore: leaderboardEntry.averageScore || 0,
+        totalPoints: leaderboardEntry.totalPoints || 0,
+        rank: leaderboardEntry.rank || 0,
+        skills: leaderboardEntry.badges && leaderboardEntry.badges.length > 0
+          ? leaderboardEntry.badges
+          : ['Verified Project Delivery'],
+        bio: `Verified VirIntern performer ranked #${leaderboardEntry.rank || '-'} in ${leaderboardEntry.domainName || 'Virtual Internship'}.`,
+        completedTasksCount: leaderboardEntry.tasksCompleted || 0,
+        verifiedProjects: [],
+        internshipStatus: (leaderboardEntry.tasksCompleted || 0) >= 5 ? 'completed' : 'active',
+        consentShareProfile: true,
+        consentShareResume: false,
+        lastActive: leaderboardEntry.updatedAt || new Date().toISOString(),
+      };
+    }
+    return null;
   }
 
   // Opportunities (Firestore collection: opportunities/{opportunityId})
@@ -7362,6 +8255,17 @@ class DataService {
     );
     this.setLocal('all_opportunities', allList);
     this.emit('all_opportunities', allList);
+
+    this.notifyAdmins({
+      title: 'New Opportunity Pending Approval',
+      message: `${finalRecord.companyName} submitted "${finalRecord.title}" for moderation review.`,
+      type: 'admin_opportunity_pending',
+      actorId: targetCompanyId,
+      companyId: targetCompanyId,
+      opportunityId: finalRecord.id,
+      eventKey: `admin_opportunity_pending_${finalRecord.id}`,
+      link: 'admin',
+    }).catch(() => {});
 
     return finalRecord;
   }
@@ -7679,6 +8583,11 @@ class DataService {
               }`
             : `Your job posting "${finalUpdated.title}" status was updated to ${status}.`,
         type: status === 'approved' ? 'submission_approved' : 'submission_rejected',
+        recipientRole: 'company',
+        companyId: finalUpdated.companyId,
+        opportunityId: id,
+        eventKey: `opportunity_reviewed_${id}_${status}_${now}`,
+        link: 'company',
       }).catch(() => {});
     }
 
@@ -8380,7 +9289,29 @@ class DataService {
       title: 'Application Submitted',
       message: `Your application for "${opp.title}" at ${opp.companyName} has been submitted.`,
       type: 'application_submitted',
+      recipientRole: 'student',
+      companyId: opp.companyId,
+      opportunityId: opp.id,
+      applicationId: finalRecord.id,
+      eventKey: `application_submitted_${finalRecord.id}`,
+      link: 'opportunities',
     }).catch(() => {});
+
+    if (opp.companyId && opp.companyId !== uid) {
+      await this.addNotification({
+        userId: opp.companyId,
+        title: `New Application: ${opp.title}`,
+        message: `${finalRecord.studentName} applied for "${opp.title}". Review their verified portfolio and resume in your Recruiter Portal.`,
+        type: 'new_application',
+        recipientRole: 'company',
+        actorId: uid,
+        companyId: opp.companyId,
+        opportunityId: opp.id,
+        applicationId: finalRecord.id,
+        eventKey: `new_application_${finalRecord.id}`,
+        link: 'company',
+      }).catch(() => {});
+    }
 
     return finalRecord;
   }
@@ -8559,6 +9490,74 @@ class DataService {
     this.setLocal('all_applications', allList);
     this.emit('all_applications', allList);
 
+    // Keep /shortlists synchronized with application status so student & recruiter views never contradict
+    if (finalUpdated.companyId && finalUpdated.studentId) {
+      try {
+        const oppShortlistId = buildDeterministicShortlistId(
+          finalUpdated.companyId,
+          finalUpdated.studentId,
+          finalUpdated.opportunityId
+        );
+        const legacyShortlistId = buildDeterministicShortlistId(
+          finalUpdated.companyId,
+          finalUpdated.studentId
+        );
+        const existingCompShortlists = await this.getShortlists(finalUpdated.companyId);
+        const linkedShortlist = existingCompShortlists.find(
+          (s) =>
+            s.id === oppShortlistId ||
+            s.applicationId === finalUpdated.id ||
+            (s.studentId === finalUpdated.studentId &&
+              s.opportunityId === finalUpdated.opportunityId) ||
+            (s.id === legacyShortlistId && !s.opportunityId)
+        );
+
+        if (status === 'Shortlisted') {
+          await this.addToShortlist(
+            {
+              companyId: finalUpdated.companyId,
+              companyName: finalUpdated.companyName,
+              studentId: finalUpdated.studentId,
+              studentName: finalUpdated.studentName,
+              studentDomain: finalUpdated.studentDomain || 'Virtual Internship',
+              roleOrOpportunityTitle: finalUpdated.opportunityTitle,
+              opportunityId: finalUpdated.opportunityId,
+              opportunityTitle: finalUpdated.opportunityTitle,
+              applicationId: finalUpdated.id,
+              source: 'application',
+              status: 'shortlisted',
+              ...(cleanNotes ? { privateNotes: cleanNotes } : {}),
+            },
+            { skipNotification: true, preventDuplicate: false }
+          );
+        } else if (linkedShortlist) {
+          const syncedStatus: ShortlistStatus =
+            status === 'Interview Scheduled' || status === 'Selected'
+              ? 'contacted'
+              : status === 'Rejected'
+              ? 'rejected'
+              : 'shortlisted';
+
+          if (status === 'Applied' || status === 'Under Review') {
+            await this.removeFromShortlist(
+              linkedShortlist.id,
+              finalUpdated.companyId,
+              finalUpdated.studentId
+            );
+          } else {
+            await this.updateShortlist(
+              linkedShortlist.id,
+              {
+                status: syncedStatus,
+                ...(cleanNotes ? { privateNotes: cleanNotes } : {}),
+              },
+              finalUpdated.companyId
+            );
+          }
+        }
+      } catch {}
+    }
+
     // Notify student of status or interview update
     if (finalUpdated.studentId) {
       const scheduleSuffix =
@@ -8572,7 +9571,14 @@ class DataService {
         userId: finalUpdated.studentId,
         title: `Application Update: ${status}`,
         message: `${finalUpdated.companyName} updated your application for "${finalUpdated.opportunityTitle}" to ${status}.${scheduleSuffix}${detailsSuffix}${notesSuffix}`,
-        type: 'application_status_updated',
+        type: status === 'Shortlisted' ? 'shortlisted' : 'application_status_updated',
+        recipientRole: 'student',
+        actorId: reviewerUid || finalUpdated.companyId,
+        companyId: finalUpdated.companyId,
+        opportunityId: finalUpdated.opportunityId,
+        applicationId: finalUpdated.id,
+        eventKey: `app_status_${finalUpdated.id}_${status}_${now}`,
+        link: 'opportunities',
       }).catch(() => {});
     }
 

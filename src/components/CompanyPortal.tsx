@@ -24,6 +24,7 @@ import {
   Pencil,
   Send,
   GraduationCap,
+  X,
 } from 'lucide-react';
 import {
   CandidateProfileView,
@@ -146,6 +147,16 @@ export const CompanyPortal: React.FC = () => {
   const [reviewInterviewAt, setReviewInterviewAt] = useState('');
   const [reviewInterviewDetails, setReviewInterviewDetails] = useState('');
   const [updatingAppStatus, setUpdatingAppStatus] = useState(false);
+
+  // Talent Discovery Shortlist Modal + Remove Confirmation + Notes editor
+  const [shortlistCandidateModal, setShortlistCandidateModal] = useState<CandidateProfileView | null>(null);
+  const [shortlistOppId, setShortlistOppId] = useState<string>('general');
+  const [shortlistNotesInput, setShortlistNotesInput] = useState('');
+  const [savingShortlistModal, setSavingShortlistModal] = useState(false);
+  const [removeShortlistTarget, setRemoveShortlistTarget] = useState<ShortlistRecord | null>(null);
+  const [removingShortlist, setRemovingShortlist] = useState(false);
+  const [editingNotesId, setEditingNotesId] = useState<string | null>(null);
+  const [editingNotesText, setEditingNotesText] = useState('');
 
   useEffect(() => {
     if (!user?.email) return;
@@ -339,24 +350,68 @@ export const CompanyPortal: React.FC = () => {
     }
   };
 
-  const handleShortlist = async (c: CandidateProfileView) => {
+  const openTalentShortlistModal = (c: CandidateProfileView) => {
     if (!company || !isApprovedCompany) return;
+    const activeOpps = opportunities.filter(
+      (o) => o.approvalStatus !== 'rejected' && o.approvalStatus !== 'suspended'
+    );
+    setShortlistOppId(activeOpps[0]?.id || 'general');
+    setShortlistNotesInput('');
+    setActionError('');
+    setShortlistCandidateModal(c);
+  };
+
+  const handleConfirmTalentShortlist = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!company || !isApprovedCompany || !shortlistCandidateModal || savingShortlistModal) return;
     setActionError('');
     setActionNotice('');
+    setSavingShortlistModal(true);
+    const chosenOpp =
+      shortlistOppId !== 'general'
+        ? opportunities.find((o) => o.id === shortlistOppId)
+        : undefined;
+    const roleTitle = chosenOpp?.title || 'General Talent Pipeline';
+
     try {
-      await dataService.addToShortlist({
-        companyId: company.id,
-        companyName: company.name,
-        studentId: c.studentId,
-        studentName: c.displayName,
-        studentEmail: '',
-        studentDomain: c.domainName,
-        roleOrOpportunityTitle: 'Junior Intern / Graduate Hire',
-        status: 'shortlisted',
-      });
-      setActionNotice(`${c.displayName} added to your shortlist.`);
+      await dataService.addToShortlist(
+        {
+          companyId: company.id,
+          companyName: company.name,
+          studentId: shortlistCandidateModal.studentId,
+          studentName: shortlistCandidateModal.displayName,
+          studentDomain: shortlistCandidateModal.domainName,
+          roleOrOpportunityTitle: roleTitle,
+          ...(chosenOpp ? { opportunityId: chosenOpp.id, opportunityTitle: chosenOpp.title } : {}),
+          source: 'talent_discovery',
+          status: 'shortlisted',
+          ...(shortlistNotesInput.trim() ? { privateNotes: shortlistNotesInput.trim() } : {}),
+        },
+        { preventDuplicate: true }
+      );
+      setActionNotice(`${shortlistCandidateModal.displayName} shortlisted for "${roleTitle}".`);
+      setShortlistCandidateModal(null);
+      setShortlistNotesInput('');
     } catch (err: any) {
       setActionError(err?.message || 'Unable to shortlist candidate.');
+    } finally {
+      setSavingShortlistModal(false);
+    }
+  };
+
+  const handleConfirmRemoveShortlist = async () => {
+    if (!removeShortlistTarget || !company?.id || removingShortlist) return;
+    setRemovingShortlist(true);
+    try {
+      await dataService.removeFromShortlist(
+        removeShortlistTarget.id,
+        company.id,
+        removeShortlistTarget.studentId
+      );
+      setActionNotice(`${removeShortlistTarget.studentName} removed from shortlist.`);
+      setRemoveShortlistTarget(null);
+    } finally {
+      setRemovingShortlist(false);
     }
   };
 
@@ -1205,7 +1260,11 @@ export const CompanyPortal: React.FC = () => {
             </div>
           ) : (
             <StaggerGrid className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-              {filteredCandidates.map((c) => (
+              {filteredCandidates.map((c) => {
+                const candidateShortlist = shortlists.find(
+                  (s) => s.studentId === c.studentId && String(s.status || '').toLowerCase() !== 'rejected'
+                );
+                return (
                 <StaggerItem key={c.studentId}>
                   <TiltCard3D maxTilt={2.5} className="h-full rounded-2xl">
                     <div className="vi-card-interactive rounded-2xl p-5 space-y-3 flex flex-col justify-between h-full">
@@ -1234,22 +1293,34 @@ export const CompanyPortal: React.FC = () => {
                           ))}
                         </div>
                       </div>
-                      <div className="pt-3 border-t border-slate-100 flex items-center justify-between text-xs">
+                      <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-2 text-xs">
                         <span className="font-semibold text-[#057642] tabular-nums">
                           Avg Score: {c.averageScore}%
                         </span>
-                        <button
-                          type="button"
-                          onClick={() => handleShortlist(c)}
-                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-[#0A66C2] hover:bg-[#004182] text-white font-semibold transition-colors cursor-pointer"
-                        >
-                          <BookmarkCheck className="w-3.5 h-3.5" /> Shortlist
-                        </button>
+                        {candidateShortlist ? (
+                          <button
+                            type="button"
+                            onClick={() => openTalentShortlistModal(c)}
+                            className="min-h-[36px] inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-emerald-50 border border-emerald-200 text-[#057642] hover:bg-emerald-100 font-semibold transition-colors cursor-pointer"
+                            title="Already shortlisted — click to shortlist for another role"
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5" /> Shortlisted
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => openTalentShortlistModal(c)}
+                            className="min-h-[36px] inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-[#0A66C2] hover:bg-[#004182] text-white font-semibold transition-colors cursor-pointer"
+                          >
+                            <BookmarkCheck className="w-3.5 h-3.5" /> Shortlist
+                          </button>
+                        )}
                       </div>
                     </div>
                   </TiltCard3D>
                 </StaggerItem>
-              ))}
+                );
+              })}
             </StaggerGrid>
           )}
         </div>
@@ -1619,40 +1690,119 @@ export const CompanyPortal: React.FC = () => {
               No shortlisted candidates yet.
             </p>
           ) : (
-            shortlists.map((s) => (
-              <div
-                key={s.id}
-                className="rounded-xl border border-[#E0DFDC] p-4 flex flex-wrap items-center justify-between gap-3 text-xs"
-              >
-                <div>
-                  <p className="font-bold text-sm text-[#191919]">{s.studentName}</p>
-                  <p className="text-[#666666]">
-                    {s.studentDomain} • {s.roleOrOpportunityTitle}
-                  </p>
+            shortlists.map((s) => {
+              const sourceLabel =
+                s.source === 'leaderboard'
+                  ? 'Leaderboard'
+                  : s.source === 'application'
+                  ? 'Application'
+                  : 'Talent Discovery';
+              const isEditingNotes = editingNotesId === s.id;
+              return (
+                <div
+                  key={s.id}
+                  className="rounded-xl border border-[#E0DFDC] p-4 space-y-3 text-xs"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="space-y-0.5 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p className="font-bold text-sm text-[#191919]">{s.studentName}</p>
+                        <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 text-[10px] font-semibold">
+                          {sourceLabel}
+                        </span>
+                      </div>
+                      <p className="text-[#666666]">
+                        {s.studentDomain} •{' '}
+                        <strong className="text-[#0A66C2]">
+                          {s.opportunityTitle || s.roleOrOpportunityTitle}
+                        </strong>
+                      </p>
+                      <p className="text-[11px] text-slate-400 tabular-nums">
+                        Shortlisted {new Date(s.createdAt).toLocaleDateString()}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <select
+                        value={s.status}
+                        aria-label={`Shortlist status for ${s.studentName}`}
+                        onChange={(e) =>
+                          dataService.updateShortlist(
+                            s.id,
+                            { status: e.target.value as any },
+                            company.id
+                          )
+                        }
+                        className="min-h-[38px] px-2.5 py-1.5 rounded-lg border border-[#E0DFDC] bg-white"
+                      >
+                        <option value="Shortlisted">Shortlisted</option>
+                        <option value="Under Review">Under Review</option>
+                        <option value="Interview Scheduled">Interview Scheduled</option>
+                        <option value="Contacted">Contacted</option>
+                        <option value="Hired">Hired</option>
+                        <option value="Rejected">Rejected</option>
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (isEditingNotes) {
+                            setEditingNotesId(null);
+                          } else {
+                            setEditingNotesId(s.id);
+                            setEditingNotesText(s.privateNotes || '');
+                          }
+                        }}
+                        className="min-h-[38px] px-2.5 py-1.5 rounded-lg border border-[#E0DFDC] text-slate-700 hover:bg-slate-50 font-semibold cursor-pointer"
+                      >
+                        {isEditingNotes ? 'Cancel' : s.privateNotes ? 'Edit Notes' : 'Add Notes'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setRemoveShortlistTarget(s)}
+                        className="min-w-[38px] min-h-[38px] p-1.5 text-red-600 hover:bg-red-50 rounded-lg cursor-pointer flex items-center justify-center"
+                        aria-label={`Remove ${s.studentName} from shortlist`}
+                        title="Remove from shortlist"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {!isEditingNotes && s.privateNotes && (
+                    <p className="text-[11px] bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 text-slate-700">
+                      <strong>Private Hiring Notes:</strong> {s.privateNotes}
+                    </p>
+                  )}
+
+                  {isEditingNotes && (
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        type="text"
+                        maxLength={2000}
+                        value={editingNotesText}
+                        onChange={(e) => setEditingNotesText(e.target.value)}
+                        placeholder="Confidential recruiter notes (never visible to student)..."
+                        className="flex-1 min-h-[38px] px-3 py-1.5 rounded-lg border border-[#E0DFDC] text-xs"
+                      />
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await dataService.updateShortlist(
+                            s.id,
+                            { privateNotes: editingNotesText.trim() },
+                            company.id
+                          );
+                          setEditingNotesId(null);
+                          setActionNotice('Private shortlist notes updated.');
+                        }}
+                        className="min-h-[38px] px-4 py-1.5 rounded-lg bg-[#0A66C2] text-white font-semibold cursor-pointer"
+                      >
+                        Save Notes
+                      </button>
+                    </div>
+                  )}
                 </div>
-                <div className="flex items-center gap-2">
-                  <select
-                    value={s.status}
-                    onChange={(e) =>
-                      dataService.updateShortlist(s.id, { status: e.target.value as any })
-                    }
-                    className="px-2.5 py-1.5 rounded-lg border border-[#E0DFDC]"
-                  >
-                    <option value="shortlisted">Shortlisted</option>
-                    <option value="under_review">Under Review</option>
-                    <option value="contacted">Contacted</option>
-                    <option value="rejected">Rejected</option>
-                  </select>
-                  <button
-                    type="button"
-                    onClick={() => dataService.removeFromShortlist(s.id, company.id)}
-                    className="p-1.5 text-red-600 hover:bg-red-50 rounded-lg cursor-pointer"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
       )}
@@ -2029,6 +2179,132 @@ export const CompanyPortal: React.FC = () => {
                 );
               })
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Talent Discovery Shortlist Role Selector Modal */}
+      {shortlistCandidateModal && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-start sm:items-center justify-center p-3 sm:p-4 overflow-y-auto"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setShortlistCandidateModal(null)}
+        >
+          <form
+            onSubmit={handleConfirmTalentShortlist}
+            className="w-full max-w-md bg-white rounded-2xl border border-[#E0DFDC] shadow-2xl my-auto max-h-[90dvh] overflow-y-auto p-5 sm:p-6 space-y-4 text-xs"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 className="text-base font-extrabold text-[#191919]">
+                  Shortlist {shortlistCandidateModal.displayName}
+                </h2>
+                <p className="text-[#666666] mt-0.5">
+                  Choose an internship or job opportunity to link with this shortlist.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShortlistCandidateModal(null)}
+                className="min-w-[40px] min-h-[40px] rounded-xl text-slate-500 hover:bg-slate-100 flex items-center justify-center cursor-pointer"
+                aria-label="Close modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div>
+              <label className="block font-bold text-slate-800 mb-1.5">Opportunity / Role</label>
+              <select
+                value={shortlistOppId}
+                onChange={(e) => setShortlistOppId(e.target.value)}
+                className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-[#E0DFDC] bg-white text-xs"
+              >
+                {opportunities
+                  .filter((o) => o.approvalStatus !== 'rejected' && o.approvalStatus !== 'suspended')
+                  .map((o) => (
+                    <option key={o.id} value={o.id}>
+                      {o.title} ({o.approvalStatus})
+                    </option>
+                  ))}
+                <option value="general">General Talent Pipeline</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block font-bold text-slate-800 mb-1.5">
+                Private Recruiter Notes (Optional — hidden from student)
+              </label>
+              <textarea
+                rows={3}
+                maxLength={2000}
+                value={shortlistNotesInput}
+                onChange={(e) => setShortlistNotesInput(e.target.value)}
+                placeholder="Add interview fit or project highlights..."
+                className="w-full px-3 py-2 rounded-xl border border-[#E0DFDC] text-xs"
+              />
+            </div>
+
+            <div className="flex flex-wrap justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShortlistCandidateModal(null)}
+                className="min-h-[44px] px-4 py-2 rounded-full border border-[#E0DFDC] text-slate-700 font-semibold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={savingShortlistModal}
+                className="min-h-[44px] inline-flex items-center gap-1.5 px-5 py-2 rounded-full bg-[#0A66C2] hover:bg-[#004182] disabled:opacity-60 text-white font-semibold cursor-pointer"
+              >
+                <BookmarkCheck className="w-4 h-4" />
+                {savingShortlistModal ? 'Shortlisting...' : 'Confirm Shortlist'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Confirm Remove Shortlist Dialog */}
+      {removeShortlistTarget && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-start sm:items-center justify-center p-3 sm:p-4 overflow-y-auto"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setRemoveShortlistTarget(null)}
+        >
+          <div
+            className="w-full max-w-sm bg-white rounded-2xl border border-[#E0DFDC] shadow-2xl my-auto max-h-[90dvh] overflow-y-auto p-5 space-y-4 text-xs"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-sm font-extrabold text-[#191919]">Remove from Shortlist?</h3>
+            <p className="text-[#666666] leading-relaxed">
+              Remove <strong>{removeShortlistTarget.studentName}</strong> from{' '}
+              <strong>
+                {removeShortlistTarget.opportunityTitle || removeShortlistTarget.roleOrOpportunityTitle}
+              </strong>
+              ?
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setRemoveShortlistTarget(null)}
+                className="min-h-[44px] px-4 py-2 rounded-full border border-[#E0DFDC] text-slate-700 font-semibold cursor-pointer"
+              >
+                Keep
+              </button>
+              <button
+                type="button"
+                disabled={removingShortlist}
+                onClick={handleConfirmRemoveShortlist}
+                className="min-h-[44px] px-4 py-2 rounded-full bg-red-600 hover:bg-red-700 text-white font-semibold cursor-pointer"
+              >
+                {removingShortlist ? 'Removing...' : 'Remove'}
+              </button>
+            </div>
           </div>
         </div>
       )}

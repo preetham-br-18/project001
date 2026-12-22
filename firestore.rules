@@ -310,15 +310,31 @@ service cloud.firestore {
 
     function isValidNotification(data, notifId) {
       return data.keys().hasAll(['id', 'userId', 'title', 'message', 'isRead']) &&
-        data.keys().hasOnly(['id', 'userId', 'title', 'message', 'type', 'isRead', 'link', 'createdAt']) &&
+        data.keys().hasOnly([
+          'id', 'userId', 'title', 'message', 'type', 'isRead', 'readAt',
+          'isDismissed', 'dismissedAt', 'recipientRole', 'eventKey',
+          'actorId', 'companyId', 'opportunityId', 'applicationId', 'shortlistId',
+          'link', 'createdAt', 'updatedAt'
+        ]) &&
         data.id is string && data.id == notifId && data.id.size() <= 128 &&
         data.userId is string && data.userId.size() <= 128 &&
         data.title is string && data.title.size() <= 200 &&
         data.message is string && data.message.size() <= 2000 &&
         data.isRead is bool &&
         (!('type' in data) || (data.type is string && data.type.size() <= 64)) &&
+        (!('readAt' in data) || (data.readAt is string && data.readAt.size() <= 64)) &&
+        (!('isDismissed' in data) || data.isDismissed is bool) &&
+        (!('dismissedAt' in data) || (data.dismissedAt is string && data.dismissedAt.size() <= 64)) &&
+        (!('recipientRole' in data) || (data.recipientRole is string && data.recipientRole in ['student', 'company', 'admin'])) &&
+        (!('eventKey' in data) || (data.eventKey is string && data.eventKey.size() <= 160)) &&
+        (!('actorId' in data) || (data.actorId is string && data.actorId.size() <= 128)) &&
+        (!('companyId' in data) || (data.companyId is string && data.companyId.size() <= 128)) &&
+        (!('opportunityId' in data) || (data.opportunityId is string && data.opportunityId.size() <= 128)) &&
+        (!('applicationId' in data) || (data.applicationId is string && data.applicationId.size() <= 128)) &&
+        (!('shortlistId' in data) || (data.shortlistId is string && data.shortlistId.size() <= 128)) &&
         (!('link' in data) || (data.link is string && data.link.size() <= 1024)) &&
-        (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 64));
+        (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 64)) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
     }
 
     function isValidAuditLog(data, logId) {
@@ -785,9 +801,12 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'id', 'companyId', 'companyName', 'studentId', 'studentName',
-          'studentEmail', 'studentDomain', 'roleOrOpportunityTitle',
-          'status', 'privateNotes', 'createdAt', 'updatedAt'
+          'studentDomain', 'roleOrOpportunityTitle', 'opportunityId',
+          'opportunityTitle', 'applicationId', 'source', 'status',
+          'shortlistedByUid', 'shortlistedByName', 'createdAt', 'updatedAt'
         ]) &&
+        !('privateNotes' in data) &&
+        !('studentEmail' in data) &&
         data.id is string && data.id == shortlistId && data.id.size() <= 128 &&
         data.companyId is string && data.companyId.size() >= 1 && data.companyId.size() <= 128 &&
         data.companyName is string && data.companyName.size() >= 1 && data.companyName.size() <= 200 &&
@@ -797,9 +816,25 @@ service cloud.firestore {
         data.status is string && data.status in ['shortlisted', 'under_review', 'contacted', 'rejected'] &&
         data.createdAt is string && data.createdAt.size() <= 64 &&
         data.updatedAt is string && data.updatedAt.size() <= 64 &&
-        (!('studentEmail' in data) || (data.studentEmail is string && data.studentEmail.size() <= 254)) &&
         (!('studentDomain' in data) || (data.studentDomain is string && data.studentDomain.size() <= 160)) &&
-        (!('privateNotes' in data) || (data.privateNotes is string && data.privateNotes.size() <= 2000));
+        (!('opportunityId' in data) || (data.opportunityId is string && data.opportunityId.size() <= 128)) &&
+        (!('opportunityTitle' in data) || (data.opportunityTitle is string && data.opportunityTitle.size() <= 200)) &&
+        (!('applicationId' in data) || (data.applicationId is string && data.applicationId.size() <= 128)) &&
+        (!('source' in data) || (data.source is string && data.source in ['application', 'talent_discovery', 'leaderboard', 'direct'])) &&
+        (!('shortlistedByUid' in data) || (data.shortlistedByUid is string && data.shortlistedByUid.size() <= 128)) &&
+        (!('shortlistedByName' in data) || (data.shortlistedByName is string && data.shortlistedByName.size() <= 150));
+    }
+
+    function isValidShortlistNote(data, shortlistId) {
+      return data.keys().hasAll(['id', 'shortlistId', 'companyId', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'shortlistId', 'companyId', 'studentId', 'privateNotes', 'createdAt', 'updatedAt']) &&
+        data.id is string && data.id == shortlistId && data.id.size() <= 128 &&
+        data.shortlistId is string && data.shortlistId == shortlistId &&
+        data.companyId is string && data.companyId.size() >= 1 && data.companyId.size() <= 128 &&
+        (!('studentId' in data) || (data.studentId is string && data.studentId.size() <= 128)) &&
+        (!('privateNotes' in data) || (data.privateNotes is string && data.privateNotes.size() <= 2000)) &&
+        data.createdAt is string && data.createdAt.size() <= 64 &&
+        data.updatedAt is string && data.updatedAt.size() <= 64;
     }
 
     function isValidEmailLog(data, logId) {
@@ -1264,14 +1299,38 @@ service cloud.firestore {
       allow create: if isAuthenticated() && isValidId(notificationId) && isValidNotification(incoming(), notificationId) && (
         isAdmin() ||
         incoming().userId == request.auth.uid ||
-        (isApprovedCompany(request.auth.uid) && incoming().type == 'application_status_updated')
+        (
+          isApprovedCompany(request.auth.uid) &&
+          'companyId' in incoming() &&
+          incoming().companyId == request.auth.uid &&
+          incoming().type in ['shortlisted', 'application_status_updated', 'reward']
+        ) ||
+        (
+          incoming().type == 'new_application' &&
+          'actorId' in incoming() &&
+          incoming().actorId == request.auth.uid &&
+          'opportunityId' in incoming() &&
+          exists(/databases/$(database)/documents/opportunities/$(incoming().opportunityId)) &&
+          get(/databases/$(database)/documents/opportunities/$(incoming().opportunityId)).data.companyId == incoming().userId
+        ) ||
+        (
+          'recipientRole' in incoming() &&
+          incoming().recipientRole == 'admin' &&
+          incoming().type in ['admin_company_pending', 'admin_opportunity_pending', 'admin_submission_pending'] &&
+          'actorId' in incoming() &&
+          incoming().actorId == request.auth.uid &&
+          (
+            incoming().userId in ['fEzJGHdgeASWWwE86wkUqhJ2Vs92', '5zMyE0jJrHM55OVfCYCShOOS1hx1'] ||
+            isActiveAdminDoc(incoming().userId)
+          )
+        )
       );
       allow update: if isAuthenticated() && isValidId(notificationId) && isValidNotification(incoming(), notificationId) && (
         isAdmin() ||
         (
           existing().userId == request.auth.uid &&
           incoming().userId == existing().userId &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['isRead'])
+          incoming().diff(existing()).affectedKeys().hasOnly(['isRead', 'readAt', 'isDismissed', 'dismissedAt', 'updatedAt'])
         )
       );
       allow delete: if isAdmin() && isValidId(notificationId);
@@ -1459,11 +1518,15 @@ service cloud.firestore {
     match /shortlists/{shortlistId} {
       allow get: if isAuthenticated() && isValidId(shortlistId) && (
         isAdmin() ||
-        (resource != null && resource.data.companyId == request.auth.uid && isApprovedCompany(request.auth.uid)) ||
+        (resource != null && (
+          resource.data.studentId == request.auth.uid ||
+          (resource.data.companyId == request.auth.uid && isApprovedCompany(request.auth.uid))
+        )) ||
         (resource == null && isApprovedCompany(request.auth.uid) && startsWith(shortlistId, 'shortlist_' + request.auth.uid + '_'))
       );
       allow list: if isAuthenticated() && (
         isAdmin() ||
+        resource.data.studentId == request.auth.uid ||
         (resource.data.companyId == request.auth.uid && isApprovedCompany(request.auth.uid))
       );
       allow create: if isAuthenticated() && isValidId(shortlistId) && isValidShortlist(incoming(), shortlistId) && (
@@ -1479,8 +1542,36 @@ service cloud.firestore {
           incoming().studentId == existing().studentId &&
           incoming().createdAt == existing().createdAt &&
           incoming().diff(existing()).affectedKeys().hasOnly([
-            'status', 'privateNotes', 'roleOrOpportunityTitle', 'updatedAt'
+            'status', 'roleOrOpportunityTitle', 'opportunityTitle', 'updatedAt'
           ])
+        )
+      );
+      allow delete: if isAuthenticated() && isValidId(shortlistId) && (
+        isAdmin() ||
+        (existing().companyId == request.auth.uid && isApprovedCompany(request.auth.uid))
+      );
+    }
+
+    match /shortlistNotes/{shortlistId} {
+      allow get: if isAuthenticated() && isValidId(shortlistId) && (
+        isAdmin() ||
+        (resource != null && resource.data.companyId == request.auth.uid && isApprovedCompany(request.auth.uid))
+      );
+      allow list: if isAuthenticated() && (
+        isAdmin() ||
+        (resource.data.companyId == request.auth.uid && isApprovedCompany(request.auth.uid))
+      );
+      allow create: if isAuthenticated() && isValidId(shortlistId) && isValidShortlistNote(incoming(), shortlistId) && (
+        isAdmin() ||
+        (incoming().companyId == request.auth.uid && isApprovedCompany(request.auth.uid))
+      );
+      allow update: if isAuthenticated() && isValidId(shortlistId) && isValidShortlistNote(incoming(), shortlistId) && (
+        isAdmin() ||
+        (
+          existing().companyId == request.auth.uid &&
+          isApprovedCompany(request.auth.uid) &&
+          incoming().companyId == existing().companyId &&
+          incoming().createdAt == existing().createdAt
         )
       );
       allow delete: if isAuthenticated() && isValidId(shortlistId) && (

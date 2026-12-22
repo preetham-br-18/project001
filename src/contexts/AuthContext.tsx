@@ -365,6 +365,21 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
           await dataService.saveUser(resolvedProfile);
 
+          void dataService
+            .addNotification({
+              userId: uid,
+              title: 'Welcome to VirIntern! 🎉',
+              message:
+                resolvedRole === 'company'
+                  ? 'Your company account is active. Complete company verification in the Recruiter Portal to unlock Talent Discovery, Job Postings, and Leaderboard Shortlisting.'
+                  : 'Your VirIntern portal is active. Explore domain milestones, submit verified projects, and track opportunities from one place.',
+              type: 'system',
+              recipientRole: resolvedRole,
+              eventKey: `welcome_${uid}`,
+              link: resolvedRole === 'company' ? 'company' : resolvedRole === 'admin' ? 'admin' : 'dashboard',
+            })
+            .catch(() => {});
+
           if (mergedOverrides?.referredBy) {
             void dataService
               .trackReferralSignup(mergedOverrides.referredBy, resolvedProfile)

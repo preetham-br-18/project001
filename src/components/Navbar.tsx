@@ -33,7 +33,10 @@ export type ActiveTab =
   | 'opportunities'
   | 'admin'
   | 'company'
-  | 'profile';
+  | 'profile'
+  | 'privacy-policy'
+  | 'terms-and-conditions'
+  | 'refund-policy';
 
 interface NavbarProps {
   activeTab: ActiveTab;
@@ -62,11 +65,20 @@ export const Navbar: React.FC<NavbarProps> = ({
       setNotifications([]);
       return;
     }
-    const unsub = dataService.subscribeNotifications(user.uid, (list) => {
-      setNotifications(list);
-    });
+    const roleFilter: 'student' | 'company' | 'admin' = isAdmin
+      ? 'admin'
+      : user.role === 'company'
+      ? 'company'
+      : 'student';
+    const unsub = dataService.subscribeNotifications(
+      user.uid,
+      (list) => {
+        setNotifications(list);
+      },
+      { role: roleFilter }
+    );
     return () => unsub();
-  }, [user?.uid]);
+  }, [user?.uid, user?.role, isAdmin]);
 
   useEffect(() => {
     const handleOutside = (e: MouseEvent) => {
@@ -146,14 +158,42 @@ export const Navbar: React.FC<NavbarProps> = ({
     await dataService.markAllNotificationsAsRead(user.uid);
   };
 
-  const handleMarkRead = async (id: string) => {
-    await dataService.markNotificationAsRead(id);
+  const handleDismissAll = async () => {
+    if (!user?.uid) return;
+    await dataService.dismissAllNotifications(user.uid, false);
+  };
+
+  const handleClickNotification = async (n: AppNotification) => {
+    if (!user?.uid) return;
+    await dataService.markNotificationAsRead(n.id, user.uid);
+    const validTargets: ActiveTab[] = [
+      'dashboard',
+      'domains',
+      'leaderboard',
+      'career',
+      'store',
+      'verify',
+      'opportunities',
+      'admin',
+      'company',
+      'profile',
+    ];
+    if (n.link && validTargets.includes(n.link as ActiveTab)) {
+      onSelectTab(n.link as ActiveTab);
+      setShowNotifs(false);
+    }
+  };
+
+  const handleDismissOne = async (e: React.MouseEvent, id: string) => {
+    e.stopPropagation();
+    if (!user?.uid) return;
+    await dataService.dismissNotification(id, user.uid);
   };
 
   return (
     <>
       <header className="sticky top-0 z-40 bg-white/90 backdrop-blur-md border-b border-slate-200/80 no-print">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
+        <div className="max-w-7xl mx-auto px-3 sm:px-6 h-16 flex items-center justify-between gap-2 sm:gap-4">
           {/* Clean Brand Lockup */}
           <button
             type="button"
@@ -204,7 +244,7 @@ export const Navbar: React.FC<NavbarProps> = ({
           </nav>
 
           {/* Right Controls */}
-          <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
             {user ? (
               <>
                 {/* Notifications Bell */}
@@ -214,13 +254,15 @@ export const Navbar: React.FC<NavbarProps> = ({
                     onClick={() => {
                       setShowNotifs(!showNotifs);
                       setShowUserMenu(false);
+                      setMobileMenuOpen(false);
                     }}
-                    className="relative min-w-[40px] min-h-[40px] p-2 rounded-xl text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition-colors cursor-pointer flex items-center justify-center"
+                    className="relative min-w-[44px] min-h-[44px] p-2 rounded-xl text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition-colors cursor-pointer flex items-center justify-center"
                     aria-label="Notifications"
+                    aria-expanded={showNotifs}
                   >
                     <Bell className="w-4 h-4" />
                     {unreadCount > 0 && (
-                      <span className="absolute top-1 right-1 min-w-[16px] h-[16px] px-1 rounded-full bg-red-600 text-white text-[10px] font-bold flex items-center justify-center tabular-nums">
+                      <span className="absolute top-1.5 right-1.5 min-w-[16px] h-[16px] px-1 rounded-full bg-red-600 text-white text-[10px] font-bold flex items-center justify-center tabular-nums">
                         {unreadCount > 9 ? '9+' : unreadCount}
                       </span>
                     )}
@@ -233,51 +275,82 @@ export const Navbar: React.FC<NavbarProps> = ({
                         animate={{ opacity: 1, y: 0, scale: 1 }}
                         exit={{ opacity: 0, y: 4, scale: 0.97 }}
                         transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
-                        className="absolute right-0 mt-2 w-80 sm:w-96 bg-white rounded-2xl border border-slate-200 shadow-xl overflow-hidden z-50"
+                        className="fixed left-2 right-2 top-[4.25rem] sm:absolute sm:left-auto sm:right-0 sm:top-full sm:mt-2 sm:w-96 max-h-[calc(100dvh-5rem)] flex flex-col bg-white rounded-2xl border border-slate-200 shadow-xl overflow-hidden z-50"
                       >
-                        <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between bg-slate-50/70">
+                        <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 bg-slate-50/70 shrink-0">
                           <span className="font-bold text-xs text-slate-900 tabular-nums">
                             Notifications ({unreadCount} unread)
                           </span>
-                          {unreadCount > 0 && (
-                            <button
-                              type="button"
-                              onClick={handleMarkAllRead}
-                              className="text-xs font-semibold text-[#0A66C2] hover:underline flex items-center gap-1 cursor-pointer"
-                            >
-                              <CheckCheck className="w-3.5 h-3.5" />
-                              Mark all read
-                            </button>
-                          )}
+                          <div className="flex items-center gap-3">
+                            {unreadCount > 0 && (
+                              <button
+                                type="button"
+                                onClick={handleMarkAllRead}
+                                className="min-h-[32px] text-xs font-semibold text-[#0A66C2] hover:underline flex items-center gap-1 cursor-pointer"
+                              >
+                                <CheckCheck className="w-3.5 h-3.5" />
+                                Mark read
+                              </button>
+                            )}
+                            {notifications.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={handleDismissAll}
+                                className="min-h-[32px] text-xs font-semibold text-slate-600 hover:text-red-600 cursor-pointer"
+                              >
+                                Clear all
+                              </button>
+                            )}
+                          </div>
                         </div>
-                        <div className="max-h-80 overflow-y-auto divide-y divide-slate-100">
+                        <div className="overflow-y-auto divide-y divide-slate-100 flex-1">
                           {notifications.length === 0 ? (
                             <div className="p-6 text-center text-xs text-slate-500">
                               No notifications yet.
                             </div>
                           ) : (
-                            notifications.slice(0, 15).map((n) => (
-                              <button
+                            notifications.slice(0, 20).map((n) => (
+                              <div
                                 key={n.id}
-                                type="button"
-                                onClick={() => handleMarkRead(n.id)}
+                                role="button"
+                                tabIndex={0}
+                                onClick={() => handleClickNotification(n)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' || e.key === ' ') {
+                                    e.preventDefault();
+                                    handleClickNotification(n);
+                                  }
+                                }}
                                 className={`w-full text-left p-3.5 hover:bg-slate-50 transition-colors cursor-pointer ${
                                   !n.isRead ? 'bg-blue-50/40' : ''
                                 }`}
                               >
                                 <div className="flex items-start justify-between gap-2">
-                                  <p className="text-xs font-semibold text-slate-900">{n.title}</p>
-                                  {!n.isRead && (
-                                    <span className="w-2 h-2 rounded-full bg-[#0A66C2] shrink-0 mt-1" />
-                                  )}
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    {!n.isRead && (
+                                      <span className="w-2 h-2 rounded-full bg-[#0A66C2] shrink-0" />
+                                    )}
+                                    <p className="text-xs font-semibold text-slate-900 break-words">
+                                      {n.title}
+                                    </p>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => handleDismissOne(e, n.id)}
+                                    className="min-w-[28px] min-h-[28px] -mr-1 -mt-1 p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 flex items-center justify-center shrink-0 cursor-pointer"
+                                    aria-label={`Dismiss ${n.title}`}
+                                    title="Dismiss notification"
+                                  >
+                                    <X className="w-3.5 h-3.5" />
+                                  </button>
                                 </div>
-                                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                                <p className="text-xs text-slate-600 mt-1 leading-relaxed break-words">
                                   {n.message}
                                 </p>
                                 <p className="text-[10px] text-slate-400 mt-1 tabular-nums">
                                   {new Date(n.createdAt).toLocaleString()}
                                 </p>
-                              </button>
+                              </div>
                             ))
                           )}
                         </div>
@@ -293,9 +366,11 @@ export const Navbar: React.FC<NavbarProps> = ({
                     onClick={() => {
                       setShowUserMenu(!showUserMenu);
                       setShowNotifs(false);
+                      setMobileMenuOpen(false);
                     }}
-                    className="flex items-center gap-2 p-1 pr-2 rounded-full border border-slate-200/80 hover:border-slate-300 bg-white hover:bg-slate-50 transition-colors cursor-pointer"
+                    className="min-h-[44px] flex items-center gap-2 p-1 pr-2 rounded-full border border-slate-200/80 hover:border-slate-300 bg-white hover:bg-slate-50 transition-colors cursor-pointer"
                     aria-label="Open account menu"
+                    aria-expanded={showUserMenu}
                   >
                     <UserAvatar name={user.name} photoURL={user.photoURL} size="sm" />
                     <span className="hidden md:inline text-xs font-semibold text-slate-800 max-w-[110px] truncate">
@@ -311,7 +386,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                         animate={{ opacity: 1, y: 0, scale: 1 }}
                         exit={{ opacity: 0, y: 4, scale: 0.97 }}
                         transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
-                        className="absolute right-0 mt-2 w-68 bg-white rounded-2xl border border-slate-200 shadow-xl overflow-hidden z-50"
+                        className="fixed left-2 right-2 top-[4.25rem] sm:absolute sm:left-auto sm:right-0 sm:top-full sm:mt-2 sm:w-68 max-h-[calc(100dvh-5rem)] overflow-y-auto bg-white rounded-2xl border border-slate-200 shadow-xl z-50"
                       >
                         <div className="p-4 border-b border-slate-200 bg-slate-50/70 flex items-center gap-3">
                           <UserAvatar
@@ -341,7 +416,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                                 }
                                 setShowUserMenu(false);
                               }}
-                              className="w-full flex items-center gap-2.5 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 rounded-xl cursor-pointer"
+                              className="w-full min-h-[44px] flex items-center gap-2.5 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 rounded-xl cursor-pointer"
                             >
                               <ShoppingBag className="w-4 h-4 text-[#0A66C2]" />
                               <span>My Purchases</span>
@@ -353,7 +428,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                               onSelectTab('profile');
                               setShowUserMenu(false);
                             }}
-                            className="w-full flex items-center gap-2.5 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 rounded-xl cursor-pointer"
+                            className="w-full min-h-[44px] flex items-center gap-2.5 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 rounded-xl cursor-pointer"
                           >
                             <UserIcon className="w-4 h-4 text-slate-500" />
                             <span>Profile & Settings</span>
@@ -364,7 +439,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                               setShowUserMenu(false);
                               logout();
                             }}
-                            className="w-full flex items-center gap-2.5 px-3 py-2 text-xs font-semibold text-red-600 hover:bg-red-50 rounded-xl cursor-pointer"
+                            className="w-full min-h-[44px] flex items-center gap-2.5 px-3 py-2 text-xs font-semibold text-red-600 hover:bg-red-50 rounded-xl cursor-pointer"
                           >
                             <LogOut className="w-4 h-4" />
                             <span>Sign Out</span>
@@ -376,18 +451,18 @@ export const Navbar: React.FC<NavbarProps> = ({
                 </div>
               </>
             ) : (
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5 sm:gap-2">
                 <button
                   type="button"
                   onClick={() => onOpenAuth('login')}
-                  className="px-3.5 py-2 text-xs sm:text-sm font-semibold text-slate-700 hover:text-[#0A66C2] hover:bg-slate-100 rounded-full transition-colors cursor-pointer whitespace-nowrap"
+                  className="min-h-[44px] px-3 sm:px-3.5 py-2 text-xs sm:text-sm font-semibold text-slate-700 hover:text-[#0A66C2] hover:bg-slate-100 rounded-full transition-colors cursor-pointer whitespace-nowrap"
                 >
                   Sign In
                 </button>
                 <button
                   type="button"
                   onClick={() => onOpenAuth('register')}
-                  className="px-4 py-2 text-xs sm:text-sm font-semibold bg-[#0A66C2] hover:bg-[#004182] text-white rounded-full transition-colors shadow-xs cursor-pointer whitespace-nowrap"
+                  className="min-h-[44px] px-3.5 sm:px-4 py-2 text-xs sm:text-sm font-semibold bg-[#0A66C2] hover:bg-[#004182] text-white rounded-full transition-colors shadow-xs cursor-pointer whitespace-nowrap"
                 >
                   Join Free
                 </button>
@@ -397,9 +472,14 @@ export const Navbar: React.FC<NavbarProps> = ({
             {/* Mobile Menu Toggle */}
             <button
               type="button"
-              onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
+              onClick={() => {
+                setMobileMenuOpen(!mobileMenuOpen);
+                setShowNotifs(false);
+                setShowUserMenu(false);
+              }}
               className="lg:hidden min-w-[44px] min-h-[44px] p-2 rounded-xl text-slate-700 hover:bg-slate-100 cursor-pointer flex items-center justify-center"
               aria-label="Toggle menu"
+              aria-expanded={mobileMenuOpen}
             >
               {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
             </button>
@@ -414,7 +494,7 @@ export const Navbar: React.FC<NavbarProps> = ({
               animate={{ opacity: 1, height: 'auto' }}
               exit={{ opacity: 0, height: 0 }}
               transition={{ duration: 0.18 }}
-              className="lg:hidden border-t border-slate-200 bg-white px-4 py-3 space-y-1 overflow-hidden"
+              className="lg:hidden border-t border-slate-200 bg-white px-4 py-3 space-y-1 max-h-[calc(100dvh-4.25rem)] overflow-y-auto"
             >
               {navItems
                 .filter((item) => item.show)

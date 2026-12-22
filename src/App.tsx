@@ -18,15 +18,23 @@ import {
   OpportunitiesView,
   ProfileSettingsView,
 } from './components/PublicViews';
+import { Footer } from './components/Footer';
+import {
+  PrivacyPolicyPage,
+  RefundPolicyPage,
+  TermsConditionsPage,
+} from './components/LegalPages';
 import { DomainItem, UserProfile } from './types';
 import { dataService } from './services/dataService';
 import { ScrollProgressBar, VIRINTERN_EASE } from './components/MotionPrimitives';
 import {
   buildOfficialStorePath,
+  isLegalAppTab,
   isProtectedAppTab,
   parseOfficialRoute,
   StoreSectionMode,
 } from './utils/storeRouting';
+import { applyRouteSeo } from './utils/seo';
 import {
   EMAIL_NOT_VERIFIED_LOGIN_MESSAGE,
   parseEmailVerificationUrlParams,
@@ -104,6 +112,12 @@ export default function App() {
     } else if (tab === 'verify') {
       const verifyId = currentParams.get('verify');
       targetPath = verifyId ? `/verify?verify=${encodeURIComponent(verifyId)}` : '/verify';
+    } else if (tab === 'privacy-policy') {
+      targetPath = '/privacy-policy';
+    } else if (tab === 'terms-and-conditions') {
+      targetPath = '/terms-and-conditions';
+    } else if (tab === 'refund-policy') {
+      targetPath = '/refund-policy';
     }
 
     const currentFull = `${window.location.pathname}${window.location.search}`;
@@ -199,7 +213,12 @@ export default function App() {
     if (typeof window !== 'undefined') {
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
-  }, [activeTab]);
+    const customPath =
+      activeTab === 'store'
+        ? buildOfficialStorePath({ section: storeInitialSection, productSlug: storeProductSlug })
+        : undefined;
+    applyRouteSeo(activeTab, customPath);
+  }, [activeTab, storeInitialSection, storeProductSlug]);
 
   const navigateToDashboardForUser = (targetUser: UserProfile, adminFlag: boolean) => {
     const parsed =
@@ -209,6 +228,11 @@ export default function App() {
 
     if (parsed.tab === 'verify') {
       setActiveTab('verify');
+      return;
+    }
+
+    if (isLegalAppTab(parsed.tab) || isLegalAppTab(activeTab)) {
+      setActiveTab(isLegalAppTab(parsed.tab) ? parsed.tab : activeTab);
       return;
     }
 
@@ -245,7 +269,7 @@ export default function App() {
         setAuthModalOpen(false);
         setVerificationBanner(null);
         setAuthNotice(null);
-        if (activeTab !== 'verify' && activeTab !== 'store') {
+        if (activeTab !== 'verify' && activeTab !== 'store' && !isLegalAppTab(activeTab)) {
           navigateToDashboardForUser(user, isAdmin);
         }
       } else if (activeTab === 'home') {
@@ -392,7 +416,7 @@ export default function App() {
         </div>
       )}
 
-      <main className="flex-1 pb-16">
+      <main className={isLegalAppTab(activeTab) ? 'flex-1' : 'flex-1 pb-16'}>
         {loading ? (
           <DashboardSkeleton />
         ) : (
@@ -461,53 +485,64 @@ export default function App() {
               {activeTab === 'company' && isVerifiedSession && user?.role === 'company' && (
                 <CompanyPortal />
               )}
+              {activeTab === 'privacy-policy' && (
+                <PrivacyPolicyPage
+                  onBack={() =>
+                    handleSelectTab(
+                      isVerifiedSession && user
+                        ? isAdmin
+                          ? 'admin'
+                          : user.role === 'company'
+                          ? 'company'
+                          : 'dashboard'
+                        : 'home'
+                    )
+                  }
+                  onSelectTab={handleSelectTab}
+                />
+              )}
+              {activeTab === 'terms-and-conditions' && (
+                <TermsConditionsPage
+                  onBack={() =>
+                    handleSelectTab(
+                      isVerifiedSession && user
+                        ? isAdmin
+                          ? 'admin'
+                          : user.role === 'company'
+                          ? 'company'
+                          : 'dashboard'
+                        : 'home'
+                    )
+                  }
+                  onSelectTab={handleSelectTab}
+                />
+              )}
+              {activeTab === 'refund-policy' && (
+                <RefundPolicyPage
+                  onBack={() =>
+                    handleSelectTab(
+                      isVerifiedSession && user
+                        ? isAdmin
+                          ? 'admin'
+                          : user.role === 'company'
+                          ? 'company'
+                          : 'dashboard'
+                        : 'home'
+                    )
+                  }
+                  onSelectTab={handleSelectTab}
+                />
+              )}
             </motion.div>
           </AnimatePresence>
         )}
       </main>
 
-      <footer className="bg-white border-t border-slate-200/80 py-7 no-print">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-slate-500">
-          <div className="flex items-center gap-2.5">
-            <div className="w-7 h-7 rounded-lg bg-[#0A66C2] text-white font-extrabold text-[11px] flex items-center justify-center">
-              VI
-            </div>
-            <p className="font-semibold text-slate-900">
-              VirIntern <span className="font-normal text-slate-500">— Structured Virtual Internships & Talent Discovery</span>
-            </p>
-          </div>
-          <div className="flex items-center gap-5 font-medium">
-            <button
-              type="button"
-              onClick={() => handleSelectTab('domains')}
-              className="hover:text-[#0A66C2] transition-colors cursor-pointer whitespace-nowrap"
-            >
-              Tracks
-            </button>
-            <button
-              type="button"
-              onClick={() => handleSelectTab('leaderboard')}
-              className="hover:text-[#0A66C2] transition-colors cursor-pointer whitespace-nowrap"
-            >
-              Leaderboard
-            </button>
-            <button
-              type="button"
-              onClick={() => openStoreRoute({ section: 'catalog', productSlug: null })}
-              className="hover:text-[#0A66C2] transition-colors cursor-pointer whitespace-nowrap"
-            >
-              VirIntern Store
-            </button>
-            <button
-              type="button"
-              onClick={() => handleSelectTab('verify')}
-              className="hover:text-[#0A66C2] transition-colors cursor-pointer whitespace-nowrap"
-            >
-              Verify Certificate
-            </button>
-          </div>
-        </div>
-      </footer>
+      <Footer
+        activeTab={activeTab}
+        onSelectTab={handleSelectTab}
+        onOpenStore={() => openStoreRoute({ section: 'catalog', productSlug: null })}
+      />
 
       <AuthModal
         isOpen={authModalOpen}

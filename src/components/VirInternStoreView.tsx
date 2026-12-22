@@ -2162,19 +2162,19 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
       {/* SAMPLE PREVIEW MODAL */}
       {/* ================================================================= */}
       {showPreviewModal && selectedProduct && (
-        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl border border-slate-200 shadow-2xl max-w-2xl w-full max-h-[85vh] flex flex-col overflow-hidden">
-            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between bg-slate-50">
-              <div>
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-start sm:items-center justify-center p-3 sm:p-4 overflow-y-auto">
+          <div className="bg-white rounded-3xl border border-slate-200 shadow-2xl max-w-2xl w-full my-auto max-h-[90dvh] flex flex-col overflow-hidden">
+            <div className="px-5 sm:px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-2 bg-slate-50 shrink-0">
+              <div className="min-w-0">
                 <p className="text-[10px] font-bold uppercase tracking-wider text-[#0A66C2]">
                   Free Sample Preview
                 </p>
-                <h3 className="text-sm font-extrabold text-slate-900">{selectedProduct.name}</h3>
+                <h3 className="text-sm font-extrabold text-slate-900 truncate">{selectedProduct.name}</h3>
               </div>
               <button
                 type="button"
                 onClick={() => setShowPreviewModal(false)}
-                className="p-1.5 rounded-lg hover:bg-slate-200/70 text-slate-500 cursor-pointer"
+                className="min-w-[40px] min-h-[40px] inline-flex items-center justify-center rounded-lg hover:bg-slate-200/70 text-slate-500 cursor-pointer shrink-0"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -2190,9 +2190,9 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
       {/* RAZORPAY STORE CHECKOUT MODAL */}
       {/* =================================================================== */}
       {checkoutProduct && (
-        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl border border-slate-200 shadow-2xl max-w-lg w-full max-h-[90vh] flex flex-col overflow-hidden">
-            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between bg-slate-50">
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-start sm:items-center justify-center p-3 sm:p-4 overflow-y-auto">
+          <div className="bg-white rounded-3xl border border-slate-200 shadow-2xl max-w-lg w-full my-auto max-h-[90dvh] flex flex-col overflow-hidden">
+            <div className="px-5 sm:px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-2 bg-slate-50 shrink-0">
               <div className="min-w-0">
                 <p className="text-[10px] font-bold uppercase tracking-wider text-[#0A66C2]">
                   Razorpay Verified Checkout ({razorpayStatus.env})
@@ -2204,7 +2204,7 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
               <button
                 type="button"
                 onClick={() => setCheckoutProduct(null)}
-                className="p-1.5 rounded-lg hover:bg-slate-200/70 text-slate-500 cursor-pointer"
+                className="min-w-[40px] min-h-[40px] inline-flex items-center justify-center rounded-lg hover:bg-slate-200/70 text-slate-500 cursor-pointer shrink-0"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -2366,9 +2366,9 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
       {confirmedAccess &&
         confirmedAccess.purchase.status === 'successful' &&
         confirmedAccess.purchase.accessStatus === 'granted' && (
-          <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4">
-            <div className="bg-white rounded-3xl border border-slate-200 shadow-2xl max-w-xl w-full max-h-[90vh] flex flex-col overflow-hidden">
-              <div className="px-6 py-4 border-b border-emerald-200 bg-emerald-50 flex items-center justify-between gap-3">
+          <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex items-start sm:items-center justify-center p-3 sm:p-4 overflow-y-auto">
+            <div className="bg-white rounded-3xl border border-slate-200 shadow-2xl max-w-xl w-full my-auto max-h-[90dvh] flex flex-col overflow-hidden">
+              <div className="px-5 sm:px-6 py-4 border-b border-emerald-200 bg-emerald-50 flex items-center justify-between gap-3 shrink-0">
                 <div className="flex items-center gap-2.5 min-w-0">
                   <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0" />
                   <div className="min-w-0">
@@ -2383,7 +2383,7 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
                 <button
                   type="button"
                   onClick={() => setConfirmedAccess(null)}
-                  className="p-1.5 rounded-lg hover:bg-emerald-100 text-emerald-800 cursor-pointer"
+                  className="min-w-[40px] min-h-[40px] inline-flex items-center justify-center rounded-lg hover:bg-emerald-100 text-emerald-800 cursor-pointer shrink-0"
                 >
                   <X className="w-4 h-4" />
                 </button>
@@ -2488,9 +2488,9 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
       {/* PROTECTED DIGITAL READER MODAL (LEGACY FILES) */}
       {/* =================================================================== */}
       {readerPayload && (
-        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl border border-slate-200 shadow-2xl max-w-3xl w-full max-h-[90vh] flex flex-col overflow-hidden">
-            <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 bg-slate-50">
+        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex items-start sm:items-center justify-center p-3 sm:p-4 overflow-y-auto">
+          <div className="bg-white rounded-3xl border border-slate-200 shadow-2xl max-w-3xl w-full my-auto max-h-[90dvh] flex flex-col overflow-hidden">
+            <div className="px-5 sm:px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 bg-slate-50 shrink-0">
               <div className="min-w-0">
                 <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-700">
                   Verified Protected Edition · {readerPayload.productContent.category}
