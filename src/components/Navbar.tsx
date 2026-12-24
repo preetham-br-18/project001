@@ -21,6 +21,7 @@ import { AppNotification } from '../types';
 import { useAuth } from '../contexts/AuthContext';
 import { dataService } from '../services/dataService';
 import { UserAvatar } from './UserAvatar';
+import { VirInternLogo } from './VirInternLogo';
 
 export type ActiveTab =
   | 'home'
@@ -202,14 +203,14 @@ export const Navbar: React.FC<NavbarProps> = ({
                 user ? (isAdmin ? 'admin' : user.role === 'company' ? 'company' : 'dashboard') : 'home'
               )
             }
-            className="flex items-center gap-2.5 text-left cursor-pointer group shrink-0"
+            className="flex items-center text-left cursor-pointer group shrink-0 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0A66C2]/40"
+            aria-label="VirIntern home"
           >
-            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-[#0A66C2] to-indigo-600 text-white font-extrabold text-sm flex items-center justify-center shadow-xs group-hover:shadow-md transition-shadow">
-              VI
-            </div>
-            <span className="font-extrabold text-lg sm:text-xl tracking-tight text-slate-900 whitespace-nowrap">
-              VirIntern
-            </span>
+            <VirInternLogo
+              variant="horizontal"
+              size="md"
+              className="group-hover:opacity-95 transition-opacity"
+            />
           </button>
 
           {/* Desktop Navigation */}

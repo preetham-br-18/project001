@@ -44,6 +44,7 @@ import {
   normalizeResumeInput,
 } from '../utils/urlValidation';
 import { UserAvatar } from './UserAvatar';
+import { VirInternLogo } from './VirInternLogo';
 import {
   AnimatedCounter,
   StaggerGrid,
@@ -613,7 +614,8 @@ export const CompanyPortal: React.FC = () => {
     return (
       <div className="max-w-2xl mx-auto px-4 py-12 text-center">
         <div className="vi-card rounded-2xl p-8 space-y-3">
-          <RefreshCw className="w-7 h-7 text-[#0A66C2] mx-auto animate-spin" />
+          <VirInternLogo variant="icon" size="md" alt="VirIntern" className="mx-auto" />
+          <RefreshCw className="w-5 h-5 text-[#0A66C2] mx-auto animate-spin" />
           <p className="text-sm font-semibold text-slate-900">
             Loading your company verification profile...
           </p>

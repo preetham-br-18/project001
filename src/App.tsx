@@ -19,6 +19,7 @@ import {
   ProfileSettingsView,
 } from './components/PublicViews';
 import { Footer } from './components/Footer';
+import { VirInternLogo } from './components/VirInternLogo';
 import {
   PrivacyPolicyPage,
   RefundPolicyPage,
@@ -418,7 +419,13 @@ export default function App() {
 
       <main className={isLegalAppTab(activeTab) ? 'flex-1' : 'flex-1 pb-16'}>
         {loading ? (
-          <DashboardSkeleton />
+          <div className="space-y-2 pt-8">
+            <div className="flex flex-col items-center justify-center gap-2.5 pb-2" role="status" aria-live="polite">
+              <VirInternLogo variant="stacked" size="md" alt="VirIntern" className="animate-pulse" />
+              <span className="text-xs font-medium text-slate-500">Loading VirIntern...</span>
+            </div>
+            <DashboardSkeleton />
+          </div>
         ) : (
           <AnimatePresence mode="wait">
             <motion.div

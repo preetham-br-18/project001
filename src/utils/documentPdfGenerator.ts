@@ -41,6 +41,29 @@ async function svgStringToPngDataUrl(
   }
 }
 
+async function loadOfficialLogoIconDataUrl(): Promise<string | null> {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return null;
+  try {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    const loaded = await new Promise<boolean>((resolve) => {
+      img.onload = () => resolve(true);
+      img.onerror = () => resolve(false);
+      img.src = '/favicon.png';
+    });
+    if (!loaded || !img.naturalWidth) return null;
+    const canvas = document.createElement('canvas');
+    canvas.width = 256;
+    canvas.height = 256;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.drawImage(img, 0, 0, 256, 256);
+    return canvas.toDataURL('image/png');
+  } catch {
+    return null;
+  }
+}
+
 export async function generateQrCodeDataUrl(verificationUrl: string, darkHex = '#0F172A'): Promise<string> {
   return QRCode.toDataURL(verificationUrl, {
     width: 240,
@@ -95,13 +118,14 @@ export async function downloadVirInternDocumentPdf(docRecord: IssuedDocumentReco
       pdf.addImage(patternPng, 'PNG', 0, 3.5, pageW, 44.5);
     }
 
-    // VirIntern Brand Emblem & Title
-    pdf.setFillColor(...primaryRgb);
-    pdf.roundedRect(margin, 12, 13, 13, 2.5, 2.5, 'F');
-    pdf.setTextColor(255, 255, 255);
-    pdf.setFont('helvetica', 'bold');
-    pdf.setFontSize(12);
-    pdf.text('VI', margin + 6.5, 20.5, { align: 'center' });
+    // VirIntern Official Brand Emblem & Title
+    const brandIconPng = await loadOfficialLogoIconDataUrl();
+    if (brandIconPng) {
+      pdf.addImage(brandIconPng, 'PNG', margin, 12, 13, 13);
+    } else {
+      pdf.setFillColor(...primaryRgb);
+      pdf.roundedRect(margin, 12, 13, 13, 2.5, 2.5, 'F');
+    }
 
     pdf.setTextColor(15, 23, 42);
     pdf.setFontSize(18);
@@ -297,13 +321,14 @@ export async function downloadVirInternDocumentPdf(docRecord: IssuedDocumentReco
   pdf.setLineWidth(0.5);
   pdf.rect(11.5, 11.5, pageW - 23, pageH - 23);
 
-  // Header VirIntern Lockup & Domain Emblem
-  pdf.setFillColor(...primaryRgb);
-  pdf.roundedRect(20, 18, 13, 13, 2.5, 2.5, 'F');
-  pdf.setTextColor(255, 255, 255);
-  pdf.setFont('helvetica', 'bold');
-  pdf.setFontSize(12);
-  pdf.text('VI', 26.5, 26.5, { align: 'center' });
+  // Header VirIntern Official Lockup & Domain Emblem
+  const certBrandIconPng = await loadOfficialLogoIconDataUrl();
+  if (certBrandIconPng) {
+    pdf.addImage(certBrandIconPng, 'PNG', 20, 18, 13, 13);
+  } else {
+    pdf.setFillColor(...primaryRgb);
+    pdf.roundedRect(20, 18, 13, 13, 2.5, 2.5, 'F');
+  }
 
   pdf.setTextColor(15, 23, 42);
   pdf.setFontSize(16);

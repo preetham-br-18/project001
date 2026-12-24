@@ -5,6 +5,7 @@ import { ThreeViewport, SceneBuilder } from './ThreeViewport';
 import {
   applyTextureSharpness,
   createRadialParticleTexture,
+  drawOfficialLogoIconOnCanvas,
 } from './threeHelpers';
 
 export interface StoreShowcaseBookMeta {
@@ -145,13 +146,7 @@ function createEbookCoverTexture(opts: {
     ctx.lineWidth = 2;
     ctx.strokeRect(42, 36, width - 74, height - 72);
 
-    // Brand mark + VirIntern Store header
-    ctx.fillStyle = theme.accent;
-    ctx.fillRect(62, 62, 42, 42);
-    ctx.fillStyle = '#041226';
-    ctx.font = '800 20px "Plus Jakarta Sans", system-ui, sans-serif';
-    ctx.fillText('VI', 72, 90);
-
+    // Brand mark + VirIntern Store header (official icon drawn on load)
     ctx.fillStyle = '#E2E8F0';
     ctx.font = '700 17px "Plus Jakarta Sans", system-ui, sans-serif';
     ctx.fillText('VIRINTERN STORE', 118, 88);
@@ -203,6 +198,11 @@ function createEbookCoverTexture(opts: {
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
+  if (ctx) {
+    drawOfficialLogoIconOnCanvas(ctx, 62, 62, 42, () => {
+      tex.needsUpdate = true;
+    });
+  }
   return tex;
 }
 

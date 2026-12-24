@@ -8,6 +8,7 @@ import {
   X,
 } from 'lucide-react';
 import type { ActiveTab } from './Navbar';
+import { VirInternLogo } from './VirInternLogo';
 
 export const VIRINTERN_SUPPORT_EMAIL = 'VirIntern.in@gmail.com';
 export const VIRINTERN_WEBSITE_URL = 'https://virintern.vercel.app';
@@ -96,14 +97,14 @@ export const Footer: React.FC<FooterProps> = ({
               <a
                 href="/"
                 onClick={(e) => handleLinkClick(e, 'home')}
-                className="inline-flex items-center gap-2.5 text-left group rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0A66C2]/40"
+                aria-label="VirIntern home"
+                className="inline-flex items-center text-left group rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0A66C2]/40"
               >
-                <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-[#0A66C2] to-indigo-600 text-white font-extrabold text-sm flex items-center justify-center shadow-xs group-hover:shadow-md transition-shadow shrink-0">
-                  VI
-                </div>
-                <span className="font-extrabold text-lg sm:text-xl tracking-tight text-slate-900 whitespace-nowrap">
-                  VirIntern
-                </span>
+                <VirInternLogo
+                  variant="horizontal"
+                  size="md"
+                  className="group-hover:opacity-95 transition-opacity"
+                />
               </a>
 
               <p className="text-sm text-slate-600 leading-relaxed max-w-sm">
@@ -312,9 +313,7 @@ export const Footer: React.FC<FooterProps> = ({
           >
             <div className="px-6 py-4 bg-gradient-to-r from-sky-50 to-white border-b border-sky-100 flex items-center justify-between gap-4">
               <div className="flex items-center gap-2.5">
-                <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-[#0A66C2] to-indigo-600 text-white font-extrabold text-xs flex items-center justify-center shrink-0">
-                  VI
-                </div>
+                <VirInternLogo variant="icon" size="sm" alt="VirIntern" />
                 <h3
                   id="footer-modal-title"
                   className="text-base font-bold text-slate-900"

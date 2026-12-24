@@ -5,6 +5,7 @@ import { getSafeThemeColor } from '../utils/domainDocumentThemes';
 import { downloadVirInternDocumentPdf } from '../utils/documentPdfGenerator';
 import { getDocumentTypeLabel } from '../utils/documentSecurity';
 import { DocumentQrBadge, DomainEmblemArt, DomainPatternArt } from './DomainDocumentArtwork';
+import { VirInternLogo } from './VirInternLogo';
 
 export const OfficialDocumentPreview: React.FC<{
   documentRecord: IssuedDocumentRecord;
@@ -103,21 +104,11 @@ export const OfficialDocumentPreview: React.FC<{
             </div>
 
             <div className={`relative z-10 flex flex-wrap items-start justify-between gap-4 ${compact ? 'p-5' : 'p-7 sm:p-9'}`}>
-              <div className="flex items-center gap-3.5">
-                <div
-                  style={{ backgroundColor: primary }}
-                  className="w-12 h-12 rounded-xl text-white font-extrabold text-lg flex items-center justify-center shrink-0 shadow-xs"
-                >
-                  VI
-                </div>
-                <div>
-                  <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900 tracking-tight">
-                    VirIntern
-                  </h1>
-                  <p className="text-[10px] sm:text-[11px] uppercase tracking-[0.16em] font-semibold text-slate-600">
-                    AI-Powered Internship & Talent Credentialing Platform
-                  </p>
-                </div>
+              <div className="flex flex-col gap-1">
+                <VirInternLogo variant="horizontal" size={compact ? 'md' : 'lg'} alt="VirIntern" />
+                <p className="text-[10px] sm:text-[11px] uppercase tracking-[0.16em] font-semibold text-slate-600 pl-0.5">
+                  AI-Powered Internship &amp; Talent Credentialing Platform
+                </p>
               </div>
 
               <div className="flex items-center gap-3 text-right ml-auto">
@@ -302,21 +293,11 @@ export const OfficialDocumentPreview: React.FC<{
             </div>
 
             <div className={`relative z-10 flex items-center justify-between gap-4 ${compact ? 'px-5 py-4' : 'px-7 sm:px-10 py-5'}`}>
-              <div className="flex items-center gap-3">
-                <div
-                  style={{ backgroundColor: primary }}
-                  className="w-11 h-11 rounded-xl text-white font-extrabold flex items-center justify-center shrink-0"
-                >
-                  VI
-                </div>
-                <div>
-                  <span className="text-xl font-extrabold text-slate-900 tracking-tight block leading-none">
-                    VirIntern
-                  </span>
-                  <span className="text-[10px] uppercase tracking-[0.16em] text-slate-600 font-semibold">
-                    Official Credentialing Authority
-                  </span>
-                </div>
+              <div className="flex flex-col gap-1">
+                <VirInternLogo variant="horizontal" size={compact ? 'sm' : 'md'} alt="VirIntern" />
+                <span className="text-[10px] uppercase tracking-[0.16em] text-slate-600 font-semibold pl-0.5">
+                  Official Credentialing Authority
+                </span>
               </div>
 
               <div className="flex items-center gap-3">

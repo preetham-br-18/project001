@@ -187,12 +187,8 @@ export function createLaptopDashboardTexture(): THREE.CanvasTexture {
     // Top bar
     ctx.fillStyle = '#0D1D3B';
     ctx.fillRect(0, 0, width, 64);
-    ctx.fillStyle = '#0A66C2';
-    ctx.fillRect(28, 16, 32, 32);
-    ctx.fillStyle = '#FFFFFF';
-    ctx.font = '800 18px "Plus Jakarta Sans", sans-serif';
-    ctx.fillText('VI', 35, 39);
     ctx.font = '700 20px "Plus Jakarta Sans", sans-serif';
+    ctx.fillStyle = '#FFFFFF';
     ctx.fillText('VirIntern Workspace', 74, 39);
 
     // Progress Header Card
@@ -269,7 +265,51 @@ export function createLaptopDashboardTexture(): THREE.CanvasTexture {
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
+  if (ctx) {
+    drawOfficialLogoIconOnCanvas(ctx, 28, 16, 32, () => {
+      tex.needsUpdate = true;
+    });
+  }
   return tex;
+}
+
+let cachedBrandLogoImg: HTMLImageElement | null = null;
+let brandLogoCallbacks: Array<() => void> = [];
+let brandLogoLoading = false;
+
+export function drawOfficialLogoIconOnCanvas(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  size: number,
+  onDrawn?: () => void
+): void {
+  if (typeof window === 'undefined' || typeof Image === 'undefined') return;
+  if (cachedBrandLogoImg && cachedBrandLogoImg.complete && cachedBrandLogoImg.naturalWidth > 0) {
+    ctx.drawImage(cachedBrandLogoImg, x, y, size, size);
+    onDrawn?.();
+    return;
+  }
+  brandLogoCallbacks.push(() => {
+    if (cachedBrandLogoImg) {
+      ctx.drawImage(cachedBrandLogoImg, x, y, size, size);
+      onDrawn?.();
+    }
+  });
+  if (brandLogoLoading) return;
+  brandLogoLoading = true;
+  const img = new Image();
+  img.onload = () => {
+    cachedBrandLogoImg = img;
+    const cbs = brandLogoCallbacks;
+    brandLogoCallbacks = [];
+    cbs.forEach((fn) => fn());
+  };
+  img.onerror = () => {
+    brandLogoLoading = false;
+    brandLogoCallbacks = [];
+  };
+  img.src = '/favicon.png';
 }
 
 export function createCertificateTexture(opts?: {
@@ -303,13 +343,7 @@ export function createCertificateTexture(opts?: {
     ctx.lineWidth = 2.5;
     ctx.strokeRect(42, 42, width - 84, height - 84);
 
-    // Top-left VirIntern crest
-    ctx.fillStyle = '#0A66C2';
-    ctx.fillRect(76, 76, 52, 52);
-    ctx.fillStyle = '#FFFFFF';
-    ctx.font = '800 24px "Plus Jakarta Sans", sans-serif';
-    ctx.fillText('VI', 89, 111);
-
+    // Top-left VirIntern crest (official icon drawn on load)
     ctx.fillStyle = '#0F172A';
     ctx.font = '800 28px "Plus Jakarta Sans", sans-serif';
     ctx.fillText('VirIntern', 144, 108);
@@ -380,6 +414,11 @@ export function createCertificateTexture(opts?: {
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
+  if (ctx) {
+    drawOfficialLogoIconOnCanvas(ctx, 76, 76, 52, () => {
+      tex.needsUpdate = true;
+    });
+  }
   return tex;
 }
 

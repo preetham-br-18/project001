@@ -43,6 +43,7 @@ import { validateTaskSubmissionInput } from '../utils/submissionValidation';
 import { downloadVirInternDocumentPdf } from '../utils/documentPdfGenerator';
 import { getDocumentTypeLabel } from '../utils/documentSecurity';
 import { UserAvatar } from './UserAvatar';
+import { VirInternLogo } from './VirInternLogo';
 import {
   AnimatedCounter,
   StaggerGrid,
@@ -433,9 +434,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
       <div className="max-w-3xl mx-auto px-4 sm:px-6 py-10 animate-fadeIn">
         <div className="vi-card rounded-2xl p-6 sm:p-8 space-y-6">
           <div className="flex items-center gap-3.5">
-            <div className="w-11 h-11 rounded-xl bg-blue-50 border border-blue-200/80 text-[#0A66C2] flex items-center justify-center shrink-0">
-              <ShieldCheck className="w-6 h-6" />
-            </div>
+            <VirInternLogo variant="icon" size="lg" alt="VirIntern" />
             <div>
               <h1 className="text-xl font-extrabold text-slate-900 tracking-tight">
                 Virtual Internship E-Agreement & Honor Code

@@ -25,6 +25,7 @@ import {
   RESEND_COOLDOWN_SECONDS,
   isEmailNotVerifiedError,
 } from '../utils/emailVerification';
+import { VirInternLogo } from './VirInternLogo';
 
 interface AuthModalProps {
   isOpen: boolean;
@@ -312,9 +313,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           >
             <div className="px-5 sm:px-6 py-4 border-b border-slate-200 flex items-center justify-between bg-slate-50/70 shrink-0">
               <div className="flex items-center gap-2.5 min-w-0">
-                <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-[#0A66C2] to-indigo-600 text-white font-bold text-xs flex items-center justify-center shrink-0">
-                  VI
-                </div>
+                <VirInternLogo variant="icon" size="md" alt="VirIntern" />
                 <div className="min-w-0">
                   <h2 className="font-bold text-base sm:text-lg text-slate-900 truncate">
                     {mode === 'login'

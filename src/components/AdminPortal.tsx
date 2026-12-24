@@ -33,6 +33,7 @@ import {
 } from '../types';
 import { useAuth } from '../contexts/AuthContext';
 import { dataService } from '../services/dataService';
+import { VirInternLogo } from './VirInternLogo';
 import { exportToCsv } from '../utils/adminUtils';
 import { getSafeExternalHref } from '../utils/urlValidation';
 import { AdminPricingMonetization } from './AdminPricingMonetization';
@@ -462,6 +463,7 @@ export const AdminPortal: React.FC = () => {
           />
           <div className="min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
+              <VirInternLogo variant="icon" size="xs" alt="VirIntern" />
               <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900 tracking-tight">
                 Admin Verification & Operations Portal
               </h1>
