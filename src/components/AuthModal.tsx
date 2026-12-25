@@ -367,8 +367,17 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                       <Mail className="w-3.5 h-3.5 text-[#0A66C2] shrink-0" />
                       <span>{displayPendingEmail}</span>
                     </div>
-                    <p className="text-[11px] text-slate-500">
-                      Can&apos;t find it? Check your Spam or Promotions folder. Dashboard access remains locked until verification is complete.
+                    <p className="text-[11px] text-slate-500 leading-relaxed">
+                      Look for an email from <strong>VirIntern</strong>. Can&apos;t find it? Check your
+                      Spam or Promotions folder. Dashboard access remains locked until verification
+                      is complete. Need help? Email{' '}
+                      <a
+                        href="mailto:VirIntern.in@gmail.com"
+                        className="font-semibold text-[#0A66C2] hover:underline"
+                      >
+                        VirIntern.in@gmail.com
+                      </a>
+                      .
                     </p>
                   </div>
 

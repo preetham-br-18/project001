@@ -100,7 +100,9 @@ service cloud.firestore {
           'uid', 'name', 'email', 'photoURL', 'role', 'selectedDomain',
           'referralCode', 'referredBy', 'internshipStatus', 'internshipStartDate',
           'internshipEndDate', 'progress', 'agreementAccepted', 'agreementAcceptedAt',
-          'agreementVersion', 'hasPaidPackage', 'paidPackageAt', 'isSuspended',
+          'agreementVersion', 'hasPaidPackage', 'paidPackageAt',
+          'careerKitUnlocked', 'careerKitUnlockedAt', 'careerKitPopupSeen', 'careerKitPopupSeenAt',
+          'isSuspended',
           'skills', 'bio', 'resumeUrl', 'githubProfileUrl', 'linkedinProfileUrl',
           'consentShareProfile', 'consentShareResume', 'companyId', 'createdAt', 'updatedAt'
         ]) &&
@@ -121,6 +123,10 @@ service cloud.firestore {
         (!('agreementVersion' in data) || (data.agreementVersion is string && data.agreementVersion.size() <= 64)) &&
         (!('hasPaidPackage' in data) || data.hasPaidPackage is bool) &&
         (!('paidPackageAt' in data) || (data.paidPackageAt is string && data.paidPackageAt.size() <= 64)) &&
+        (!('careerKitUnlocked' in data) || data.careerKitUnlocked is bool) &&
+        (!('careerKitUnlockedAt' in data) || (data.careerKitUnlockedAt is string && data.careerKitUnlockedAt.size() <= 64)) &&
+        (!('careerKitPopupSeen' in data) || data.careerKitPopupSeen is bool) &&
+        (!('careerKitPopupSeenAt' in data) || (data.careerKitPopupSeenAt is string && data.careerKitPopupSeenAt.size() <= 64)) &&
         (!('isSuspended' in data) || data.isSuspended is bool) &&
         (!('skills' in data) || (data.skills is list && data.skills.size() <= 30 && (data.skills.size() == 0 || data.skills[0] is string))) &&
         (!('bio' in data) || (data.bio is string && data.bio.size() <= 2000)) &&
@@ -184,7 +190,8 @@ service cloud.firestore {
           'status', 'progress', 'currentTask', 'currentLevel', 'levelProgress',
           'completedTasks', 'task1ProjectCompleted', 'task1VerificationCompleted',
           'capstoneSubmitted', 'capstoneApproved', 'capstoneId',
-          'certificateEligible', 'createdAt', 'updatedAt'
+          'certificateEligible', 'taskAssignedAt', 'taskDueAt', 'taskApprovedAt',
+          'careerKitUnlocked', 'careerKitUnlockedAt', 'createdAt', 'updatedAt'
         ]) &&
         data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
         data.domainId is string && data.domainId.size() >= 1 && data.domainId.size() <= 128 &&
@@ -196,6 +203,11 @@ service cloud.firestore {
         (!('capstoneSubmitted' in data) || data.capstoneSubmitted is bool) &&
         (!('capstoneApproved' in data) || data.capstoneApproved is bool) &&
         (!('certificateEligible' in data) || data.certificateEligible is bool) &&
+        (!('taskAssignedAt' in data) || data.taskAssignedAt is map) &&
+        (!('taskDueAt' in data) || data.taskDueAt is map) &&
+        (!('taskApprovedAt' in data) || data.taskApprovedAt is map) &&
+        (!('careerKitUnlocked' in data) || data.careerKitUnlocked is bool) &&
+        (!('careerKitUnlockedAt' in data) || (data.careerKitUnlockedAt is string && data.careerKitUnlockedAt.size() <= 64)) &&
         (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 64)) &&
         (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
     }
@@ -891,12 +903,15 @@ service cloud.firestore {
           (!('isSuspended' in incoming()) || ('isSuspended' in existing() ? incoming().isSuspended == existing().isSuspended : incoming().isSuspended == false)) &&
           (!('progress' in incoming()) || ('progress' in existing() ? incoming().progress == existing().progress : incoming().progress == 0)) &&
           (!('hasPaidPackage' in incoming()) || ('hasPaidPackage' in existing() ? incoming().hasPaidPackage == existing().hasPaidPackage : incoming().hasPaidPackage == false)) &&
+          (!('careerKitUnlocked' in incoming()) || ('careerKitUnlocked' in existing() ? incoming().careerKitUnlocked == existing().careerKitUnlocked : incoming().careerKitUnlocked == false)) &&
+          (!('careerKitUnlockedAt' in incoming()) || ('careerKitUnlockedAt' in existing() && incoming().careerKitUnlockedAt == existing().careerKitUnlockedAt)) &&
           incoming().diff(existing()).affectedKeys().hasOnly([
             'name', 'photoURL', 'selectedDomain', 'internshipStatus',
             'internshipStartDate', 'internshipEndDate', 'agreementAccepted',
             'agreementAcceptedAt', 'agreementVersion', 'skills', 'bio',
             'resumeUrl', 'githubProfileUrl', 'linkedinProfileUrl',
-            'consentShareProfile', 'consentShareResume', 'companyId', 'updatedAt'
+            'consentShareProfile', 'consentShareResume', 'companyId',
+            'careerKitPopupSeen', 'careerKitPopupSeenAt', 'updatedAt'
           ])
         )
       );
@@ -940,7 +955,7 @@ service cloud.firestore {
           incoming().userId == existing().userId &&
           (
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'updatedAt', 'capstoneSubmitted', 'capstoneId', 'endDate'
+              'updatedAt', 'capstoneSubmitted', 'capstoneId'
             ]) ||
             (
               existing().progress == 0 &&
@@ -949,7 +964,7 @@ service cloud.firestore {
               (!('completedTasks' in incoming()) || incoming().completedTasks.size() == 0) &&
               incoming().status in ['active', 'agreement_pending'] &&
               incoming().diff(existing()).affectedKeys().hasOnly([
-                'id', 'domainId', 'domainName', 'domainSlug', 'startDate', 'endDate',
+                'id', 'domainId', 'domainName', 'domainSlug', 'startDate',
                 'status', 'currentTask', 'updatedAt', 'capstoneSubmitted', 'capstoneId'
               ])
             )

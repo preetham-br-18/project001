@@ -460,6 +460,291 @@ var VeieFirestoreAdapter = class {
 };
 var defaultVeieFirestoreAdapter = new VeieFirestoreAdapter();
 
+// src/utils/taskDeadlines.ts
+var TASK_DEADLINE_DAYS = {
+  1: 2,
+  2: 7,
+  3: 7,
+  4: 7,
+  5: 7
+};
+var DAY_MS = 24 * 60 * 60 * 1e3;
+var HOUR_MS = 60 * 60 * 1e3;
+var MINUTE_MS = 60 * 1e3;
+function getTaskDeadlineDays(taskNumber) {
+  const n = Math.min(5, Math.max(1, Math.round(Number(taskNumber) || 1)));
+  return TASK_DEADLINE_DAYS[n];
+}
+function computeTaskDueDateIso(taskNumber, assignedAtIso) {
+  const parsed = Date.parse(assignedAtIso);
+  const baseMs = Number.isFinite(parsed) ? parsed : Date.now();
+  const days = getTaskDeadlineDays(taskNumber);
+  return new Date(baseMs + days * DAY_MS).toISOString();
+}
+function buildServerTaskSchedule(params) {
+  const completedSet = new Set((params.completedTasks || []).map((n) => Number(n)));
+  const fallbackNow = params.nowIso || (/* @__PURE__ */ new Date()).toISOString();
+  const assignedMap = params.taskAssignedAt || {};
+  const dueMap = params.taskDueAt || {};
+  const approvedMap = params.taskApprovedAt || {};
+  const schedule = {};
+  for (const num of [1, 2, 3, 4, 5]) {
+    const key = String(num);
+    const prevKey = String(num - 1);
+    const durationDays = TASK_DEADLINE_DAYS[num];
+    let assignedAt = null;
+    if (assignedMap[key] && Number.isFinite(Date.parse(assignedMap[key]))) {
+      assignedAt = new Date(Date.parse(assignedMap[key])).toISOString();
+    } else if (num === 1) {
+      const startParsed = params.internshipStartDate ? Date.parse(params.internshipStartDate) : NaN;
+      assignedAt = Number.isFinite(startParsed) ? new Date(startParsed).toISOString() : fallbackNow;
+    } else if (approvedMap[prevKey] && Number.isFinite(Date.parse(approvedMap[prevKey]))) {
+      assignedAt = new Date(Date.parse(approvedMap[prevKey])).toISOString();
+    } else if (completedSet.has(num - 1) || completedSet.has(num)) {
+      const priorStart = schedule[num - 1]?.assignedAt;
+      if (priorStart && Number.isFinite(Date.parse(priorStart))) {
+        assignedAt = new Date(
+          Date.parse(priorStart) + TASK_DEADLINE_DAYS[num - 1] * DAY_MS
+        ).toISOString();
+      } else {
+        assignedAt = fallbackNow;
+      }
+    }
+    let dueAt = null;
+    if (dueMap[key] && Number.isFinite(Date.parse(dueMap[key]))) {
+      dueAt = new Date(Date.parse(dueMap[key])).toISOString();
+    } else if (assignedAt) {
+      dueAt = computeTaskDueDateIso(num, assignedAt);
+    }
+    schedule[num] = {
+      taskNumber: num,
+      durationDays,
+      assignedAt,
+      dueAt
+    };
+  }
+  return schedule;
+}
+function isCareerKitUnlockedFromRecords(params) {
+  const completedSet = new Set(
+    (params.internship?.completedTasks || []).map((n) => Number(n)).filter((n) => n >= 1 && n <= 5)
+  );
+  let task5SubmittedOnly = false;
+  for (const sub of params.submissions || []) {
+    const num = Number(sub.taskNumber);
+    const st = String(sub.status || "").toLowerCase();
+    if (st === "approved" || st === "passed") {
+      if (num >= 1 && num <= 5) completedSet.add(num);
+    } else if (num === 5 && (st === "submitted" || st === "pending" || st === "under_review" || st === "pending_review")) {
+      task5SubmittedOnly = true;
+    }
+  }
+  const task5Approved = completedSet.has(5) && (completedSet.size >= 5 || Number(params.internship?.progress || 0) >= 100);
+  const explicitServerUnlock = Boolean(
+    params.user?.careerKitUnlocked === true || params.internship?.careerKitUnlocked === true
+  );
+  const unlocked = explicitServerUnlock || task5Approved;
+  const completedCount = unlocked ? 5 : Math.min(5, completedSet.size);
+  if (unlocked) {
+    return {
+      unlocked: true,
+      completedCount,
+      task5Approved: true,
+      task5SubmittedOnly: false,
+      reason: "All 5 internship tasks are verified and completed."
+    };
+  }
+  if (task5SubmittedOnly) {
+    return {
+      unlocked: false,
+      completedCount: Math.min(4, completedSet.size),
+      task5Approved: false,
+      task5SubmittedOnly: true,
+      reason: "Task 5 has been submitted and is awaiting verification. Complete all 5 internship tasks to unlock your Career Kit."
+    };
+  }
+  return {
+    unlocked: false,
+    completedCount,
+    task5Approved: false,
+    task5SubmittedOnly: false,
+    reason: "Complete all 5 internship tasks to unlock your Career Kit."
+  };
+}
+function isCareerKitProduct(product) {
+  if (!product) return false;
+  if (product.catalogScope === "store") return false;
+  if (product.catalogScope === "career_kit") return true;
+  const haystack = `${product.id || ""} ${product.slug || ""} ${product.name || ""} ${product.category || ""}`.toLowerCase();
+  return haystack.includes("career kit") || haystack.includes("career-kit") || haystack.includes("career_kit") || haystack.includes("career_package") || haystack.includes("certificate package");
+}
+
+// src/utils/emailTemplates.ts
+var VIRINTERN_EMAIL_CONFIG = {
+  senderDisplayName: "VirIntern",
+  recommendedCustomFromAddress: "noreply@virintern.com",
+  supportEmail: "VirIntern.in@gmail.com",
+  websiteUrl: "https://virintern.vercel.app",
+  logoUrl: "https://virintern.vercel.app/favicon.png",
+  brandPrimaryColor: "#0A66C2",
+  brandLightBg: "#F0F7FF"
+};
+function escapeEmailHtml(input) {
+  return String(input ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function sanitizeHttpsUrl(rawUrl) {
+  const trimmed = String(rawUrl || "").trim();
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (trimmed === "%LINK%") return "%LINK%";
+  return VIRINTERN_EMAIL_CONFIG.websiteUrl;
+}
+function wrapVirInternLayout(params) {
+  const safePreheader = escapeEmailHtml(params.preheader);
+  const safeHeading = escapeEmailHtml(params.heading);
+  const safeCtaUrl = params.ctaUrl ? sanitizeHttpsUrl(params.ctaUrl) : "";
+  const safeCtaLabel = params.ctaLabel ? escapeEmailHtml(params.ctaLabel) : "";
+  const logoUrl = VIRINTERN_EMAIL_CONFIG.logoUrl;
+  const supportEmail = VIRINTERN_EMAIL_CONFIG.supportEmail;
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${safeHeading}</title>
+</head>
+<body style="margin:0;padding:0;background-color:#F1F5F9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;color:#0F172A;">
+  <span style="display:none;max-height:0;overflow:hidden;opacity:0;">${safePreheader}</span>
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#F1F5F9;padding:32px 16px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:580px;background-color:#FFFFFF;border:1px solid #E2E8F0;border-radius:16px;overflow:hidden;">
+          <tr>
+            <td style="background-color:#0A66C2;padding:24px 32px;text-align:left;">
+              <table role="presentation" cellspacing="0" cellpadding="0">
+                <tr>
+                  <td style="vertical-align:middle;padding-right:12px;">
+                    <img src="${logoUrl}" alt="VirIntern" width="36" height="36" style="display:block;border-radius:8px;background-color:#FFFFFF;padding:2px;" />
+                  </td>
+                  <td style="vertical-align:middle;">
+                    <span style="font-size:20px;font-weight:700;color:#FFFFFF;letter-spacing:-0.02em;">VirIntern</span>
+                    <div style="font-size:12px;color:#DBEAFE;margin-top:2px;">Virtual Internships &amp; Verified Skills</div>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:32px;">
+              <h1 style="margin:0 0 16px;font-size:22px;line-height:1.3;font-weight:700;color:#0F172A;">${safeHeading}</h1>
+              <div style="font-size:15px;line-height:1.65;color:#334155;">
+                ${params.bodyHtml}
+              </div>
+              ${safeCtaUrl && safeCtaLabel ? `<div style="margin:28px 0;">
+                      <a href="${safeCtaUrl}" style="display:inline-block;background-color:#0A66C2;color:#FFFFFF;text-decoration:none;font-size:15px;font-weight:600;padding:13px 28px;border-radius:10px;">
+                        ${safeCtaLabel}
+                      </a>
+                    </div>
+                    <p style="margin:0 0 16px;font-size:13px;line-height:1.5;color:#64748B;">
+                      If the button does not work, copy and paste this link into your browser:<br />
+                      <a href="${safeCtaUrl}" style="color:#0A66C2;word-break:break-all;">${escapeEmailHtml(safeCtaUrl)}</a>
+                    </p>` : ""}
+              ${params.footnoteHtml ? `<div style="margin-top:24px;padding-top:16px;border-top:1px solid #E2E8F0;font-size:13px;line-height:1.55;color:#64748B;">${params.footnoteHtml}</div>` : ""}
+            </td>
+          </tr>
+          <tr>
+            <td style="background-color:#F8FAFC;border-top:1px solid #E2E8F0;padding:20px 32px;font-size:12px;line-height:1.6;color:#64748B;">
+              <p style="margin:0 0 6px;">Need help? Contact us at <a href="mailto:${supportEmail}" style="color:#0A66C2;text-decoration:none;font-weight:600;">${supportEmail}</a></p>
+              <p style="margin:0;">&copy; ${(/* @__PURE__ */ new Date()).getFullYear()} VirIntern &middot; <a href="${VIRINTERN_EMAIL_CONFIG.websiteUrl}" style="color:#64748B;text-decoration:none;">virintern.vercel.app</a></p>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+}
+function buildVerificationEmailTemplate(params) {
+  const rawName = params.recipientName?.trim() || "there";
+  const emailLabel = params.recipientEmail ? escapeEmailHtml(params.recipientEmail) : "your email address";
+  const link = sanitizeHttpsUrl(params.verificationLink);
+  const subject = "Welcome to VirIntern \u2014 Verify your email address";
+  const html = wrapVirInternLayout({
+    preheader: "Confirm your email address to activate your VirIntern account and start your internship.",
+    heading: `Welcome to VirIntern, ${rawName}!`,
+    bodyHtml: `
+      <p style="margin:0 0 14px;">Thank you for creating your account on <strong>VirIntern</strong>. You are one quick step away from accessing your personalized internship dashboard, milestone projects, and verified credentials.</p>
+      <p style="margin:0 0 14px;">Please verify <strong>${emailLabel}</strong> using the button below to activate your account:</p>
+      <ul style="margin:0 0 8px;padding-left:20px;color:#334155;">
+        <li style="margin-bottom:6px;">Click <strong>Verify Email Address</strong> below.</li>
+        <li style="margin-bottom:6px;">Return to VirIntern and sign in to access your dashboard.</li>
+        <li>Your account stays protected until your email address is confirmed.</li>
+      </ul>
+    `,
+    ctaLabel: "Verify Email Address",
+    ctaUrl: link,
+    footnoteHtml: "If you did not create a VirIntern account, you can safely ignore this email\u2014no account will be activated without verification."
+  });
+  const text = [
+    `Welcome to VirIntern, ${params.recipientName?.trim() || "there"}!`,
+    "",
+    "Thank you for registering with VirIntern.",
+    `Please verify your email address (${params.recipientEmail || "your email"}) to activate your account and access your dashboard:`,
+    link,
+    "",
+    "If you did not sign up for VirIntern, you can safely ignore this email.",
+    "",
+    `Support: ${VIRINTERN_EMAIL_CONFIG.supportEmail}`,
+    VIRINTERN_EMAIL_CONFIG.websiteUrl
+  ].join("\n");
+  return {
+    senderName: VIRINTERN_EMAIL_CONFIG.senderDisplayName,
+    replyTo: VIRINTERN_EMAIL_CONFIG.supportEmail,
+    subject,
+    html,
+    text
+  };
+}
+function buildCareerKitUnlockedEmailTemplate(params) {
+  const displayName = escapeEmailHtml(params.recipientName?.trim() || "Intern");
+  const domain = escapeEmailHtml(params.domainName?.trim() || "your internship");
+  const price = Number(params.priceInr || 99);
+  const url = sanitizeHttpsUrl(params.dashboardUrl || `${VIRINTERN_EMAIL_CONFIG.websiteUrl}/?tab=career`);
+  const subject = "Congratulations! Your VirIntern Career Kit (\u20B999) is Unlocked";
+  const html = wrapVirInternLayout({
+    preheader: "You completed all 5 verified tasks! Your \u20B999 Career Kit is now unlocked.",
+    heading: "Congratulations! Your Career Kit is Unlocked!",
+    bodyHtml: `
+      <p style="margin:0 0 14px;">Hi ${displayName}, amazing work! You have successfully completed and passed verification for all 5 milestone tasks in <strong>${domain}</strong>.</p>
+      <p style="margin:0 0 14px;">Your exclusive <strong>VirIntern Career Kit</strong> is now unlocked at just <strong>\u20B9${price}</strong>:</p>
+      <ul style="margin:0 0 8px;padding-left:20px;color:#334155;">
+        <li style="margin-bottom:6px;">Official Completion &amp; Appreciation Certificates with QR verification</li>
+        <li style="margin-bottom:6px;">Curated Interview Preparation Bank &amp; Career Resources</li>
+        <li>Priority visibility across verified partner recruiters</li>
+      </ul>
+    `,
+    ctaLabel: `View Career Kit \u2014 \u20B9${price}`,
+    ctaUrl: url,
+    footnoteHtml: "You can access your unlocked Career Kit offer anytime from your VirIntern Student Dashboard."
+  });
+  const text = [
+    `Congratulations ${params.recipientName?.trim() || "Intern"}!`,
+    "",
+    `You completed all 5 verified tasks in ${params.domainName || "your internship"}.`,
+    `Your VirIntern Career Kit (\u20B9${price}) is now unlocked!`,
+    `Open your dashboard to view benefits and complete checkout: ${url}`,
+    "",
+    `Support: ${VIRINTERN_EMAIL_CONFIG.supportEmail}`
+  ].join("\n");
+  return {
+    senderName: VIRINTERN_EMAIL_CONFIG.senderDisplayName,
+    replyTo: VIRINTERN_EMAIL_CONFIG.supportEmail,
+    subject,
+    html,
+    text
+  };
+}
+
 // src/utils/storeAssetSecurity.ts
 import path from "path";
 
@@ -7542,6 +7827,20 @@ app.post("/api/submissions", requireAuth, (req, res) => {
     })();
     const isResubmitting = Boolean(existing && (!sanitizedIncoming.status || sanitizedIncoming.status === "submitted" || sanitizedIncoming.status === "pending_review"));
     const nextAttempt = existing ? Math.max(Number(sanitizedIncoming.attemptNumber || 1), Number(existing.attemptNumber || 0) + 1) : Number(sanitizedIncoming.attemptNumber || 1);
+    const serverNowIso = (/* @__PURE__ */ new Date()).toISOString();
+    const resolvedTaskNum = Number(sanitizedIncoming.taskNumber || existing?.taskNumber || 1);
+    const matchingInt = internshipsStore.get(`${targetUserId}_${sanitizedIncoming.domainId || "default"}`) || internshipsStore.get(targetUserId);
+    const taskSchedule = buildServerTaskSchedule({
+      internshipStartDate: matchingInt?.startDate,
+      completedTasks: matchingInt?.completedTasks,
+      taskAssignedAt: matchingInt?.taskAssignedAt,
+      taskDueAt: matchingInt?.taskDueAt,
+      taskApprovedAt: matchingInt?.taskApprovedAt,
+      nowIso: serverNowIso
+    });
+    const dueEntry = taskSchedule[Math.min(5, Math.max(1, resolvedTaskNum))];
+    const deadlineAt = dueEntry?.dueAt || void 0;
+    const wasLateSubmission = Boolean(deadlineAt && Date.parse(serverNowIso) > Date.parse(deadlineAt));
     const subItem = {
       ...existing || {},
       ...sanitizedIncoming,
@@ -7550,11 +7849,13 @@ app.post("/api/submissions", requireAuth, (req, res) => {
       submissionId,
       userName: resolvedName,
       userEmail: resolvedEmail,
-      taskNumber: Number(sanitizedIncoming.taskNumber || existing?.taskNumber || 1),
+      taskNumber: resolvedTaskNum,
       attemptNumber: nextAttempt,
       status: isAdminCaller ? isResubmitting ? sanitizedIncoming.status || "submitted" : sanitizedIncoming.status || existing?.status || "submitted" : sanitizedIncoming.status === "draft" ? "draft" : "submitted",
-      submittedAt: sanitizedIncoming.submittedAt || existing?.submittedAt || (/* @__PURE__ */ new Date()).toISOString(),
-      updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+      submittedAt: isAdminCaller ? sanitizedIncoming.submittedAt || existing?.submittedAt || serverNowIso : serverNowIso,
+      deadlineAt: deadlineAt || existing?.deadlineAt,
+      wasLateSubmission: isAdminCaller ? existing?.wasLateSubmission ?? wasLateSubmission : wasLateSubmission,
+      updatedAt: serverNowIso,
       isManuallyVerified: isAdminCaller ? isResubmitting ? false : existing?.isManuallyVerified ?? (typeof sanitizedIncoming.isManuallyVerified === "boolean" ? sanitizedIncoming.isManuallyVerified : false) : false
     };
     submissionsStore.set(submissionId, subItem);
@@ -7767,10 +8068,69 @@ app.post("/api/admin/verify-submission", requireAdmin, (req, res) => {
         updatedAt: (/* @__PURE__ */ new Date()).toISOString()
       };
     }
+    const evalNowIso = (/* @__PURE__ */ new Date()).toISOString();
     userInt = reconcileInternshipWithSubmissions({
       ...userInt,
-      updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+      updatedAt: evalNowIso
     });
+    const nextTaskAssignedAt = {
+      ...userInt.taskAssignedAt || {}
+    };
+    const nextTaskDueAt = {
+      ...userInt.taskDueAt || {}
+    };
+    const nextTaskApprovedAt = {
+      ...userInt.taskApprovedAt || {}
+    };
+    if (!nextTaskAssignedAt["1"]) {
+      nextTaskAssignedAt["1"] = userInt.startDate || evalNowIso;
+    }
+    if (!nextTaskDueAt["1"]) {
+      nextTaskDueAt["1"] = computeTaskDueDateIso(1, nextTaskAssignedAt["1"]);
+    }
+    const evaluatedTaskNum = Number(sub.taskNumber || 1);
+    if (status === "approved" && evaluatedTaskNum >= 1 && evaluatedTaskNum <= 5) {
+      nextTaskApprovedAt[String(evaluatedTaskNum)] = evalNowIso;
+      if (evaluatedTaskNum < 5) {
+        const nextNum = evaluatedTaskNum + 1;
+        const nextKey = String(nextNum);
+        if (!nextTaskAssignedAt[nextKey]) {
+          nextTaskAssignedAt[nextKey] = evalNowIso;
+        }
+        if (!nextTaskDueAt[nextKey]) {
+          nextTaskDueAt[nextKey] = computeTaskDueDateIso(nextNum, nextTaskAssignedAt[nextKey]);
+        }
+      }
+    }
+    userInt.taskAssignedAt = nextTaskAssignedAt;
+    userInt.taskDueAt = nextTaskDueAt;
+    userInt.taskApprovedAt = nextTaskApprovedAt;
+    const userAllSubs = Array.from(submissionsStore.values()).filter((s) => s.userId === sub.userId);
+    const unlockCheck = isCareerKitUnlockedFromRecords({
+      internship: userInt,
+      submissions: userAllSubs,
+      user: usersStore.get(sub.userId)
+    });
+    if (unlockCheck.unlocked) {
+      userInt.careerKitUnlocked = true;
+      userInt.careerKitUnlockedAt = userInt.careerKitUnlockedAt || evalNowIso;
+      const uRec = usersStore.get(sub.userId);
+      if (uRec && !uRec.careerKitUnlocked) {
+        uRec.careerKitUnlocked = true;
+        uRec.careerKitUnlockedAt = evalNowIso;
+        uRec.updatedAt = evalNowIso;
+        usersStore.set(sub.userId, uRec);
+        saveJsonFile("users.json", Object.fromEntries(usersStore));
+        broadcastEvent("user_updated", uRec);
+        if (defaultVeieFirestoreAdapter.isConfigured()) {
+          void defaultVeieFirestoreAdapter.saveDocument("users", sub.userId, {
+            ...uRec,
+            careerKitUnlocked: true,
+            careerKitUnlockedAt: evalNowIso
+          });
+        }
+      }
+    }
     internshipsStore.set(intKey, userInt);
     internshipsStore.set(sub.userId, userInt);
     saveJsonFile("internships.json", Object.fromEntries(internshipsStore));
@@ -11124,6 +11484,36 @@ app.post("/api/razorpay/create-order", paymentRateLimiter, async (req, res) => {
     const effectiveName = String(
       userName || authUser.displayName || requestedEmail.split("@")[0] || "VirIntern Student"
     ).trim().slice(0, 100);
+    const isAdminBuyer = await isServerAuthorizedAdminForRequest(req, authUser);
+    if (!isAdminBuyer && isCareerKitProduct(product)) {
+      const userRecord = usersStore.get(effectiveUid);
+      let latestInt = internshipsStore.get(effectiveUid) || Array.from(internshipsStore.values()).find((i) => i.userId === effectiveUid) || null;
+      let userSubs = Array.from(submissionsStore.values()).filter((s) => s.userId === effectiveUid);
+      if (defaultVeieFirestoreAdapter.isConfigured()) {
+        const remoteUser = await defaultVeieFirestoreAdapter.getDocument("users", effectiveUid);
+        if (remoteUser?.careerKitUnlocked === true) {
+          if (userRecord) userRecord.careerKitUnlocked = true;
+        }
+        const remoteInt = await defaultVeieFirestoreAdapter.getDocument("internships", effectiveUid);
+        if (remoteInt) {
+          latestInt = remoteInt;
+        }
+      }
+      const unlockState = isCareerKitUnlockedFromRecords({
+        internship: latestInt,
+        submissions: userSubs,
+        user: userRecord
+      });
+      if (!unlockState.unlocked) {
+        return res.status(403).json({
+          error: "Complete all 5 internship tasks to unlock your Career Kit.",
+          code: "CAREER_KIT_LOCKED",
+          completedCount: unlockState.completedCount,
+          task5SubmittedOnly: unlockState.task5SubmittedOnly,
+          requiredTask: 5
+        });
+      }
+    }
     const existingActivePurchase = Array.from(purchasesStore.values()).find(
       (p) => p.productId === product.id && p.status === "successful" && p.accessStatus === "granted" && (p.userId === effectiveUid || p.userEmail.trim().toLowerCase() === requestedEmail)
     );
@@ -11875,6 +12265,120 @@ app.post("/api/admin/purchases/grant-direct", async (req, res) => {
     return res.json({ success: true, purchase: sanitizePurchaseForClient(purchase, true) });
   } catch (err) {
     return res.status(500).json({ error: err.message });
+  }
+});
+app.get("/api/server-time", (_req, res) => {
+  const now = /* @__PURE__ */ new Date();
+  return res.json({
+    serverTimeIso: now.toISOString(),
+    serverTimeMs: now.getTime()
+  });
+});
+app.get("/api/email-templates/verification", requireAdmin, (_req, res) => {
+  const template = buildVerificationEmailTemplate({
+    recipientName: "{{DISPLAY_NAME}}",
+    recipientEmail: "{{EMAIL}}",
+    verificationLink: "%LINK%"
+  });
+  const careerKitTemplate = buildCareerKitUnlockedEmailTemplate({
+    recipientName: "{{DISPLAY_NAME}}",
+    domainName: "{{DOMAIN_NAME}}",
+    priceInr: 99
+  });
+  return res.json({
+    config: VIRINTERN_EMAIL_CONFIG,
+    verificationTemplate: template,
+    careerKitUnlockedTemplate: careerKitTemplate,
+    note: 'Configure Sender Name as "VirIntern" in Firebase Console -> Authentication -> Templates. Changing the sender email address itself (e.g., noreply@virintern.com) requires custom SMTP in Firebase Console.'
+  });
+});
+app.get("/api/career-kit/status", requireAuth, async (req, res) => {
+  try {
+    const authUser = req.authUser;
+    const uid = authUser.uid;
+    const now = /* @__PURE__ */ new Date();
+    const nowIso = now.toISOString();
+    let userRec = usersStore.get(uid);
+    let userInt = internshipsStore.get(uid) || Array.from(internshipsStore.values()).find((i) => i.userId === uid) || null;
+    const userSubs = Array.from(submissionsStore.values()).filter((s) => s.userId === uid);
+    if (defaultVeieFirestoreAdapter.isConfigured()) {
+      const [remoteUser, remoteInt] = await Promise.all([
+        defaultVeieFirestoreAdapter.getDocument("users", uid),
+        defaultVeieFirestoreAdapter.getDocument("internships", uid)
+      ]);
+      if (remoteUser) userRec = { ...userRec || {}, ...remoteUser };
+      if (remoteInt) userInt = { ...userInt || {}, ...remoteInt };
+    }
+    const unlock = isCareerKitUnlockedFromRecords({
+      internship: userInt,
+      submissions: userSubs,
+      user: userRec
+    });
+    const approvedAtMap = { ...userInt?.taskApprovedAt || {} };
+    for (const s of userSubs) {
+      const st = String(s.status || "").toLowerCase();
+      if ((st === "approved" || st === "passed") && s.reviewedAt && !approvedAtMap[String(s.taskNumber)]) {
+        approvedAtMap[String(s.taskNumber)] = s.reviewedAt;
+      }
+    }
+    const taskSchedule = buildServerTaskSchedule({
+      internshipStartDate: userInt?.startDate,
+      completedTasks: userInt?.completedTasks,
+      taskAssignedAt: userInt?.taskAssignedAt,
+      taskDueAt: userInt?.taskDueAt,
+      taskApprovedAt: approvedAtMap,
+      nowIso
+    });
+    return res.json({
+      serverTimeIso: nowIso,
+      serverTimeMs: now.getTime(),
+      unlocked: unlock.unlocked,
+      completedCount: unlock.completedCount,
+      task5Approved: unlock.task5Approved,
+      task5SubmittedOnly: unlock.task5SubmittedOnly,
+      reason: unlock.reason,
+      popupSeen: Boolean(userRec?.careerKitPopupSeen),
+      popupSeenAt: userRec?.careerKitPopupSeenAt || null,
+      taskSchedule
+    });
+  } catch (err) {
+    return res.status(500).json({
+      error: isProduction ? "Unable to load Career Kit status." : err?.message || "Status error."
+    });
+  }
+});
+app.post("/api/career-kit/popup-seen", requireAuth, async (req, res) => {
+  try {
+    const authUser = req.authUser;
+    const uid = authUser.uid;
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    const existing = usersStore.get(uid) || {
+      uid,
+      name: authUser.displayName || authUser.email.split("@")[0] || "Student",
+      email: authUser.email,
+      role: "student",
+      internshipStatus: "active",
+      progress: 0,
+      createdAt: nowIso,
+      updatedAt: nowIso
+    };
+    existing.careerKitPopupSeen = true;
+    existing.careerKitPopupSeenAt = nowIso;
+    existing.updatedAt = nowIso;
+    usersStore.set(uid, existing);
+    saveJsonFile("users.json", Object.fromEntries(usersStore));
+    if (defaultVeieFirestoreAdapter.isConfigured()) {
+      void defaultVeieFirestoreAdapter.saveDocument("users", uid, {
+        ...existing,
+        careerKitPopupSeen: true,
+        careerKitPopupSeenAt: nowIso
+      });
+    }
+    return res.json({ success: true, careerKitPopupSeen: true, careerKitPopupSeenAt: nowIso });
+  } catch (err) {
+    return res.status(500).json({
+      error: isProduction ? "Unable to update popup status." : err?.message || "Update error."
+    });
   }
 });
 var veieInstance = createVeieRouter({

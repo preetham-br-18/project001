@@ -16,12 +16,18 @@ import {
 } from 'lucide-react';
 import {
   CouponValidationResult,
+  InternshipRecord,
   OfferCoupon,
   PaidProduct,
   PurchaseRecord,
+  TaskSubmission,
 } from '../types';
 import { useAuth } from '../contexts/AuthContext';
 import { dataService } from '../services/dataService';
+import {
+  isCareerKitProduct,
+  isCareerKitUnlockedFromRecords,
+} from '../utils/taskDeadlines';
 import {
   formatCurrency,
   getOfferStatus,
@@ -55,6 +61,8 @@ export const StudentMonetizationSection: React.FC = () => {
   const [products, setProducts] = useState<PaidProduct[]>([]);
   const [offers, setOffers] = useState<OfferCoupon[]>([]);
   const [purchases, setPurchases] = useState<PurchaseRecord[]>([]);
+  const [internship, setInternship] = useState<InternshipRecord | null>(null);
+  const [submissions, setSubmissions] = useState<TaskSubmission[]>([]);
   const [razorpayStatus, setRazorpayStatus] = useState<{
     configured: boolean;
     env: 'TEST' | 'LIVE';
@@ -163,16 +171,32 @@ export const StudentMonetizationSection: React.FC = () => {
       .catch(() => {});
 
     let unsubPurchases: (() => void) | null = null;
+    let unsubInt: (() => void) | null = null;
+    let unsubSubs: (() => void) | null = null;
     if (user?.uid) {
       unsubPurchases = dataService.subscribePurchases(setPurchases, 'own', user.uid);
+      unsubInt = dataService.subscribeInternship(user.uid, setInternship);
+      unsubSubs = dataService.subscribeSubmissions(user.uid, setSubmissions);
     }
 
     return () => {
       unsubProd();
       unsubOffers();
       if (unsubPurchases) unsubPurchases();
+      if (unsubInt) unsubInt();
+      if (unsubSubs) unsubSubs();
     };
   }, [user?.uid]);
+
+  const careerKitUnlock = useMemo(
+    () =>
+      isCareerKitUnlockedFromRecords({
+        internship,
+        submissions,
+        user,
+      }),
+    [internship, submissions, user]
+  );
 
   const activeProducts = useMemo(
     () => products.filter((p) => isProductAvailableForPurchase(p) && !isStoreProduct(p)),
@@ -315,6 +339,13 @@ export const StudentMonetizationSection: React.FC = () => {
 
   const handlePurchase = async (product: PaidProduct) => {
     if (!user) return;
+    if (isCareerKitProduct(product) && !careerKitUnlock.unlocked && user.role !== 'admin') {
+      setStatusNotice({
+        type: 'info',
+        text: 'Complete all 5 internship tasks to unlock your Career Kit.',
+      });
+      return;
+    }
     setCheckingOutId(product.id);
     setStatusNotice(null);
     setPaymentResult(null);
@@ -600,6 +631,37 @@ export const StudentMonetizationSection: React.FC = () => {
                     ) : pStatus.state === 'revoked' ? (
                       <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 font-semibold">
                         Access Revoked: {pStatus.record?.revokedReason || 'Contact administrator'}
+                      </div>
+                    ) : isCareerKitProduct(product) && !careerKitUnlock.unlocked && user?.role !== 'admin' ? (
+                      <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-900">
+                            <Lock className="w-4 h-4 text-slate-600" />
+                            Career Kit Locked
+                          </span>
+                          <span className="text-xs font-semibold text-slate-600 tabular-nums">
+                            {careerKitUnlock.completedCount} / 5 tasks completed
+                          </span>
+                        </div>
+                        <div className="h-2 rounded-full bg-slate-200 overflow-hidden">
+                          <div
+                            className="h-full rounded-full bg-[#0A66C2] transition-all duration-300"
+                            style={{ width: `${Math.min(100, (careerKitUnlock.completedCount / 5) * 100)}%` }}
+                          />
+                        </div>
+                        <p className="text-xs text-slate-600 leading-relaxed">
+                          {careerKitUnlock.task5SubmittedOnly
+                            ? 'Task 5 is awaiting verification. Complete all 5 internship tasks to unlock your Career Kit.'
+                            : 'Complete all 5 internship tasks to unlock your Career Kit.'}
+                        </p>
+                        <button
+                          type="button"
+                          disabled
+                          className="w-full min-h-[42px] px-4 py-2 rounded-xl bg-slate-200 text-slate-500 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-not-allowed"
+                        >
+                          <Lock className="w-3.5 h-3.5" />
+                          Locked until Task 5 is verified
+                        </button>
                       </div>
                     ) : (
                       <>

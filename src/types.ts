@@ -18,6 +18,10 @@ export interface UserProfile {
   agreementVersion?: string;
   hasPaidPackage?: boolean;
   paidPackageAt?: string;
+  careerKitUnlocked?: boolean;
+  careerKitUnlockedAt?: string;
+  careerKitPopupSeen?: boolean;
+  careerKitPopupSeenAt?: string;
   isSuspended?: boolean;
   // Student talent profile fields
   skills?: string[];
@@ -276,6 +280,8 @@ export interface TaskSubmission {
   adminFeedback?: string;
   decisionReason?: string;
   submittedAt: string;
+  deadlineAt?: string;
+  wasLateSubmission?: boolean;
   updatedAt?: string;
   reviewedAt?: string;
   reviewedBy?: string;
@@ -392,6 +398,11 @@ export interface InternshipRecord {
   capstoneApproved?: boolean;
   capstoneId?: string;
   certificateEligible?: boolean;
+  taskAssignedAt?: Record<string, string>;
+  taskDueAt?: Record<string, string>;
+  taskApprovedAt?: Record<string, string>;
+  careerKitUnlocked?: boolean;
+  careerKitUnlockedAt?: string;
   createdAt: string;
   updatedAt: string;
 }

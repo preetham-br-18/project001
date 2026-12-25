@@ -25,6 +25,17 @@ import {
 } from './src/utils/urlValidation.ts';
 import { defaultVeieFirestoreAdapter } from './src/veie/firestoreAdapter.ts';
 import {
+  buildServerTaskSchedule,
+  computeTaskDueDateIso,
+  isCareerKitProduct,
+  isCareerKitUnlockedFromRecords,
+} from './src/utils/taskDeadlines.ts';
+import {
+  VIRINTERN_EMAIL_CONFIG,
+  buildCareerKitUnlockedEmailTemplate,
+  buildVerificationEmailTemplate,
+} from './src/utils/emailTemplates.ts';
+import {
   type StoreAssetKind,
   type StoreAssetMeta,
   canUserAccessPurchaseDeliverable,
@@ -266,6 +277,8 @@ interface SubmissionStoreItem {
   domainName?: string;
   taskNumber?: number;
   submittedAt: string;
+  deadlineAt?: string;
+  wasLateSubmission?: boolean;
   submissionType: string;
   content: string;
   githubUrl?: string;
@@ -3026,6 +3039,24 @@ app.post('/api/submissions', requireAuth, (req, res) => {
     const nextAttempt = existing
       ? Math.max(Number(sanitizedIncoming.attemptNumber || 1), Number(existing.attemptNumber || 0) + 1)
       : Number(sanitizedIncoming.attemptNumber || 1);
+    const serverNowIso = new Date().toISOString();
+    const resolvedTaskNum = Number(sanitizedIncoming.taskNumber || existing?.taskNumber || 1);
+    const matchingInt =
+      internshipsStore.get(`${targetUserId}_${sanitizedIncoming.domainId || 'default'}`) ||
+      internshipsStore.get(targetUserId);
+    const taskSchedule = buildServerTaskSchedule({
+      internshipStartDate: matchingInt?.startDate,
+      completedTasks: matchingInt?.completedTasks,
+      taskAssignedAt: (matchingInt as any)?.taskAssignedAt,
+      taskDueAt: (matchingInt as any)?.taskDueAt,
+      taskApprovedAt: (matchingInt as any)?.taskApprovedAt,
+      nowIso: serverNowIso,
+    });
+    const dueEntry = taskSchedule[Math.min(5, Math.max(1, resolvedTaskNum)) as 1 | 2 | 3 | 4 | 5];
+    const deadlineAt = dueEntry?.dueAt || undefined;
+    const wasLateSubmission =
+      Boolean(deadlineAt && Date.parse(serverNowIso) > Date.parse(deadlineAt));
+
     const subItem: any = {
       ...(existing || {}),
       ...sanitizedIncoming,
@@ -3034,13 +3065,15 @@ app.post('/api/submissions', requireAuth, (req, res) => {
       submissionId,
       userName: resolvedName,
       userEmail: resolvedEmail,
-      taskNumber: Number(sanitizedIncoming.taskNumber || existing?.taskNumber || 1),
+      taskNumber: resolvedTaskNum,
       attemptNumber: nextAttempt,
       status: isAdminCaller
         ? (isResubmitting ? (sanitizedIncoming.status || 'submitted') : (sanitizedIncoming.status || existing?.status || 'submitted'))
         : (sanitizedIncoming.status === 'draft' ? 'draft' : 'submitted'),
-      submittedAt: sanitizedIncoming.submittedAt || existing?.submittedAt || new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
+      submittedAt: isAdminCaller ? (sanitizedIncoming.submittedAt || existing?.submittedAt || serverNowIso) : serverNowIso,
+      deadlineAt: deadlineAt || existing?.deadlineAt,
+      wasLateSubmission: isAdminCaller ? (existing?.wasLateSubmission ?? wasLateSubmission) : wasLateSubmission,
+      updatedAt: serverNowIso,
       isManuallyVerified: isAdminCaller
         ? (isResubmitting ? false : (existing?.isManuallyVerified ?? (typeof sanitizedIncoming.isManuallyVerified === 'boolean' ? sanitizedIncoming.isManuallyVerified : false)))
         : false,
@@ -3282,10 +3315,76 @@ app.post('/api/admin/verify-submission', requireAdmin, (req, res) => {
         updatedAt: new Date().toISOString()
       };
     }
+    const evalNowIso = new Date().toISOString();
     userInt = reconcileInternshipWithSubmissions({
       ...userInt,
-      updatedAt: new Date().toISOString()
+      updatedAt: evalNowIso
     });
+
+    // Server-controlled per-task assignment timestamps & deadlines (Task 1: 2d, Tasks 2-5: 7d)
+    const nextTaskAssignedAt: Record<string, string> = {
+      ...((userInt as any).taskAssignedAt || {}),
+    };
+    const nextTaskDueAt: Record<string, string> = {
+      ...((userInt as any).taskDueAt || {}),
+    };
+    const nextTaskApprovedAt: Record<string, string> = {
+      ...((userInt as any).taskApprovedAt || {}),
+    };
+    if (!nextTaskAssignedAt['1']) {
+      nextTaskAssignedAt['1'] = userInt.startDate || evalNowIso;
+    }
+    if (!nextTaskDueAt['1']) {
+      nextTaskDueAt['1'] = computeTaskDueDateIso(1, nextTaskAssignedAt['1']);
+    }
+
+    const evaluatedTaskNum = Number(sub.taskNumber || 1);
+    if (status === 'approved' && evaluatedTaskNum >= 1 && evaluatedTaskNum <= 5) {
+      nextTaskApprovedAt[String(evaluatedTaskNum)] = evalNowIso;
+      if (evaluatedTaskNum < 5) {
+        const nextNum = evaluatedTaskNum + 1;
+        const nextKey = String(nextNum);
+        if (!nextTaskAssignedAt[nextKey]) {
+          nextTaskAssignedAt[nextKey] = evalNowIso;
+        }
+        if (!nextTaskDueAt[nextKey]) {
+          nextTaskDueAt[nextKey] = computeTaskDueDateIso(nextNum, nextTaskAssignedAt[nextKey]);
+        }
+      }
+    }
+
+    (userInt as any).taskAssignedAt = nextTaskAssignedAt;
+    (userInt as any).taskDueAt = nextTaskDueAt;
+    (userInt as any).taskApprovedAt = nextTaskApprovedAt;
+
+    // Unlock Career Kit STRICTLY after Task 5 is verified/approved
+    const userAllSubs = Array.from(submissionsStore.values()).filter((s) => s.userId === sub.userId);
+    const unlockCheck = isCareerKitUnlockedFromRecords({
+      internship: userInt,
+      submissions: userAllSubs,
+      user: usersStore.get(sub.userId),
+    });
+    if (unlockCheck.unlocked) {
+      (userInt as any).careerKitUnlocked = true;
+      (userInt as any).careerKitUnlockedAt = (userInt as any).careerKitUnlockedAt || evalNowIso;
+      const uRec = usersStore.get(sub.userId) as any;
+      if (uRec && !uRec.careerKitUnlocked) {
+        uRec.careerKitUnlocked = true;
+        uRec.careerKitUnlockedAt = evalNowIso;
+        uRec.updatedAt = evalNowIso;
+        usersStore.set(sub.userId, uRec);
+        saveJsonFile('users.json', Object.fromEntries(usersStore));
+        broadcastEvent('user_updated', uRec);
+        if (defaultVeieFirestoreAdapter.isConfigured()) {
+          void defaultVeieFirestoreAdapter.saveDocument('users', sub.userId, {
+            ...uRec,
+            careerKitUnlocked: true,
+            careerKitUnlockedAt: evalNowIso,
+          });
+        }
+      }
+    }
+
     internshipsStore.set(intKey, userInt);
     internshipsStore.set(sub.userId, userInt);
     saveJsonFile('internships.json', Object.fromEntries(internshipsStore));
@@ -7195,6 +7294,45 @@ app.post('/api/razorpay/create-order', paymentRateLimiter, async (req, res) => {
       .trim()
       .slice(0, 100);
 
+    // Server-side Career Kit ₹99 unlock enforcement: strictly locked until Task 5 is verified/approved
+    const isAdminBuyer = await isServerAuthorizedAdminForRequest(req, authUser);
+    if (!isAdminBuyer && isCareerKitProduct(product)) {
+      const userRecord = usersStore.get(effectiveUid) as any;
+      let latestInt =
+        internshipsStore.get(effectiveUid) ||
+        Array.from(internshipsStore.values()).find((i) => i.userId === effectiveUid) ||
+        null;
+      let userSubs = Array.from(submissionsStore.values()).filter((s) => s.userId === effectiveUid);
+
+      // Reconcile from Firestore REST when available so Vercel cold starts stay authoritative
+      if (defaultVeieFirestoreAdapter.isConfigured()) {
+        const remoteUser = await defaultVeieFirestoreAdapter.getDocument<any>('users', effectiveUid);
+        if (remoteUser?.careerKitUnlocked === true) {
+          if (userRecord) userRecord.careerKitUnlocked = true;
+        }
+        const remoteInt = await defaultVeieFirestoreAdapter.getDocument<any>('internships', effectiveUid);
+        if (remoteInt) {
+          latestInt = remoteInt;
+        }
+      }
+
+      const unlockState = isCareerKitUnlockedFromRecords({
+        internship: latestInt,
+        submissions: userSubs,
+        user: userRecord,
+      });
+
+      if (!unlockState.unlocked) {
+        return res.status(403).json({
+          error: 'Complete all 5 internship tasks to unlock your Career Kit.',
+          code: 'CAREER_KIT_LOCKED',
+          completedCount: unlockState.completedCount,
+          task5SubmittedOnly: unlockState.task5SubmittedOnly,
+          requiredTask: 5,
+        });
+      }
+    }
+
     // Prevent duplicate purchase if user already owns active granted access for this product
     const existingActivePurchase = Array.from(purchasesStore.values()).find(
       (p) =>
@@ -8037,6 +8175,137 @@ app.post('/api/admin/purchases/grant-direct', async (req, res) => {
     return res.json({ success: true, purchase: sanitizePurchaseForClient(purchase, true) });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
+  }
+});
+
+// Authoritative Server Clock Endpoint (prevents trusting student device clocks for task deadlines)
+app.get('/api/server-time', (_req, res) => {
+  const now = new Date();
+  return res.json({
+    serverTimeIso: now.toISOString(),
+    serverTimeMs: now.getTime(),
+  });
+});
+
+// Branded VirIntern Email Template Export (Admin only; for Firebase Auth Console template setup)
+app.get('/api/email-templates/verification', requireAdmin, (_req, res) => {
+  const template = buildVerificationEmailTemplate({
+    recipientName: '{{DISPLAY_NAME}}',
+    recipientEmail: '{{EMAIL}}',
+    verificationLink: '%LINK%',
+  });
+  const careerKitTemplate = buildCareerKitUnlockedEmailTemplate({
+    recipientName: '{{DISPLAY_NAME}}',
+    domainName: '{{DOMAIN_NAME}}',
+    priceInr: 99,
+  });
+  return res.json({
+    config: VIRINTERN_EMAIL_CONFIG,
+    verificationTemplate: template,
+    careerKitUnlockedTemplate: careerKitTemplate,
+    note: 'Configure Sender Name as "VirIntern" in Firebase Console -> Authentication -> Templates. Changing the sender email address itself (e.g., noreply@virintern.com) requires custom SMTP in Firebase Console.',
+  });
+});
+
+// Authoritative Career Kit Unlock & Per-Task Server Deadline Schedule
+app.get('/api/career-kit/status', requireAuth, async (req, res) => {
+  try {
+    const authUser = (req as AuthenticatedRequest).authUser!;
+    const uid = authUser.uid;
+    const now = new Date();
+    const nowIso = now.toISOString();
+
+    let userRec = usersStore.get(uid) as any;
+    let userInt =
+      internshipsStore.get(uid) ||
+      Array.from(internshipsStore.values()).find((i) => i.userId === uid) ||
+      null;
+    const userSubs = Array.from(submissionsStore.values()).filter((s) => s.userId === uid);
+
+    if (defaultVeieFirestoreAdapter.isConfigured()) {
+      const [remoteUser, remoteInt] = await Promise.all([
+        defaultVeieFirestoreAdapter.getDocument<any>('users', uid),
+        defaultVeieFirestoreAdapter.getDocument<any>('internships', uid),
+      ]);
+      if (remoteUser) userRec = { ...(userRec || {}), ...remoteUser };
+      if (remoteInt) userInt = { ...(userInt || {}), ...remoteInt };
+    }
+
+    const unlock = isCareerKitUnlockedFromRecords({
+      internship: userInt,
+      submissions: userSubs,
+      user: userRec,
+    });
+
+    const approvedAtMap: Record<string, string> = { ...((userInt as any)?.taskApprovedAt || {}) };
+    for (const s of userSubs) {
+      const st = String(s.status || '').toLowerCase();
+      if ((st === 'approved' || st === 'passed') && s.reviewedAt && !approvedAtMap[String(s.taskNumber)]) {
+        approvedAtMap[String(s.taskNumber)] = s.reviewedAt;
+      }
+    }
+
+    const taskSchedule = buildServerTaskSchedule({
+      internshipStartDate: userInt?.startDate,
+      completedTasks: userInt?.completedTasks,
+      taskAssignedAt: (userInt as any)?.taskAssignedAt,
+      taskDueAt: (userInt as any)?.taskDueAt,
+      taskApprovedAt: approvedAtMap,
+      nowIso,
+    });
+
+    return res.json({
+      serverTimeIso: nowIso,
+      serverTimeMs: now.getTime(),
+      unlocked: unlock.unlocked,
+      completedCount: unlock.completedCount,
+      task5Approved: unlock.task5Approved,
+      task5SubmittedOnly: unlock.task5SubmittedOnly,
+      reason: unlock.reason,
+      popupSeen: Boolean(userRec?.careerKitPopupSeen),
+      popupSeenAt: userRec?.careerKitPopupSeenAt || null,
+      taskSchedule,
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      error: isProduction ? 'Unable to load Career Kit status.' : err?.message || 'Status error.',
+    });
+  }
+});
+
+// Mark one-time Career Kit Unlocked popup as seen for the authenticated student
+app.post('/api/career-kit/popup-seen', requireAuth, async (req, res) => {
+  try {
+    const authUser = (req as AuthenticatedRequest).authUser!;
+    const uid = authUser.uid;
+    const nowIso = new Date().toISOString();
+    const existing = (usersStore.get(uid) || {
+      uid,
+      name: authUser.displayName || authUser.email.split('@')[0] || 'Student',
+      email: authUser.email,
+      role: 'student',
+      internshipStatus: 'active',
+      progress: 0,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    }) as any;
+    existing.careerKitPopupSeen = true;
+    existing.careerKitPopupSeenAt = nowIso;
+    existing.updatedAt = nowIso;
+    usersStore.set(uid, existing);
+    saveJsonFile('users.json', Object.fromEntries(usersStore));
+    if (defaultVeieFirestoreAdapter.isConfigured()) {
+      void defaultVeieFirestoreAdapter.saveDocument('users', uid, {
+        ...existing,
+        careerKitPopupSeen: true,
+        careerKitPopupSeenAt: nowIso,
+      });
+    }
+    return res.json({ success: true, careerKitPopupSeen: true, careerKitPopupSeenAt: nowIso });
+  } catch (err: any) {
+    return res.status(500).json({
+      error: isProduction ? 'Unable to update popup status.' : err?.message || 'Update error.',
+    });
   }
 });
 
