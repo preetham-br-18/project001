@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { AlertCircle, CheckCircle2, X } from 'lucide-react';
+import { AlertCircle, X } from 'lucide-react';
 import { useAuth } from './contexts/AuthContext';
 import { ActiveTab, Navbar } from './components/Navbar';
 import { AuthModal } from './components/AuthModal';
@@ -36,10 +36,6 @@ import {
   StoreSectionMode,
 } from './utils/storeRouting';
 import { applyRouteSeo } from './utils/seo';
-import {
-  EMAIL_NOT_VERIFIED_LOGIN_MESSAGE,
-  parseEmailVerificationUrlParams,
-} from './utils/emailVerification';
 
 export default function App() {
   const {
@@ -47,12 +43,9 @@ export default function App() {
     firebaseUser,
     loading,
     isAdmin,
-    isEmailVerified,
-    pendingVerificationEmail,
     authError,
     clearAuthError,
     refreshUser,
-    verifyEmailActionCode,
   } = useAuth();
 
   const initialRoute =
@@ -79,16 +72,10 @@ export default function App() {
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
   const [authNotice, setAuthNotice] = useState<string | null>(null);
-  const [verificationBanner, setVerificationBanner] = useState<{
-    type: 'success' | 'error';
-    message: string;
-  } | null>(null);
-
   const prevUserUidRef = useRef<string | null>(null);
   const requestedProtectedRouteRef = useRef<boolean>(isProtectedAppTab(initialRoute.tab));
-  const processedActionCodeRef = useRef(false);
 
-  const isVerifiedSession = Boolean(user && firebaseUser?.emailVerified && isEmailVerified);
+  const isAuthenticatedSession = Boolean(user && firebaseUser);
 
   const syncOfficialUrl = (
     tab: ActiveTab,
@@ -133,71 +120,14 @@ export default function App() {
     } catch {}
   };
 
-  // Handle Firebase email verification links (?mode=verifyEmail&oobCode=...) or return redirects (?emailVerified=1)
-  useEffect(() => {
-    if (typeof window === 'undefined' || processedActionCodeRef.current) return;
-    const action = parseEmailVerificationUrlParams(window.location.search);
-    if (!action.isVerifyEmailAction && !action.hasVerifiedRedirectFlag) return;
-    processedActionCodeRef.current = true;
-
-    const cleanVerificationParamsFromUrl = () => {
-      try {
-        const url = new URL(window.location.href);
-        url.searchParams.delete('mode');
-        url.searchParams.delete('oobCode');
-        url.searchParams.delete('apiKey');
-        url.searchParams.delete('lang');
-        url.searchParams.delete('continueUrl');
-        url.searchParams.delete('emailVerified');
-        const nextUrl = `${url.pathname}${url.search ? url.search : ''}`;
-        window.history.replaceState({}, document.title, nextUrl || '/');
-      } catch {}
-    };
-
-    if (action.isVerifyEmailAction && action.oobCode) {
-      verifyEmailActionCode(action.oobCode)
-        .then((res) => {
-          cleanVerificationParamsFromUrl();
-          setVerificationBanner({ type: 'success', message: res.message });
-          setAuthNotice(res.message);
-          setAuthMode('login');
-          setAuthModalOpen(true);
-        })
-        .catch((err: any) => {
-          cleanVerificationParamsFromUrl();
-          const message =
-            err?.message ||
-            'This verification link could not be validated or has expired. Please sign in or request a new verification email.';
-          setVerificationBanner({ type: 'error', message });
-          setAuthMode('login');
-          setAuthModalOpen(true);
-        });
-      return;
-    }
-
-    if (action.hasVerifiedRedirectFlag) {
-      cleanVerificationParamsFromUrl();
-      const message =
-        'Your email address has been verified! Sign in below to access your VirIntern dashboard.';
-      setVerificationBanner({ type: 'success', message });
-      setAuthNotice(message);
-      setAuthMode('login');
-      setAuthModalOpen(true);
-    }
-  }, [verifyEmailActionCode]);
-
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const handlePopState = () => {
       const parsed = parseOfficialRoute(window.location.pathname, window.location.search);
-      if (isProtectedAppTab(parsed.tab) && !isVerifiedSession) {
+      if (isProtectedAppTab(parsed.tab) && !isAuthenticatedSession) {
         setActiveTab('home');
         setAuthMode('login');
-        setAuthNotice(
-          pendingVerificationEmail
-            ? EMAIL_NOT_VERIFIED_LOGIN_MESSAGE
-            : 'Please verify your email and sign in to access that page.'
-        );
+        setAuthNotice('Please sign in to access that page.');
         setAuthModalOpen(true);
         syncOfficialUrl('home', { replace: true });
         return;
@@ -208,7 +138,7 @@ export default function App() {
     };
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
-  }, [isVerifiedSession, pendingVerificationEmail]);
+  }, [isAuthenticatedSession]);
 
   useEffect(() => {
     if (typeof window !== 'undefined') {
@@ -261,14 +191,13 @@ export default function App() {
 
   useEffect(() => {
     if (loading) return;
-    if (isVerifiedSession && user) {
+    if (isAuthenticatedSession && user) {
       const justSignedIn = prevUserUidRef.current !== user.uid;
       prevUserUidRef.current = user.uid;
 
       if (justSignedIn) {
         requestedProtectedRouteRef.current = false;
         setAuthModalOpen(false);
-        setVerificationBanner(null);
         setAuthNotice(null);
         if (activeTab !== 'verify' && activeTab !== 'store' && !isLegalAppTab(activeTab)) {
           navigateToDashboardForUser(user, isAdmin);
@@ -291,16 +220,12 @@ export default function App() {
         syncOfficialUrl('home', { replace: true });
         if (hadProtectedRequest) {
           setAuthMode('login');
-          setAuthNotice(
-            pendingVerificationEmail
-              ? EMAIL_NOT_VERIFIED_LOGIN_MESSAGE
-              : 'Please sign in with a verified email address to access your VirIntern dashboard.'
-          );
+          setAuthNotice('Please sign in to access your VirIntern dashboard.');
           setAuthModalOpen(true);
         }
       }
     }
-  }, [user, isVerifiedSession, isAdmin, loading, activeTab, pendingVerificationEmail]);
+  }, [user, isAuthenticatedSession, isAdmin, loading, activeTab]);
 
   const openAuth = (mode: 'login' | 'register' = 'login') => {
     setAuthMode(mode);
@@ -320,12 +245,8 @@ export default function App() {
   };
 
   const handleSelectTab = (tab: ActiveTab) => {
-    if (isProtectedAppTab(tab) && !isVerifiedSession) {
-      setAuthNotice(
-        pendingVerificationEmail
-          ? EMAIL_NOT_VERIFIED_LOGIN_MESSAGE
-          : 'Please sign in with a verified email address to continue.'
-      );
+    if (isProtectedAppTab(tab) && !isAuthenticatedSession) {
+      setAuthNotice('Please sign in to continue.');
       openAuth('login');
       return;
     }
@@ -346,7 +267,7 @@ export default function App() {
   };
 
   const handleStartTrack = async (domain: DomainItem) => {
-    if (!isVerifiedSession || !user) {
+    if (!isAuthenticatedSession || !user) {
       openAuth('register');
       return;
     }
@@ -368,35 +289,6 @@ export default function App() {
         onOpenStorePurchases={() => openStoreRoute({ section: 'my-purchases', productSlug: null })}
         onOpenAuth={openAuth}
       />
-
-      {verificationBanner && !authModalOpen && (
-        <div className="max-w-7xl mx-auto w-full px-4 sm:px-6 pt-4 no-print">
-          <div
-            className={`p-3.5 rounded-xl border flex items-start justify-between gap-3 text-xs shadow-2xs ${
-              verificationBanner.type === 'success'
-                ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                : 'bg-red-50 border-red-200 text-red-800'
-            }`}
-          >
-            <div className="flex items-start gap-2">
-              {verificationBanner.type === 'success' ? (
-                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" />
-              ) : (
-                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
-              )}
-              <span>{verificationBanner.message}</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => setVerificationBanner(null)}
-              className="p-1 rounded hover:bg-black/5 cursor-pointer"
-              aria-label="Dismiss verification notification"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-        </div>
-      )}
 
       {authError && !authModalOpen && (
         <div className="max-w-7xl mx-auto w-full px-4 sm:px-6 pt-4 no-print">
@@ -451,7 +343,7 @@ export default function App() {
               )}
               {activeTab === 'leaderboard' && <LeaderboardView />}
               {activeTab === 'verify' && <CertificateVerifyView />}
-              {activeTab === 'dashboard' && isVerifiedSession && user && (
+              {activeTab === 'dashboard' && isAuthenticatedSession && user && (
                 <StudentDashboard
                   onNavigateDomains={() => handleSelectTab('domains')}
                   onNavigateCareer={() => handleSelectTab('career')}
@@ -462,7 +354,7 @@ export default function App() {
                   }}
                 />
               )}
-              {activeTab === 'career' && isVerifiedSession && user && <CareerKitAndCerts />}
+              {activeTab === 'career' && isAuthenticatedSession && user && <CareerKitAndCerts />}
               {activeTab === 'store' && (
                 <VirInternStoreView
                   initialSection={storeInitialSection}
@@ -484,19 +376,19 @@ export default function App() {
                   onOpenAuth={openAuth}
                 />
               )}
-              {activeTab === 'opportunities' && isVerifiedSession && user && (
+              {activeTab === 'opportunities' && isAuthenticatedSession && user && (
                 <OpportunitiesView initialView={opportunitiesInitialView} />
               )}
-              {activeTab === 'profile' && isVerifiedSession && user && <ProfileSettingsView />}
-              {activeTab === 'admin' && isVerifiedSession && isAdmin && <AdminPortal />}
-              {activeTab === 'company' && isVerifiedSession && user?.role === 'company' && (
+              {activeTab === 'profile' && isAuthenticatedSession && user && <ProfileSettingsView />}
+              {activeTab === 'admin' && isAuthenticatedSession && isAdmin && <AdminPortal />}
+              {activeTab === 'company' && isAuthenticatedSession && user?.role === 'company' && (
                 <CompanyPortal />
               )}
               {activeTab === 'privacy-policy' && (
                 <PrivacyPolicyPage
                   onBack={() =>
                     handleSelectTab(
-                      isVerifiedSession && user
+                      isAuthenticatedSession && user
                         ? isAdmin
                           ? 'admin'
                           : user.role === 'company'
@@ -512,7 +404,7 @@ export default function App() {
                 <TermsConditionsPage
                   onBack={() =>
                     handleSelectTab(
-                      isVerifiedSession && user
+                      isAuthenticatedSession && user
                         ? isAdmin
                           ? 'admin'
                           : user.role === 'company'
@@ -528,7 +420,7 @@ export default function App() {
                 <RefundPolicyPage
                   onBack={() =>
                     handleSelectTab(
-                      isVerifiedSession && user
+                      isAuthenticatedSession && user
                         ? isAdmin
                           ? 'admin'
                           : user.role === 'company'

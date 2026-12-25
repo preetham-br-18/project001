@@ -3,7 +3,6 @@ import {
   onAuthStateChanged,
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
-  sendEmailVerification,
   sendPasswordResetEmail,
   signInWithPopup,
   signInWithRedirect,
@@ -11,7 +10,6 @@ import {
   signOut,
   updateProfile,
   reload,
-  applyActionCode,
   User as FirebaseUser,
 } from 'firebase/auth';
 import { auth, googleProvider } from '../firebase/firebase';
@@ -31,34 +29,6 @@ import {
   FULL_ADMIN_PERMISSIONS,
   isActiveAdminRecord,
 } from '../services/dataService';
-import {
-  EMAIL_NOT_VERIFIED_LOGIN_MESSAGE,
-  RegisterVerificationResult,
-  consumePendingSignupMetadata,
-  createEmailVerificationError,
-  executeResendVerificationEmail,
-  executeVerifiedEmailLogin,
-  executeVerifiedEmailRegistration,
-  isEmailNotVerifiedError,
-  sendVerificationWithDomainFallback,
-} from '../utils/emailVerification';
-
-export interface ResendVerificationResult {
-  status: 'sent' | 'already_verified';
-  message: string;
-  user?: UserProfile;
-}
-
-export interface VerificationStatusCheckResult {
-  verified: boolean;
-  message: string;
-  user?: UserProfile;
-}
-
-export interface VerifyEmailActionResult {
-  status: 'verified' | 'already_verified';
-  message: string;
-}
 
 interface AuthContextValue {
   user: UserProfile | null;
@@ -68,9 +38,6 @@ interface AuthContextValue {
   authError: string | null;
   clearAuthError: () => void;
   isAdmin: boolean;
-  isEmailVerified: boolean;
-  pendingVerificationEmail: string | null;
-  clearPendingVerification: () => void;
   isFirebaseReady: boolean;
   hasAdminPermission: (permission: AdminPermission) => boolean;
   loginWithEmail: (email: string, password: string) => Promise<UserProfile>;
@@ -80,13 +47,7 @@ interface AuthContextValue {
     password: string;
     role?: UserRole;
     referralCode?: string;
-  }) => Promise<RegisterVerificationResult>;
-  resendVerificationEmail: (email: string, password?: string) => Promise<ResendVerificationResult>;
-  checkEmailVerificationStatus: (
-    email?: string,
-    password?: string
-  ) => Promise<VerificationStatusCheckResult>;
-  verifyEmailActionCode: (oobCode: string) => Promise<VerifyEmailActionResult>;
+  }) => Promise<UserProfile>;
   resetPassword: (email: string) => Promise<void>;
   loginWithGoogle: (role?: UserRole) => Promise<UserProfile | null>;
   logout: () => Promise<void>;
@@ -100,21 +61,16 @@ const SESSION_STORAGE_KEY = 'virintern_active_session_user';
 const PENDING_GOOGLE_ROLE_KEY = 'virintern_pending_google_role';
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  // Do not hydrate unverified cached sessions before Firebase Auth confirms emailVerified === true
   const [user, setUser] = useState<UserProfile | null>(null);
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [adminRecord, setAdminRecord] = useState<AdminUserRecord | null>(null);
   const [hasAdminCustomClaim, setHasAdminCustomClaim] = useState(false);
   const [loading, setLoading] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
-  const [pendingVerificationEmail, setPendingVerificationEmail] = useState<string | null>(null);
 
   // Prevent race conditions between explicit login/signup/redirect calls and onAuthStateChanged
   const inFlightResolutionRef = useRef<Map<string, Promise<UserProfile>>>(new Map());
   const pendingOverridesRef = useRef<Partial<UserProfile> | null>(null);
-  // Holds credentials strictly in React memory during active confirmation/blocked-login modal interaction
-  const pendingCredentialsRef = useRef<{ email: string; password: string } | null>(null);
-  const suppressUnverifiedSignOutRef = useRef(false);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -125,13 +81,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, []);
 
   const clearAuthError = useCallback(() => setAuthError(null), []);
-
-  const clearPendingVerification = useCallback(() => {
-    pendingCredentialsRef.current = null;
-    if (mountedRef.current) {
-      setPendingVerificationEmail(null);
-    }
-  }, []);
 
   const persistSessionUser = useCallback((profile: UserProfile | null) => {
     if (!mountedRef.current) return;
@@ -162,32 +111,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         overrides?: Partial<UserProfile>;
       }
     ): Promise<UserProfile> => {
-      if (!fbUser.emailVerified) {
-        if (auth) {
-          await signOut(auth).catch(() => {});
-        }
-        dataService.clearSession();
-        if (mountedRef.current) {
-          setFirebaseUser(null);
-          setAdminRecord(null);
-          setHasAdminCustomClaim(false);
-          persistSessionUser(null);
-        }
-        throw createEmailVerificationError(
-          EMAIL_NOT_VERIFIED_LOGIN_MESSAGE,
-          'auth/email-not-verified'
-        );
-      }
-
       const uid = fbUser.uid;
       const existingInFlight = inFlightResolutionRef.current.get(uid);
       if (existingInFlight) {
         return existingInFlight;
       }
 
-      const consumedSignupOverrides = consumePendingSignupMetadata(uid) || undefined;
       const mergedOverrides: Partial<UserProfile> | undefined =
-        options?.overrides || pendingOverridesRef.current || consumedSignupOverrides || undefined;
+        options?.overrides || pendingOverridesRef.current || undefined;
 
       const task = (async (): Promise<UserProfile> => {
         const email = (fbUser.email || mergedOverrides?.email || '').toLowerCase().trim();
@@ -224,6 +155,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           });
         }
 
+        // Preserve strict Admin RBAC:
+        // - Hardcoded Admin UIDs, custom claims, and active /adminUsers/{uid} records always work.
+        // - Email-string-only bootstrap admin matching still requires Firebase emailVerified=true to prevent spoofing.
         const emailVerified = Boolean(fbUser.emailVerified);
         const hasAdminClaim = Boolean(
           tokenResult?.claims?.admin === true || tokenResult?.claims?.role === 'admin'
@@ -252,13 +186,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             operation: 'verifyAdminRole',
             code: denialCode,
             uid,
-            emailVerified,
           });
 
           const denialMessage = isExplicitlyDisabledAdmin
             ? 'Administrator access denied: your admin account is currently inactive or suspended. Please contact a super administrator.'
             : isUnverifiedAdminEmail
-            ? `Administrator access requires a verified email address in Firebase Auth (email_verified=true) or an active adminUsers/${uid} record. Sign in with Google or verify ${email} before accessing the Admin Portal.`
+            ? `Administrator access requires Google Sign-In or an active adminUsers/${uid} record for ${email}.`
             : adminLookup.errorCode === 'permission-denied'
             ? 'Administrator verification failed due to Firestore permissions (permission-denied). Please ensure Firestore rules are deployed for adminUsers.'
             : 'Administrator authorization failed: no active admin record was found in adminUsers for this account.';
@@ -301,7 +234,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         let resolvedProfile: UserProfile;
 
         if (existing) {
-          // Preserve existing student/user profile data without overwriting Firestore fields on login
+          // Preserve existing user profile data without overwriting Firestore fields on login
           const existingValidName =
             existing.name &&
             existing.name.toLowerCase() !== 'student' &&
@@ -328,7 +261,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             role: resolvedRole,
           };
 
-          // Always sync local cache & Express store non-blockingly; backfill Firestore only if missing remotely
           if (profileLookup.fromFirestore) {
             dataService.syncUserLocalAndServer(resolvedProfile);
           } else {
@@ -336,7 +268,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             void dataService.saveUser(resolvedProfile);
           }
         } else {
-          // First verified login: construct and persist initial user profile safely without altering existing UID
+          // First login/signup: construct and persist initial user profile safely
           const now = new Date().toISOString();
           const resolvedName =
             mergedOverrides?.name ||
@@ -415,8 +347,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           setFirebaseUser(fbUser);
           setAdminRecord(effectiveAdminDoc);
           setHasAdminCustomClaim(hasAdminClaim);
-          setPendingVerificationEmail(null);
-          pendingCredentialsRef.current = null;
           setAuthError(null);
           persistSessionUser(resolvedProfile);
         }
@@ -456,15 +386,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         await reload(redirectCred.user).catch(() => {});
         console.info('[AUTH] Firebase authentication successful', { method: 'google-redirect' });
         console.info('[AUTH] User UID retrieved', { uid: redirectCred.user.uid });
-
-        if (!redirectCred.user.emailVerified) {
-          await signOut(auth).catch(() => {});
-          dataService.clearSession();
-          persistSessionUser(null);
-          setPendingVerificationEmail((redirectCred.user.email || '').toLowerCase().trim() || null);
-          setAuthError(EMAIL_NOT_VERIFIED_LOGIN_MESSAGE);
-          return;
-        }
 
         let pendingRole: UserRole = 'student';
         try {
@@ -508,39 +429,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
 
       if (fbUser) {
-        // Guard against transient unverified states during signup / resend / blocked login
-        if (!fbUser.emailVerified && suppressUnverifiedSignOutRef.current) {
-          setFirebaseUser(null);
-          setAdminRecord(null);
-          setHasAdminCustomClaim(false);
-          persistSessionUser(null);
-          if (isActive) setLoading(false);
-          return;
-        }
-
-        if (!fbUser.emailVerified) {
-          // Reload in case user just returned after clicking verification link in another tab
-          await reload(fbUser).catch(() => {});
-          if (!isActive) return;
-        }
-
-        if (!fbUser.emailVerified) {
-          console.warn('[AUTH] Blocking unverified user session on auth state sync', {
-            uid: fbUser.uid,
-          });
-          await signOut(auth).catch(() => {});
-          if (!isActive) return;
-          setFirebaseUser(null);
-          setAdminRecord(null);
-          setHasAdminCustomClaim(false);
-          dataService.clearSession();
-          persistSessionUser(null);
-          setPendingVerificationEmail((fbUser.email || '').toLowerCase().trim() || null);
-          setAuthError(EMAIL_NOT_VERIFIED_LOGIN_MESSAGE);
-          setLoading(false);
-          return;
-        }
-
         setFirebaseUser(fbUser);
 
         try {
@@ -626,55 +514,29 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const firebaseAuth = assertFirebaseAuthReady();
     const cleanEmail = email.trim().toLowerCase();
 
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      throw new Error('Please enter a valid email address.');
+    }
+    if (!password) {
+      throw new Error('Please enter your password.');
+    }
+
     setAuthError(null);
     console.info('[AUTH] Login started', { method: 'email' });
-    suppressUnverifiedSignOutRef.current = true;
 
     try {
-      const fbUser = await executeVerifiedEmailLogin(
-        { email: cleanEmail, password },
-        {
-          signInWithEmailAndPassword: (e, p) => signInWithEmailAndPassword(firebaseAuth, e, p),
-          reload: (u) => reload(u),
-          signOut: () => signOut(firebaseAuth),
-        }
-      );
-
+      const cred = await signInWithEmailAndPassword(firebaseAuth, cleanEmail, password);
       console.info('[AUTH] Firebase authentication successful', { method: 'email' });
-      console.info('[AUTH] User UID retrieved', { uid: fbUser.uid });
+      console.info('[AUTH] User UID retrieved', { uid: cred.user.uid });
 
-      pendingCredentialsRef.current = null;
-      if (mountedRef.current) setPendingVerificationEmail(null);
-
-      const pendingOverrides = consumePendingSignupMetadata(fbUser.uid) || undefined;
-      if (pendingOverrides) {
-        pendingOverridesRef.current = pendingOverrides;
-      }
-
-      const profile = await resolveAuthenticatedSession(fbUser, {
+      const profile = await resolveAuthenticatedSession(cred.user, {
         source: 'login',
-        overrides: pendingOverrides,
       });
       console.info('[AUTH] Login completed', { uid: profile.uid, role: profile.role });
       return profile;
     } catch (fbErr: unknown) {
       const code = extractFirebaseErrorCode(fbErr) || (fbErr as any)?.code || 'login-error';
       const friendly = getFriendlyAuthErrorMessage(fbErr);
-
-      if (isEmailNotVerifiedError(fbErr)) {
-        pendingCredentialsRef.current = { email: cleanEmail, password };
-        if (mountedRef.current) {
-          setPendingVerificationEmail(cleanEmail);
-          setFirebaseUser(null);
-          setAdminRecord(null);
-          setHasAdminCustomClaim(false);
-          setAuthError(EMAIL_NOT_VERIFIED_LOGIN_MESSAGE);
-        }
-        dataService.clearSession();
-        persistSessionUser(null);
-        throw createEmailVerificationError(EMAIL_NOT_VERIFIED_LOGIN_MESSAGE, 'auth/email-not-verified');
-      }
-
       const isExpectedUserOrDomainError = [
         'auth/invalid-credential',
         'auth/invalid-login-credentials',
@@ -692,7 +554,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (mountedRef.current) setAuthError(friendly);
       throw new Error(friendly);
     } finally {
-      suppressUnverifiedSignOutRef.current = false;
       pendingOverridesRef.current = null;
     }
   };
@@ -703,44 +564,43 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     password: string;
     role?: UserRole;
     referralCode?: string;
-  }): Promise<RegisterVerificationResult> => {
+  }): Promise<UserProfile> => {
     const firebaseAuth = assertFirebaseAuthReady();
     const cleanEmail = params.email.trim().toLowerCase();
+    const cleanName = params.name.trim() || cleanEmail.split('@')[0];
+    const requestedRole: UserRole = params.role === 'company' ? 'company' : 'student';
+
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      throw new Error('Please enter a valid email address.');
+    }
+    if (!params.password || params.password.length < 6) {
+      throw new Error('Password must be at least 6 characters long.');
+    }
 
     setAuthError(null);
     console.info('[AUTH] Signup started', { method: 'email-register' });
-    suppressUnverifiedSignOutRef.current = true;
+
+    const overrides: Partial<UserProfile> = {
+      name: cleanName,
+      role: requestedRole,
+      referredBy: params.referralCode?.trim() || undefined,
+    };
+    pendingOverridesRef.current = overrides;
 
     try {
-      const result = await executeVerifiedEmailRegistration(
-        {
-          ...params,
-          origin: typeof window !== 'undefined' ? window.location.origin : undefined,
-        },
-        {
-          createUserWithEmailAndPassword: (e, p) =>
-            createUserWithEmailAndPassword(firebaseAuth, e, p),
-          updateProfile: (u, p) => updateProfile(u, p),
-          sendEmailVerification: (u, settings) => sendEmailVerification(u, settings),
-          signOut: () => signOut(firebaseAuth),
-        }
-      );
+      const cred = await createUserWithEmailAndPassword(firebaseAuth, cleanEmail, params.password);
+      await updateProfile(cred.user, { displayName: cleanName }).catch(() => {});
 
-      pendingCredentialsRef.current = { email: cleanEmail, password: params.password };
-      dataService.clearSession();
-      persistSessionUser(null);
-      if (mountedRef.current) {
-        setFirebaseUser(null);
-        setAdminRecord(null);
-        setHasAdminCustomClaim(false);
-        setPendingVerificationEmail(result.email);
-        setAuthError(null);
-      }
-
-      console.info('[AUTH] Verification email sent; pending user verification', {
-        uid: result.uid,
+      const profile = await resolveAuthenticatedSession(cred.user, {
+        source: 'register',
+        overrides,
       });
-      return result;
+
+      console.info('[AUTH] Registration completed with immediate access', {
+        uid: profile.uid,
+        role: profile.role,
+      });
+      return profile;
     } catch (fbErr: unknown) {
       const code = extractFirebaseErrorCode(fbErr) || (fbErr as any)?.code || 'register-error';
       const friendly = getFriendlyAuthErrorMessage(fbErr);
@@ -760,201 +620,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (mountedRef.current) setAuthError(friendly);
       throw new Error(friendly);
     } finally {
-      suppressUnverifiedSignOutRef.current = false;
       pendingOverridesRef.current = null;
-    }
-  };
-
-  const resendVerificationEmail = async (
-    emailInput: string,
-    passwordInput?: string
-  ): Promise<ResendVerificationResult> => {
-    const firebaseAuth = assertFirebaseAuthReady();
-    const cleanEmail = (emailInput || pendingVerificationEmail || '').trim().toLowerCase();
-    const effectivePassword =
-      passwordInput ||
-      (pendingCredentialsRef.current?.email === cleanEmail
-        ? pendingCredentialsRef.current.password
-        : undefined);
-
-    setAuthError(null);
-    suppressUnverifiedSignOutRef.current = true;
-
-    try {
-      const outcome = await executeResendVerificationEmail(
-        {
-          email: cleanEmail,
-          password: effectivePassword,
-          origin: typeof window !== 'undefined' ? window.location.origin : undefined,
-        },
-        {
-          signInWithEmailAndPassword: (e, p) => signInWithEmailAndPassword(firebaseAuth, e, p),
-          sendEmailVerification: (u, settings) => sendEmailVerification(u, settings),
-          reload: (u) => reload(u),
-          signOut: () => signOut(firebaseAuth),
-          getCurrentUser: () => firebaseAuth.currentUser,
-        }
-      );
-
-      if (outcome.status === 'already_verified' && outcome.user) {
-        const pendingOverrides = consumePendingSignupMetadata(outcome.user.uid) || undefined;
-        const profile = await resolveAuthenticatedSession(outcome.user, {
-          source: 'login',
-          overrides: pendingOverrides,
-        });
-        return {
-          status: 'already_verified',
-          message: outcome.message,
-          user: profile,
-        };
-      }
-
-      if (mountedRef.current) {
-        setPendingVerificationEmail(cleanEmail);
-      }
-      if (effectivePassword) {
-        pendingCredentialsRef.current = { email: cleanEmail, password: effectivePassword };
-      }
-
-      return {
-        status: 'sent',
-        message: outcome.message,
-      };
-    } catch (fbErr: unknown) {
-      const code = extractFirebaseErrorCode(fbErr) || (fbErr as any)?.code || 'resend-error';
-      if (code === 'auth/too-many-requests') {
-        throw new Error(
-          'Too many verification emails requested recently. Please wait 1–2 minutes and check your inbox/spam folder before resending.'
-        );
-      }
-      const friendly = getFriendlyAuthErrorMessage(fbErr);
-      throw new Error(friendly);
-    } finally {
-      suppressUnverifiedSignOutRef.current = false;
-    }
-  };
-
-  const checkEmailVerificationStatus = async (
-    emailInput?: string,
-    passwordInput?: string
-  ): Promise<VerificationStatusCheckResult> => {
-    const firebaseAuth = assertFirebaseAuthReady();
-    const cleanEmail = (emailInput || pendingVerificationEmail || '').trim().toLowerCase();
-    const effectivePassword =
-      passwordInput ||
-      (pendingCredentialsRef.current?.email === cleanEmail
-        ? pendingCredentialsRef.current.password
-        : undefined);
-
-    suppressUnverifiedSignOutRef.current = true;
-    try {
-      const current = firebaseAuth.currentUser;
-      if (current && (!cleanEmail || (current.email || '').toLowerCase().trim() === cleanEmail)) {
-        await reload(current);
-        if (current.emailVerified) {
-          const pendingOverrides = consumePendingSignupMetadata(current.uid) || undefined;
-          const profile = await resolveAuthenticatedSession(current, {
-            source: 'login',
-            overrides: pendingOverrides,
-          });
-          return {
-            verified: true,
-            message: 'Your email has been verified! Welcome to VirIntern.',
-            user: profile,
-          };
-        }
-        await signOut(firebaseAuth).catch(() => {});
-        return {
-          verified: false,
-          message:
-            'Your email address is not verified yet. Please click the verification link in your inbox and try again.',
-        };
-      }
-
-      if (!cleanEmail || !effectivePassword) {
-        return {
-          verified: false,
-          message: 'Please sign in with your email and password after clicking the verification link.',
-        };
-      }
-
-      const cred = await signInWithEmailAndPassword(firebaseAuth, cleanEmail, effectivePassword);
-      await reload(cred.user);
-
-      if (cred.user.emailVerified) {
-        const pendingOverrides = consumePendingSignupMetadata(cred.user.uid) || undefined;
-        const profile = await resolveAuthenticatedSession(cred.user, {
-          source: 'login',
-          overrides: pendingOverrides,
-        });
-        return {
-          verified: true,
-          message: 'Your email has been verified! Welcome to VirIntern.',
-          user: profile,
-        };
-      }
-
-      await signOut(firebaseAuth).catch(() => {});
-      return {
-        verified: false,
-        message:
-          'Your email address is not verified yet. Please click the link we sent to your inbox (and check your spam folder).',
-      };
-    } catch (fbErr: unknown) {
-      await signOut(firebaseAuth).catch(() => {});
-      throw new Error(getFriendlyAuthErrorMessage(fbErr));
-    } finally {
-      suppressUnverifiedSignOutRef.current = false;
-    }
-  };
-
-  const verifyEmailActionCode = async (oobCode: string): Promise<VerifyEmailActionResult> => {
-    const firebaseAuth = assertFirebaseAuthReady();
-    const trimmed = oobCode.trim();
-    if (!trimmed) {
-      throw createEmailVerificationError(
-        'Missing verification code. Please open the link directly from your email.',
-        'auth/invalid-action-code'
-      );
-    }
-
-    try {
-      await applyActionCode(firebaseAuth, trimmed);
-      if (firebaseAuth.currentUser) {
-        await reload(firebaseAuth.currentUser).catch(() => {});
-        if (firebaseAuth.currentUser.emailVerified) {
-          await resolveAuthenticatedSession(firebaseAuth.currentUser, {
-            source: 'auth-state-change',
-          }).catch(() => {});
-        }
-      }
-      if (mountedRef.current) {
-        setPendingVerificationEmail(null);
-        setAuthError(null);
-      }
-      return {
-        status: 'verified',
-        message:
-          'Your email address has been verified! You can now sign in to access your VirIntern dashboard.',
-      };
-    } catch (fbErr: unknown) {
-      const code = extractFirebaseErrorCode(fbErr);
-      if (firebaseAuth.currentUser) {
-        await reload(firebaseAuth.currentUser).catch(() => {});
-        if (firebaseAuth.currentUser.emailVerified) {
-          await resolveAuthenticatedSession(firebaseAuth.currentUser, {
-            source: 'auth-state-change',
-          }).catch(() => {});
-          return {
-            status: 'already_verified',
-            message: 'Your email address is already verified. You can continue into VirIntern.',
-          };
-        }
-      }
-      if (code === 'auth/expired-action-code' || code === 'auth/invalid-action-code') {
-        throw new Error(getFriendlyAuthErrorMessage(fbErr));
-      }
-      throw new Error(getFriendlyAuthErrorMessage(fbErr));
     }
   };
 
@@ -987,35 +653,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     const overrides: Partial<UserProfile> = { role: requestedRole };
     pendingOverridesRef.current = overrides;
-    suppressUnverifiedSignOutRef.current = true;
 
     try {
       const cred = await signInWithPopup(firebaseAuth, googleProvider);
       await reload(cred.user).catch(() => {});
       console.info('[AUTH] Firebase authentication successful', { method: 'google' });
       console.info('[AUTH] User UID retrieved', { uid: cred.user.uid });
-
-      // Google accounts are verified by provider; only block if provider returned unverified email
-      if (!cred.user.emailVerified) {
-        await sendVerificationWithDomainFallback(
-          cred.user,
-          (u, settings) => sendEmailVerification(u, settings),
-          typeof window !== 'undefined' ? window.location.origin : undefined
-        ).catch(() => {});
-        await signOut(firebaseAuth).catch(() => {});
-        dataService.clearSession();
-        persistSessionUser(null);
-        const unverifiedEmail = (cred.user.email || '').toLowerCase().trim() || null;
-        if (mountedRef.current) {
-          setFirebaseUser(null);
-          setPendingVerificationEmail(unverifiedEmail);
-          setAuthError(EMAIL_NOT_VERIFIED_LOGIN_MESSAGE);
-        }
-        throw createEmailVerificationError(
-          EMAIL_NOT_VERIFIED_LOGIN_MESSAGE,
-          'auth/email-not-verified'
-        );
-      }
 
       const profile = await resolveAuthenticatedSession(cred.user, {
         source: 'google',
@@ -1036,9 +679,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         await signInWithRedirect(firebaseAuth, googleProvider);
         return null;
       }
-      if (isEmailNotVerifiedError(fbErr)) {
-        throw fbErr;
-      }
       const friendly = getFriendlyAuthErrorMessage(fbErr);
       const isExpected = [
         'auth/unauthorized-domain',
@@ -1056,16 +696,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (mountedRef.current) setAuthError(friendly);
       throw new Error(friendly);
     } finally {
-      suppressUnverifiedSignOutRef.current = false;
       pendingOverridesRef.current = null;
     }
   };
 
   const logout = async () => {
-    pendingCredentialsRef.current = null;
-    if (mountedRef.current) {
-      setPendingVerificationEmail(null);
-    }
     if (auth) {
       try {
         await signOut(auth);
@@ -1083,22 +718,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const activeFbUser = auth?.currentUser || firebaseUser;
     if (activeFbUser) {
       await reload(activeFbUser).catch(() => {});
-      if (!activeFbUser.emailVerified) {
-        if (auth) await signOut(auth).catch(() => {});
-        dataService.clearSession();
-        setFirebaseUser(null);
-        setAdminRecord(null);
-        setHasAdminCustomClaim(false);
-        persistSessionUser(null);
-        return;
-      }
       if (mountedRef.current) {
         setFirebaseUser(activeFbUser);
       }
     }
 
     const targetUid = activeFbUser?.uid || user?.uid;
-    if (!targetUid || !activeFbUser?.emailVerified) return;
+    if (!targetUid || !activeFbUser) return;
 
     const [profileLookup, adminLookup, tokenResult] = await Promise.all([
       dataService.getUserProfileWithStatus(targetUid),
@@ -1132,16 +758,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const updateLocalUser = (updated: UserProfile) => {
-    if (!firebaseUser?.emailVerified) return;
+    if (!firebaseUser) return;
     persistSessionUser(updated);
   };
-
-  const isEmailVerified = Boolean(user && firebaseUser?.emailVerified);
 
   const isAdmin = Boolean(
     user &&
       firebaseUser &&
-      firebaseUser.emailVerified &&
       (isAuthorizedAdmin(user.uid, user.email, Boolean(firebaseUser.emailVerified)) ||
         isActiveAdminRecord(adminRecord) ||
         hasAdminCustomClaim)
@@ -1170,16 +793,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         authError,
         clearAuthError,
         isAdmin,
-        isEmailVerified,
-        pendingVerificationEmail,
-        clearPendingVerification,
         isFirebaseReady: isFirebaseConfigured,
         hasAdminPermission,
         loginWithEmail,
         registerWithEmail,
-        resendVerificationEmail,
-        checkEmailVerificationStatus,
-        verifyEmailActionCode,
         resetPassword,
         loginWithGoogle,
         logout,

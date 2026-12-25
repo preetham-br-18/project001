@@ -6247,9 +6247,6 @@ async function verifyFirebaseAuthRequest(req, options) {
   if (jwtPayload.firebase?.sign_in_provider === "anonymous") {
     return null;
   }
-  if (jwtPayload.email_verified === false) {
-    return null;
-  }
   const tokenKey = crypto7.createHash("sha256").update(idToken).digest("hex");
   const cached = verifiedTokenCache.get(tokenKey);
   if (cached && cached.expiresAt > Date.now()) {
@@ -6267,7 +6264,7 @@ async function verifyFirebaseAuthRequest(req, options) {
     if (!resp.ok) return null;
     const data = await resp.json();
     const acct = Array.isArray(data?.users) ? data.users[0] : null;
-    if (!acct?.localId || acct.disabled === true || acct.emailVerified !== true) return null;
+    if (!acct?.localId || acct.disabled === true) return null;
     if (acct.validSince !== void 0 && acct.validSince !== null && String(acct.validSince).trim() !== "") {
       const validSinceSec = Number(acct.validSince);
       if (Number.isFinite(validSinceSec) && validSinceSec > Number(jwtPayload.iat)) {

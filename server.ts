@@ -1151,9 +1151,6 @@ async function verifyFirebaseAuthRequest(
   if (jwtPayload.firebase?.sign_in_provider === 'anonymous') {
     return null;
   }
-  if (jwtPayload.email_verified === false) {
-    return null;
-  }
 
   const tokenKey = crypto.createHash('sha256').update(idToken).digest('hex');
   const cached = verifiedTokenCache.get(tokenKey);
@@ -1173,7 +1170,7 @@ async function verifyFirebaseAuthRequest(
     if (!resp.ok) return null;
     const data: any = await resp.json();
     const acct = Array.isArray(data?.users) ? data.users[0] : null;
-    if (!acct?.localId || acct.disabled === true || acct.emailVerified !== true) return null;
+    if (!acct?.localId || acct.disabled === true) return null;
 
     // Enforce Firebase token revocation: reject tokens issued prior to validSince
     if (acct.validSince !== undefined && acct.validSince !== null && String(acct.validSince).trim() !== '') {

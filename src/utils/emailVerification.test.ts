@@ -1,368 +1,95 @@
-import { beforeEach, describe, it } from 'node:test';
+import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import {
-  EMAIL_NOT_VERIFIED_LOGIN_MESSAGE,
-  EMAIL_VERIFICATION_SENT_MESSAGE,
-  buildVerificationActionCodeSettings,
-  consumePendingSignupMetadata,
-  executeResendVerificationEmail,
-  executeVerifiedEmailLogin,
-  executeVerifiedEmailRegistration,
-  isEmailNotVerifiedError,
-  parseEmailVerificationUrlParams,
-  savePendingSignupMetadata,
-} from './emailVerification.ts';
-import { isProtectedAppTab, parseOfficialRoute } from './storeRouting.ts';
-import { getFriendlyAuthErrorMessage } from '../firebase/authErrors.ts';
 
-interface MockFirebaseUser {
-  uid: string;
-  email: string;
-  emailVerified: boolean;
-  displayName: string | null;
-}
+const root = process.cwd();
+const read = (rel: string) => fs.readFileSync(path.join(root, rel), 'utf8');
 
-function createMockFirebaseSdk(initialUsers: MockFirebaseUser[] = []) {
-  const usersByEmail = new Map<string, MockFirebaseUser>();
-  const passwordsByEmail = new Map<string, string>();
-  const verifiedStatusStore = new Map<string, boolean>();
-  let currentUser: MockFirebaseUser | null = null;
-  let sentVerificationCalls: Array<{ uid: string; email: string; url?: string }> = [];
-  let signOutCount = 0;
-  let reloadCount = 0;
-  let simulateUnauthorizedDomainCount = 0;
-  let simulateTooManyRequestsOnSend = false;
+describe('VirIntern Auth — Mandatory Email Verification Removed', () => {
+  it('AuthContext removes sendEmailVerification, verification sign-outs, and login emailVerified blocks', () => {
+    const src = read('src/contexts/AuthContext.tsx');
+    assert.doesNotMatch(src, /sendEmailVerification/);
+    assert.doesNotMatch(src, /applyActionCode/);
+    assert.doesNotMatch(src, /auth\/email-not-verified/);
+    assert.doesNotMatch(src, /EMAIL_NOT_VERIFIED_LOGIN_MESSAGE/);
+    assert.doesNotMatch(src, /pendingVerificationEmail/);
+    assert.doesNotMatch(src, /if \(!fbUser\.emailVerified\)/);
+    assert.doesNotMatch(src, /if \(!cred\.user\.emailVerified\)/);
+    assert.doesNotMatch(src, /if \(!redirectCred\.user\.emailVerified\)/);
+    assert.doesNotMatch(src, /if \(!activeFbUser\.emailVerified\)/);
 
-  for (const u of initialUsers) {
-    usersByEmail.set(u.email.toLowerCase(), { ...u });
-    passwordsByEmail.set(u.email.toLowerCase(), 'StrongPass123!');
-    verifiedStatusStore.set(u.uid, u.emailVerified);
-  }
-
-  // Mock global localStorage for Node.js tests
-  const storageMap = new Map<string, string>();
-  (globalThis as any).localStorage = {
-    getItem: (k: string) => (storageMap.has(k) ? storageMap.get(k)! : null),
-    setItem: (k: string, v: string) => {
-      storageMap.set(k, String(v));
-    },
-    removeItem: (k: string) => {
-      storageMap.delete(k);
-    },
-  };
-
-  return {
-    getCurrentUser: () => currentUser,
-    getSignOutCount: () => signOutCount,
-    getReloadCount: () => reloadCount,
-    getSentVerifications: () => sentVerificationCalls,
-    setServerVerified: (email: string, verified: boolean) => {
-      const user = usersByEmail.get(email.toLowerCase());
-      if (user) {
-        verifiedStatusStore.set(user.uid, verified);
-      }
-    },
-    setUnauthorizedDomainOnce: () => {
-      simulateUnauthorizedDomainCount = 1;
-    },
-    setTooManyRequestsOnSend: (val: boolean) => {
-      simulateTooManyRequestsOnSend = val;
-    },
-    sdk: {
-      createUserWithEmailAndPassword: async (email: string, password: string) => {
-        const clean = email.toLowerCase().trim();
-        if (usersByEmail.has(clean)) {
-          const err = new Error('auth/email-already-in-use') as Error & { code: string };
-          err.code = 'auth/email-already-in-use';
-          throw err;
-        }
-        const user: MockFirebaseUser = {
-          uid: `uid_${usersByEmail.size + 1}`,
-          email: clean,
-          emailVerified: false,
-          displayName: null,
-        };
-        usersByEmail.set(clean, user);
-        passwordsByEmail.set(clean, password);
-        verifiedStatusStore.set(user.uid, false);
-        currentUser = user;
-        return { user };
-      },
-      signInWithEmailAndPassword: async (email: string, password: string) => {
-        const clean = email.toLowerCase().trim();
-        const stored = usersByEmail.get(clean);
-        if (!stored || passwordsByEmail.get(clean) !== password) {
-          const err = new Error('auth/invalid-credential') as Error & { code: string };
-          err.code = 'auth/invalid-credential';
-          throw err;
-        }
-        // Snapshot emailVerified before reload() just like Firebase SDK does
-        const sessionUser: MockFirebaseUser = { ...stored };
-        currentUser = sessionUser;
-        return { user: sessionUser };
-      },
-      updateProfile: async (user: MockFirebaseUser, profile: { displayName?: string }) => {
-        user.displayName = profile.displayName ?? user.displayName;
-        const stored = usersByEmail.get(user.email);
-        if (stored) stored.displayName = user.displayName;
-      },
-      sendEmailVerification: async (user: MockFirebaseUser, settings?: { url?: string }) => {
-        if (simulateTooManyRequestsOnSend) {
-          const err = new Error('Too many requests') as Error & { code: string };
-          err.code = 'auth/too-many-requests';
-          throw err;
-        }
-        if (settings?.url && simulateUnauthorizedDomainCount > 0) {
-          simulateUnauthorizedDomainCount -= 1;
-          const err = new Error('Domain not authorized') as Error & { code: string };
-          err.code = 'auth/unauthorized-domain';
-          throw err;
-        }
-        sentVerificationCalls.push({
-          uid: user.uid,
-          email: user.email,
-          url: settings?.url,
-        });
-      },
-      reload: async (user: MockFirebaseUser) => {
-        reloadCount += 1;
-        const latestVerified = verifiedStatusStore.get(user.uid) ?? false;
-        user.emailVerified = latestVerified;
-        const stored = usersByEmail.get(user.email);
-        if (stored) stored.emailVerified = latestVerified;
-      },
-      signOut: async () => {
-        signOutCount += 1;
-        currentUser = null;
-      },
-      getCurrentUser: () => currentUser,
-    },
-  };
-}
-
-describe('Firebase Email Verification System (All 7 Scenarios)', () => {
-  beforeEach(() => {
-    delete (globalThis as any).localStorage;
+    // Registration immediately resolves authenticated session
+    assert.match(src, /createUserWithEmailAndPassword/);
+    assert.match(src, /resolveAuthenticatedSession\(cred\.user,\s*\{\s*source:\s*'register'/);
+    // Login, Google Sign-In, and Logout remain intact
+    assert.match(src, /signInWithEmailAndPassword/);
+    assert.match(src, /signInWithPopup/);
+    assert.match(src, /signInWithRedirect/);
+    assert.match(src, /signOut/);
+    // Bootstrap admin email spoofing protection stays intact
+    assert.match(src, /isAuthorizedAdmin\(uid,\s*email,\s*emailVerified\)/);
+    assert.match(src, /isAuthorizedAdmin\(user\.uid,\s*user\.email,\s*Boolean\(firebaseUser\.emailVerified\)\)/);
   });
 
-  it('Scenario 1: New user signup creates account, sends verification email, stores signup role safely, and signs user out', async () => {
-    const env = createMockFirebaseSdk();
-    const res = await executeVerifiedEmailRegistration(
-      {
-        name: 'Ananya Sharma',
-        email: 'Ananya.Sharma@Example.com',
-        password: 'Password123!',
-        role: 'company',
-        referralCode: 'VIR9001',
-        origin: 'https://virintern.org',
-      },
-      env.sdk
-    );
-
-    assert.equal(res.requiresEmailVerification, true);
-    assert.equal(res.email, 'ananya.sharma@example.com');
-    assert.equal(res.message, EMAIL_VERIFICATION_SENT_MESSAGE);
-    assert.equal(env.getSentVerifications().length, 1);
-    assert.equal(
-      env.getSentVerifications()[0].url,
-      'https://virintern.org/?emailVerified=1'
-    );
-    // Critical: newly signed up unverified user MUST NOT stay signed in
-    assert.equal(env.getCurrentUser(), null);
-    assert.equal(env.getSignOutCount(), 1);
-
-    // Verify role/referral metadata is preserved without storing password
-    const pendingMeta = consumePendingSignupMetadata(res.uid);
-    assert.equal(pendingMeta?.role, 'company');
-    assert.equal(pendingMeta?.referredBy, 'VIR9001');
-    assert.equal(pendingMeta?.name, 'Ananya Sharma');
-    assert.equal((pendingMeta as any)?.password, undefined);
-
-    // Fallback check when custom action domain is not yet allowlisted in Firebase Console
-    env.setUnauthorizedDomainOnce();
-    const res2 = await executeVerifiedEmailRegistration(
-      {
-        name: 'Rohan Patel',
-        email: 'rohan@example.com',
-        password: 'Password123!',
-        origin: 'https://preview-unlisted.run.app',
-      },
-      env.sdk
-    );
-    assert.equal(res2.requiresEmailVerification, true);
-    assert.equal(env.getSentVerifications().length, 2);
-    assert.equal(env.getSentVerifications()[1].url, undefined);
-    assert.equal(env.getCurrentUser(), null);
+  it('AuthModal grants immediate access without verification screens or messages', () => {
+    const src = read('src/components/AuthModal.tsx');
+    assert.doesNotMatch(src, /verify-pending/);
+    assert.doesNotMatch(src, /Resend Verification Email/i);
+    assert.doesNotMatch(src, /Verify Your Email/i);
+    assert.doesNotMatch(src, /Verification email sent/i);
+    assert.doesNotMatch(src, /require email verification/i);
+    // Company/recruiter administrator verification copy stays intact and separate
+    assert.match(src, /Company accounts require administrator verification/i);
+    // Registration immediately calls onSuccess + onClose
+    assert.match(src, /const profile = await registerWithEmail\(/);
+    assert.match(src, /onSuccess\?\.\(profile\)/);
   });
 
-  it('Scenario 2: Unverified user tries to log in -> reload() checks emailVerified=false -> immediately signed out with exact error', async () => {
-    const env = createMockFirebaseSdk([
-      {
-        uid: 'uid_unverified_1',
-        email: 'unverified@virintern.org',
-        emailVerified: false,
-        displayName: 'Unverified Intern',
-      },
-    ]);
-
-    await assert.rejects(
-      async () =>
-        executeVerifiedEmailLogin(
-          { email: 'unverified@virintern.org', password: 'StrongPass123!' },
-          env.sdk
-        ),
-      (err: any) => {
-        assert.equal(err.message, EMAIL_NOT_VERIFIED_LOGIN_MESSAGE);
-        assert.equal(isEmailNotVerifiedError(err), true);
-        return true;
-      }
-    );
-
-    assert.equal(env.getReloadCount(), 1);
-    assert.equal(env.getSignOutCount(), 1);
-    assert.equal(env.getCurrentUser(), null);
+  it('App.tsx gates routes by authentication rather than email verification', () => {
+    const src = read('src/App.tsx');
+    assert.doesNotMatch(src, /isEmailVerified/);
+    assert.doesNotMatch(src, /isVerifiedSession/);
+    assert.doesNotMatch(src, /verifyEmailActionCode/);
+    assert.doesNotMatch(src, /parseEmailVerificationUrlParams/);
+    assert.doesNotMatch(src, /Please verify your email/i);
+    assert.match(src, /const isAuthenticatedSession = Boolean\(user && firebaseUser\);/);
   });
 
-  it('Scenario 3: User clicks Resend Verification Email -> sends new link cleanly and handles auth/too-many-requests', async () => {
-    const env = createMockFirebaseSdk([
-      {
-        uid: 'uid_unverified_2',
-        email: 'resend@virintern.org',
-        emailVerified: false,
-        displayName: 'Resend Tester',
-      },
-    ]);
-
-    const resendRes = await executeResendVerificationEmail(
-      {
-        email: 'resend@virintern.org',
-        password: 'StrongPass123!',
-        origin: 'https://virintern.org',
-      },
-      env.sdk
-    );
-
-    assert.equal(resendRes.status, 'sent');
-    assert.equal(env.getSentVerifications().length, 1);
-    assert.equal(env.getCurrentUser(), null);
-    assert.equal(env.getSignOutCount(), 1);
-
-    // Simulate Firebase rate limit on rapid resend
-    env.setTooManyRequestsOnSend(true);
-    await assert.rejects(
-      async () =>
-        executeResendVerificationEmail(
-          { email: 'resend@virintern.org', password: 'StrongPass123!' },
-          env.sdk
-        ),
-      (err: any) => {
-        assert.equal(err.code, 'auth/too-many-requests');
-        assert.ok(getFriendlyAuthErrorMessage(err).toLowerCase().includes('wait'));
-        return true;
-      }
-    );
-    // Still must not leave unverified user signed in!
-    assert.equal(env.getCurrentUser(), null);
+  it('Firebase client helper allows non-anonymous signed-in users without emailVerified', () => {
+    const src = read('src/firebase/firebase.ts');
+    const fnMatch = src.match(/export async function canQueryFirestoreWithAuth[\s\S]*?\n\}/);
+    assert.ok(fnMatch, 'canQueryFirestoreWithAuth should exist');
+    assert.doesNotMatch(fnMatch[0], /emailVerified/);
+    assert.match(fnMatch[0], /!auth\.currentUser\.isAnonymous/);
   });
 
-  it('Scenario 4 & 5: User verifies email (including verification URL action parsing) and logs in successfully', async () => {
-    const env = createMockFirebaseSdk([
-      {
-        uid: 'uid_verify_flow',
-        email: 'freshlyverified@virintern.org',
-        emailVerified: false,
-        displayName: 'Freshly Verified',
-      },
-    ]);
+  it('firestore.rules removes email_verified from isAuthenticated() while keeping it strictly for bootstrap admin email matching', () => {
+    const rules = read('firestore.rules');
+    const isAuthBlock = rules.match(/function isAuthenticated\(\)\s*\{[\s\S]*?\}/);
+    assert.ok(isAuthBlock, 'isAuthenticated function should exist');
+    assert.doesNotMatch(isAuthBlock[0], /email_verified/);
+    assert.match(isAuthBlock[0], /sign_in_provider != 'anonymous'/);
 
-    // Step 4a: Firebase verifyEmail action URL parsing
-    const parsedAction = parseEmailVerificationUrlParams('?mode=verifyEmail&oobCode=OOB_12345&lang=en');
-    assert.equal(parsedAction.isVerifyEmailAction, true);
-    assert.equal(parsedAction.oobCode, 'OOB_12345');
-
-    const parsedRedirect = parseEmailVerificationUrlParams('?emailVerified=1');
-    assert.equal(parsedRedirect.hasVerifiedRedirectFlag, true);
-
-    // Expired/invalid link friendly messages
-    assert.ok(
-      getFriendlyAuthErrorMessage({ code: 'auth/expired-action-code' })
-        .toLowerCase()
-        .includes('expired')
-    );
-    assert.ok(
-      getFriendlyAuthErrorMessage({ code: 'auth/invalid-action-code' })
-        .toLowerCase()
-        .includes('invalid')
-    );
-
-    // Step 4b: Server marks user emailVerified=true -> reload() picks it up and login succeeds
-    env.setServerVerified('freshlyverified@virintern.org', true);
-    const loggedInUser = await executeVerifiedEmailLogin(
-      { email: 'freshlyverified@virintern.org', password: 'StrongPass123!' },
-      env.sdk
-    );
-    assert.equal(loggedInUser.uid, 'uid_verify_flow');
-    assert.equal(loggedInUser.emailVerified, true);
-    assert.equal(env.getCurrentUser()?.uid, 'uid_verify_flow');
-    assert.equal(env.getSignOutCount(), 0);
+    const isAdminBlock = rules.match(/function isAdmin\(\)\s*\{[\s\S]*?\}/);
+    assert.ok(isAdminBlock, 'isAdmin function should exist');
+    // Email-string-only bootstrap admin check must still require email_verified == true
+    assert.match(isAdminBlock[0], /request\.auth\.token\.email_verified == true/);
+    // Hardcoded UIDs and /adminUsers/{uid} remain active
+    assert.match(isAdminBlock[0], /isActiveAdminDoc\(request\.auth\.uid\)/);
   });
 
-  it('Scenario 6: ActionCodeSettings and Google Sign-In verified flow', () => {
-    const settings = buildVerificationActionCodeSettings('https://virintern.vercel.app/');
-    assert.deepEqual(settings, {
-      url: 'https://virintern.vercel.app/?emailVerified=1',
-      handleCodeInApp: false,
-    });
-    assert.equal(buildVerificationActionCodeSettings(''), undefined);
+  it('server.ts allows unverified non-anonymous tokens while keeping admin email spoofing protection intact', () => {
+    const serverSrc = read('server.ts');
+    const verifyBlock = serverSrc.match(/async function verifyFirebaseAuthRequest[\s\S]*?\n\}/);
+    assert.ok(verifyBlock, 'verifyFirebaseAuthRequest should exist');
+    assert.doesNotMatch(verifyBlock[0], /jwtPayload\.email_verified === false/);
+    assert.doesNotMatch(verifyBlock[0], /acct\.emailVerified !== true/);
+    assert.match(verifyBlock[0], /sign_in_provider === 'anonymous'/);
+    assert.match(verifyBlock[0], /acct\.disabled === true/);
 
-    // Verify AuthContext preserves Google Sign-In without sending unnecessary verification emails for verified Google accounts
-    const authCtxSource = fs.readFileSync(
-      path.resolve(process.cwd(), 'src/contexts/AuthContext.tsx'),
-      'utf8'
-    );
-    assert.match(authCtxSource, /signInWithPopup\(firebaseAuth, googleProvider\)/);
-    assert.match(authCtxSource, /getRedirectResult\(auth\)/);
-    assert.match(authCtxSource, /if \(!cred\.user\.emailVerified\)/);
-  });
-
-  it('Scenario 7: Direct protected route access & Firestore rules block unverified users', () => {
-    // Direct URL parsing marks /dashboard, /admin, /company, /career, /opportunities, /profile and ?tab=career as protected
-    assert.equal(isProtectedAppTab(parseOfficialRoute('/dashboard', '').tab), true);
-    assert.equal(isProtectedAppTab(parseOfficialRoute('/admin', '').tab), true);
-    assert.equal(isProtectedAppTab(parseOfficialRoute('/company', '').tab), true);
-    assert.equal(isProtectedAppTab(parseOfficialRoute('/', '?tab=career').tab), true);
-    assert.equal(isProtectedAppTab(parseOfficialRoute('/', '?tab=opportunities').tab), true);
-    assert.equal(isProtectedAppTab(parseOfficialRoute('/domains', '').tab), false);
-    assert.equal(isProtectedAppTab(parseOfficialRoute('/store', '').tab), false);
-
-    // Static verification that Firestore rules require email_verified == true in isAuthenticated()
-    const rulesSource = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8');
-    assert.match(
-      rulesSource,
-      /function isAuthenticated\(\)\s*\{\s*return request\.auth != null &&[\s\S]*?request\.auth\.token\.email_verified == true;\s*\}/
-    );
-
-    // Verify AuthContext guards session resolution and Firestore helper checks emailVerified
-    const authCtxSource = fs.readFileSync(
-      path.resolve(process.cwd(), 'src/contexts/AuthContext.tsx'),
-      'utf8'
-    );
-    assert.match(authCtxSource, /if \(!fbUser\.emailVerified\)/);
-    const fbSource = fs.readFileSync(path.resolve(process.cwd(), 'src/firebase/firebase.ts'), 'utf8');
-    assert.match(fbSource, /auth\.currentUser\.emailVerified/);
-
-    // Verify savePendingSignupMetadata does not write passwords
-    createMockFirebaseSdk();
-    savePendingSignupMetadata('uid_safe', {
-      name: 'Safe User',
-      role: 'student',
-      referredBy: 'VIR1111',
-    });
-    const consumed = consumePendingSignupMetadata('uid_safe');
-    assert.equal(consumed?.role, 'student');
-    assert.equal(consumed?.referredBy, 'VIR1111');
-    assert.equal(consumePendingSignupMetadata('uid_safe'), null);
+    const adminFnBlock = serverSrc.match(/function isServerAuthorizedAdmin\([\s\S]*?\n\}/);
+    assert.ok(adminFnBlock, 'isServerAuthorizedAdmin should exist');
+    assert.match(adminFnBlock[0], /if \(email && emailVerified\)/);
   });
 });

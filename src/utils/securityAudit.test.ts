@@ -23,7 +23,9 @@ function makeJwt(payload: Record<string, any>): string {
       .replace(/=/g, '')
       .replace(/\+/g, '-')
       .replace(/\//g, '_');
-  return `${encode({ alg: 'RS256', typ: 'JWT' })}.${encode(payload)}.test_sig`;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const fullPayload = { iat: nowSec - 60, aud: 'virintern-a327c', ...payload };
+  return `${encode({ alg: 'RS256', typ: 'JWT' })}.${encode(fullPayload)}.test_sig`;
 }
 
 interface MockIdentity {
@@ -716,10 +718,15 @@ describe('VirIntern Enterprise Security Audit Suite', () => {
     }
     assert.equal(hit429, true, 'Expected rate limiter to trigger HTTP 429 after burst');
 
-    // Unverified Firebase ID token (emailVerified=false) must be rejected with HTTP 401
-    const unverifiedProfileRes = await reqJson('GET', '/api/users/unverified_uid_999', {
+    // Unverified non-anonymous Firebase ID token is now allowed (no mandatory email verification),
+    // while owner-based RBAC still prevents reading another user's profile.
+    const ownProfileRes = await reqJson('GET', '/api/users/unverified_uid_999', {
       token: TOKEN_UNVERIFIED,
     });
-    assert.equal(unverifiedProfileRes.status, 401);
+    assert.notEqual(ownProfileRes.status, 401);
+    const otherProfileRes = await reqJson('GET', '/api/users/student_uid_123', {
+      token: TOKEN_UNVERIFIED,
+    });
+    assert.equal(otherProfileRes.status, 403);
   });
 });
