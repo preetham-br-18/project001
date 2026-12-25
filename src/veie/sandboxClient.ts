@@ -20,6 +20,73 @@ export interface SandboxClientConfig {
   environmentImage: string;
 }
 
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+
+export function validateSandboxRunnerUrl(rawUrl: string): {
+  valid: boolean;
+  normalizedUrl: string;
+  reason?: string;
+} {
+  const trimmed = String(rawUrl || '').trim().replace(/\/+$/, '');
+  if (!trimmed) return { valid: false, normalizedUrl: '', reason: 'SANDBOX_RUNNER_URL is empty.' };
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { valid: false, normalizedUrl: '', reason: 'SANDBOX_RUNNER_URL is not a valid URL.' };
+  }
+
+  if (parsed.username || parsed.password) {
+    return {
+      valid: false,
+      normalizedUrl: '',
+      reason: 'SANDBOX_RUNNER_URL must not embed URL credentials.',
+    };
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  if (
+    host === '169.254.169.254' ||
+    host === 'metadata.google.internal' ||
+    host === 'metadata.goog' ||
+    host.endsWith('.internal')
+  ) {
+    return {
+      valid: false,
+      normalizedUrl: '',
+      reason: 'SANDBOX_RUNNER_URL cannot point to cloud metadata or internal hostnames.',
+    };
+  }
+
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return {
+      valid: false,
+      normalizedUrl: '',
+      reason: 'SANDBOX_RUNNER_URL must use https:// (or http:// only on loopback in development).',
+    };
+  }
+
+  const isLoopback = LOOPBACK_HOSTS.has(host);
+  if (parsed.protocol === 'http:' && !isLoopback) {
+    return {
+      valid: false,
+      normalizedUrl: '',
+      reason: 'Remote SANDBOX_RUNNER_URL must use HTTPS.',
+    };
+  }
+
+  if (process.env.NODE_ENV === 'production' && parsed.protocol !== 'https:') {
+    return {
+      valid: false,
+      normalizedUrl: '',
+      reason: 'Production SANDBOX_RUNNER_URL must use HTTPS.',
+    };
+  }
+
+  return { valid: true, normalizedUrl: `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '') };
+}
+
 export function getSandboxClientConfig(overrideUrl?: string): SandboxClientConfig {
   const runnerUrl = String(overrideUrl || process.env.SANDBOX_RUNNER_URL || '')
     .trim()
@@ -49,6 +116,9 @@ export async function checkSandboxRunnerHealth(overrideUrl?: string): Promise<{
   runnerUrl: string;
   environmentImage: string;
   environmentFingerprint: string;
+  authRequired?: boolean;
+  nonRoot?: boolean;
+  networkPolicy?: string;
   reason?: string;
 }> {
   const cfg = getSandboxClientConfig(overrideUrl);
@@ -65,8 +135,33 @@ export async function checkSandboxRunnerHealth(overrideUrl?: string): Promise<{
     };
   }
 
+  const urlCheck = validateSandboxRunnerUrl(cfg.runnerUrl);
+  if (!urlCheck.valid) {
+    return {
+      available: false,
+      configured: true,
+      optional: true,
+      runnerUrl: '',
+      environmentImage: cfg.environmentImage,
+      environmentFingerprint: computeExpectedEnvironmentFingerprint(cfg.environmentImage),
+      reason: urlCheck.reason || 'Invalid SANDBOX_RUNNER_URL configuration.',
+    };
+  }
+
+  if (process.env.NODE_ENV === 'production' && !cfg.runnerToken) {
+    return {
+      available: false,
+      configured: true,
+      optional: true,
+      runnerUrl: urlCheck.normalizedUrl,
+      environmentImage: cfg.environmentImage,
+      environmentFingerprint: computeExpectedEnvironmentFingerprint(cfg.environmentImage),
+      reason: 'SANDBOX_RUNNER_TOKEN is required in production before dispatching code execution.',
+    };
+  }
+
   try {
-    const resp = await fetch(`${cfg.runnerUrl}/health`, {
+    const resp = await fetch(`${urlCheck.normalizedUrl}/health`, {
       signal: AbortSignal.timeout(3000),
     });
     if (!resp.ok) {
@@ -74,7 +169,7 @@ export async function checkSandboxRunnerHealth(overrideUrl?: string): Promise<{
         available: false,
         configured: true,
         optional: true,
-        runnerUrl: cfg.runnerUrl,
+        runnerUrl: urlCheck.normalizedUrl,
         environmentImage: cfg.environmentImage,
         environmentFingerprint: computeExpectedEnvironmentFingerprint(cfg.environmentImage),
         reason: `Sandbox runner health check returned HTTP ${resp.status}.`,
@@ -85,18 +180,21 @@ export async function checkSandboxRunnerHealth(overrideUrl?: string): Promise<{
       available: Boolean(json?.ok),
       configured: true,
       optional: true,
-      runnerUrl: cfg.runnerUrl,
+      runnerUrl: urlCheck.normalizedUrl,
       environmentImage: String(json?.environmentImage || cfg.environmentImage),
       environmentFingerprint: String(
         json?.environmentFingerprint || computeExpectedEnvironmentFingerprint(cfg.environmentImage)
       ),
+      authRequired: typeof json?.authRequired === 'boolean' ? json.authRequired : undefined,
+      nonRoot: typeof json?.nonRoot === 'boolean' ? json.nonRoot : undefined,
+      networkPolicy: json?.networkPolicy ? String(json.networkPolicy) : undefined,
     };
   } catch (err: any) {
     return {
       available: false,
       configured: true,
       optional: true,
-      runnerUrl: cfg.runnerUrl,
+      runnerUrl: urlCheck.normalizedUrl,
       environmentImage: cfg.environmentImage,
       environmentFingerprint: computeExpectedEnvironmentFingerprint(cfg.environmentImage),
       reason: err?.message || 'Unable to reach isolated sandbox runner.',
@@ -121,6 +219,15 @@ export async function executeInIsolatedSandbox(
       'SANDBOX_RUNNER_URL is not configured. Untrusted student code cannot be executed inside the main API or Vercel serverless function.'
     );
   }
+  const urlCheck = validateSandboxRunnerUrl(cfg.runnerUrl);
+  if (!urlCheck.valid) {
+    throw new Error(urlCheck.reason || 'Invalid SANDBOX_RUNNER_URL configuration.');
+  }
+  if (process.env.NODE_ENV === 'production' && !runnerToken) {
+    throw new Error(
+      'SANDBOX_RUNNER_TOKEN is required in production to authenticate sandbox execution requests.'
+    );
+  }
   if (typeof fetchFn !== 'function') {
     throw new Error('Fetch implementation unavailable for sandbox runner RPC.');
   }
@@ -132,7 +239,7 @@ export async function executeInIsolatedSandbox(
     headers.Authorization = `Bearer ${runnerToken}`;
   }
 
-  const resp = await fetchFn(`${cfg.runnerUrl}/execute`, {
+  const resp = await fetchFn(`${urlCheck.normalizedUrl}/execute`, {
     method: 'POST',
     headers,
     body: JSON.stringify(request),

@@ -682,8 +682,8 @@ console.log('FORMAT_V2_OK');`,
       });
       assert.equal(overrideDenied.status, 403);
 
-      // Valid student evaluation via isolated sandbox -> issues signed credential
-      const evalResp = await fetch(`${baseUrl}/api/veie/evaluate`, {
+      // Student cannot inject client-supplied testCases or rubricRequirements
+      const customTestsDenied = await fetch(`${baseUrl}/api/veie/evaluate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-test-role': 'student' },
         body: JSON.stringify({
@@ -694,9 +694,47 @@ console.log('FORMAT_V2_OK');`,
           rubricRequirements: SAMPLE_RUBRIC,
         }),
       });
+      assert.equal(customTestsDenied.status, 403);
+
+      // Admin publishes a server-controlled immutable assessment definition
+      const createAsmtResp = await fetch(`${baseUrl}/api/veie/admin/assessments`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-test-role': 'admin' },
+        body: JSON.stringify({
+          assessmentId: 'demo-order-asmt',
+          title: 'Demo Order Assessment',
+          domainId: 'software-engineering',
+          domainName: 'Software Engineering',
+          status: 'published',
+          mandatoryHiddenTests: false,
+          publicTests: SAMPLE_TESTS,
+          rubricRequirements: SAMPLE_RUBRIC,
+        }),
+      });
+      assert.equal(createAsmtResp.status, 201);
+
+      // Valid student evaluation using server-controlled assessmentId -> issues signed credential
+      const evalResp = await fetch(`${baseUrl}/api/veie/evaluate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-test-role': 'student' },
+        body: JSON.stringify({
+          assessmentId: 'demo-order-asmt',
+          repositoryUrl: 'https://github.com/virintern-rd/demo',
+          commitSha: '1111111111111111111111111111111111111111',
+          files: SAMPLE_FILES_V1,
+          aiDisclosure: {
+            level: 'assisted',
+            toolsUsed: ['Editor autocomplete'],
+            notes: 'Verified pricing edge cases manually.',
+          },
+        }),
+      });
       assert.equal(evalResp.status, 200);
       const evalJson: any = await evalResp.json();
       const credId = evalJson.credential.payload.credentialId;
+      assert.equal(evalJson.credential.payload.assessmentId, 'demo-order-asmt');
+      assert.equal(evalJson.credential.payload.assessmentVersion, 1);
+      assert.ok(evalJson.integritySummary?.vivaPrompts?.length > 0);
 
       // Public verification succeeds without auth and leaks zero PII
       const verifyResp = await fetch(`${baseUrl}/api/veie/verify/${encodeURIComponent(credId)}`);

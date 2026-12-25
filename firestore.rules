@@ -1640,5 +1640,22 @@ service cloud.firestore {
         incoming().eventId == eventId;
       allow update, delete: if false;
     }
+
+    // Strictly server-only collections (service account REST API only; zero client reads or writes)
+    match /veieAssessments_private/{assessmentId} {
+      allow read, write: if false;
+    }
+
+    match /veieHiddenCommitments/{commitmentId} {
+      allow read, write: if false;
+    }
+
+    match /veieKeyring/{keyId} {
+      allow read, write: if false;
+    }
+
+    match /razorpayWebhookEvents/{eventId} {
+      allow read, write: if false;
+    }
   }
 }

@@ -9,6 +9,13 @@ app.use(express.json({ limit: '4mb' }));
 
 const RUNNER_TOKEN = String(process.env.SANDBOX_RUNNER_TOKEN || '').trim();
 const ENV_IMAGE = String(process.env.VEIE_SANDBOX_IMAGE || 'veie-node22-minimal:1.0').trim();
+const RUNNER_HOST = String(process.env.SANDBOX_RUNNER_HOST || '127.0.0.1').trim() || '127.0.0.1';
+
+if (process.env.NODE_ENV === 'production' && !RUNNER_TOKEN) {
+  throw new Error(
+    '[VEIE-SANDBOX] Refusing to start in production without SANDBOX_RUNNER_TOKEN configured.'
+  );
+}
 
 function verifyRunnerAuth(req: express.Request): boolean {
   if (!RUNNER_TOKEN) {
@@ -33,7 +40,9 @@ app.get('/health', (_req, res) => {
     service: 'veie-isolated-sandbox-runner',
     environmentImage: ENV_IMAGE,
     environmentFingerprint: computeEnvironmentFingerprint(ENV_IMAGE),
-    networkPolicy: 'restricted',
+    networkPolicy: 'none',
+    authRequired: Boolean(RUNNER_TOKEN) || process.env.NODE_ENV === 'production',
+    nonRoot: typeof process.getuid === 'function' ? process.getuid() !== 0 : true,
     timestamp: new Date().toISOString(),
   });
 });
@@ -68,8 +77,8 @@ app.post('/execute', async (req, res) => {
 
 const port = parseInt(process.env.SANDBOX_RUNNER_PORT || '4100', 10);
 if (!process.env.VEIE_SANDBOX_NO_LISTEN) {
-  app.listen(port, '127.0.0.1', () => {
-    console.log(`[VEIE-SANDBOX] Isolated execution runner listening on http://127.0.0.1:${port}`);
+  app.listen(port, RUNNER_HOST, () => {
+    console.log(`[VEIE-SANDBOX] Isolated execution runner listening on http://${RUNNER_HOST}:${port}`);
   });
 }
 

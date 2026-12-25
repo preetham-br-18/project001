@@ -357,6 +357,9 @@ export interface VeieSignedCredentialPayload {
   domainId: string;
   domainName: string;
   rubricVersion: string;
+  assessmentId?: string;
+  assessmentVersion?: number;
+  assessmentDigest?: string;
   commitSha: string;
   repositoryUrl: string;
   sourceSnapshotId: string;

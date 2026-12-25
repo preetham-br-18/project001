@@ -28,12 +28,13 @@ const COMPANY_APPROVED_UID = 'sync_company_approved_uid';
 const COMPANY_PENDING_UID = 'sync_company_pending_uid';
 const ADMIN_UID = 'sync_claims_admin_uid';
 
-const futureExp = Math.floor(Date.now() / 1000) + 3600;
-const TOKEN_STUDENT_A = makeJwt({ sub: STUDENT_A_UID, exp: futureExp, firebase: { sign_in_provider: 'password' } });
-const TOKEN_STUDENT_B = makeJwt({ sub: STUDENT_B_UID, exp: futureExp, firebase: { sign_in_provider: 'google.com' } });
-const TOKEN_COMPANY_APPROVED = makeJwt({ sub: COMPANY_APPROVED_UID, exp: futureExp, firebase: { sign_in_provider: 'password' } });
-const TOKEN_COMPANY_PENDING = makeJwt({ sub: COMPANY_PENDING_UID, exp: futureExp, firebase: { sign_in_provider: 'password' } });
-const TOKEN_ADMIN = makeJwt({ sub: ADMIN_UID, exp: futureExp, admin: true, role: 'admin', firebase: { sign_in_provider: 'google.com' } });
+const issuedAt = Math.floor(Date.now() / 1000) - 60;
+const futureExp = issuedAt + 3660;
+const TOKEN_STUDENT_A = makeJwt({ sub: STUDENT_A_UID, aud: 'virintern-a327c', iat: issuedAt, exp: futureExp, firebase: { sign_in_provider: 'password' } });
+const TOKEN_STUDENT_B = makeJwt({ sub: STUDENT_B_UID, aud: 'virintern-a327c', iat: issuedAt, exp: futureExp, firebase: { sign_in_provider: 'google.com' } });
+const TOKEN_COMPANY_APPROVED = makeJwt({ sub: COMPANY_APPROVED_UID, aud: 'virintern-a327c', iat: issuedAt, exp: futureExp, firebase: { sign_in_provider: 'password' } });
+const TOKEN_COMPANY_PENDING = makeJwt({ sub: COMPANY_PENDING_UID, aud: 'virintern-a327c', iat: issuedAt, exp: futureExp, firebase: { sign_in_provider: 'password' } });
+const TOKEN_ADMIN = makeJwt({ sub: ADMIN_UID, aud: 'virintern-a327c', iat: issuedAt, exp: futureExp, admin: true, role: 'admin', firebase: { sign_in_provider: 'google.com' } });
 
 const IDENTITIES: Record<string, any> = {
   [TOKEN_STUDENT_A]: {

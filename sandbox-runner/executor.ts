@@ -25,8 +25,16 @@ const DISALLOWED_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
     reason: 'Outbound network fetch() calls are blocked inside VEIE sandbox execution.',
   },
   {
-    pattern: /\/etc\/passwd|metadata\.google\.internal|169\.254\.169\.254/,
+    pattern: /\/etc\/passwd|\/proc\/self\/environ|metadata\.google\.internal|169\.254\.169\.254/,
     reason: 'Access to host metadata or sensitive system paths is prohibited.',
+  },
+  {
+    pattern: /\bprocess\s*\.\s*(?:mainModule|binding|dlopen)\b|\bmodule\s*\.\s*constructor\b|\bcreateRequire\s*\(/,
+    reason: 'Native binding or module-loader escape vectors are blocked inside VEIE sandbox.',
+  },
+  {
+    pattern: /\bglobalThis\s*\[\s*['"]fetch['"]\s*\]|\bimport\s*\(\s*['"](?:node:)?(?:child_process|net|dgram|tls|http2?|https)['"]\s*\)/,
+    reason: 'Dynamic network or subprocess imports are blocked inside VEIE sandbox.',
   },
 ];
 
@@ -41,8 +49,13 @@ export function computeEnvironmentFingerprint(environmentImage: string): string 
   return crypto.createHash('sha256').update(payload).digest('hex');
 }
 
-function sanitizeExcerpt(raw: string, maxChars = 4000): string {
-  const clean = String(raw || '').replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '');
+function sanitizeExcerpt(raw: string, maxChars = 4000, secretsToScrub: string[] = []): string {
+  let clean = String(raw || '').replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '');
+  for (const secret of secretsToScrub) {
+    if (secret && secret.length >= 6) {
+      clean = clean.split(secret).join('[REDACTED_SEED]');
+    }
+  }
   if (clean.length <= maxChars) return clean;
   return `${clean.slice(0, maxChars)}\n...[truncated ${clean.length - maxChars} chars]`;
 }
@@ -167,12 +180,13 @@ export async function runIsolatedSandboxTest(
       const escapedArgs = [entryRel, ...userArgs]
         .map((a) => `'${a.replace(/'/g, "'\\''")}'`)
         .join(' ');
+      const maxFileBlocks = Math.max(128, limits.maxDiskKb * 2); // 512-byte blocks
       const child = usePosixUlimit
         ? spawn(
             '/bin/sh',
             [
               '-c',
-              `ulimit -t ${limits.maxCpuSeconds} 2>/dev/null || true; exec "${process.execPath}" ${escapedArgs}`,
+              `ulimit -t ${limits.maxCpuSeconds} 2>/dev/null || true; ulimit -f ${maxFileBlocks} 2>/dev/null || true; ulimit -u ${Math.max(16, limits.maxProcesses * 4)} 2>/dev/null || true; exec "${process.execPath}" ${escapedArgs}`,
             ],
             {
               cwd: workspaceDir,
@@ -247,8 +261,16 @@ export async function runIsolatedSandboxTest(
       passed: !timedOut && !killedByLimit && exitCode === 0,
       timedOut,
       killedByLimit,
-      buildOutputExcerpt: sanitizeExcerpt(`Exit=${exitCode}; disk=${diskUsedKb}KB; env=${environmentFingerprint.slice(0, 12)}`),
-      testOutputExcerpt: sanitizeExcerpt(combinedOutput || (exitCode === 0 ? 'Test passed cleanly.' : 'No output.')),
+      buildOutputExcerpt: sanitizeExcerpt(
+        `Exit=${exitCode}; disk=${diskUsedKb}KB; env=${environmentFingerprint.slice(0, 12)}`,
+        4000,
+        request.inputSeed ? [request.inputSeed] : []
+      ),
+      testOutputExcerpt: sanitizeExcerpt(
+        combinedOutput || (exitCode === 0 ? 'Test passed cleanly.' : 'No output.'),
+        4000,
+        request.inputSeed ? [request.inputSeed] : []
+      ),
       outputDigest,
       resourceUsage: {
         wallTimeMs: elapsedMs,

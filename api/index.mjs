@@ -4,7 +4,7 @@ import path5 from "path";
 import { GoogleGenAI, Type } from "@google/genai";
 import dotenv from "dotenv";
 import fs3 from "fs";
-import crypto6 from "crypto";
+import crypto7 from "crypto";
 import Razorpay from "razorpay";
 
 // src/utils/razorpayUtils.ts
@@ -276,6 +276,189 @@ function stripPrivateShortlistFields(record) {
   const { privateNotes: _pn, studentEmail: _se, ...studentSafe } = record;
   return studentSafe;
 }
+
+// src/veie/firestoreAdapter.ts
+import crypto2 from "crypto";
+function base64UrlEncode(input) {
+  return Buffer.from(input).toString("base64").replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
+}
+function encodeFirestoreValue(value) {
+  if (value === null || value === void 0) return { nullValue: null };
+  if (typeof value === "boolean") return { booleanValue: value };
+  if (typeof value === "number") {
+    if (Number.isInteger(value) && Number.isSafeInteger(value)) {
+      return { integerValue: String(value) };
+    }
+    return { doubleValue: Number.isFinite(value) ? value : 0 };
+  }
+  if (typeof value === "string") return { stringValue: value };
+  if (Array.isArray(value)) {
+    return { arrayValue: { values: value.map(encodeFirestoreValue) } };
+  }
+  if (typeof value === "object") {
+    const fields = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (v === void 0) continue;
+      fields[k] = encodeFirestoreValue(v);
+    }
+    return { mapValue: { fields } };
+  }
+  return { stringValue: String(value) };
+}
+function decodeFirestoreValue(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  if ("nullValue" in raw) return null;
+  if ("booleanValue" in raw) return Boolean(raw.booleanValue);
+  if ("integerValue" in raw) return Number(raw.integerValue);
+  if ("doubleValue" in raw) return Number(raw.doubleValue);
+  if ("stringValue" in raw) return String(raw.stringValue);
+  if ("timestampValue" in raw) return String(raw.timestampValue);
+  if ("arrayValue" in raw) {
+    return Array.isArray(raw.arrayValue?.values) ? raw.arrayValue.values.map(decodeFirestoreValue) : [];
+  }
+  if ("mapValue" in raw) {
+    const out = {};
+    const fields = raw.mapValue?.fields || {};
+    for (const [k, v] of Object.entries(fields)) {
+      out[k] = decodeFirestoreValue(v);
+    }
+    return out;
+  }
+  return null;
+}
+var VeieFirestoreAdapter = class {
+  cachedToken = null;
+  getServiceAccountJson() {
+    return String(
+      process.env.FIREBASE_SERVICE_ACCOUNT_JSON || process.env.GOOGLE_SERVICE_ACCOUNT_JSON || ""
+    ).trim();
+  }
+  isConfigured() {
+    const raw = this.getServiceAccountJson();
+    if (!raw.startsWith("{")) return false;
+    try {
+      const parsed = JSON.parse(raw);
+      return Boolean(parsed?.client_email && parsed?.private_key);
+    } catch {
+      return false;
+    }
+  }
+  resolveProjectId() {
+    const envProject = String(
+      process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || ""
+    ).trim();
+    if (envProject) return envProject;
+    try {
+      const parsed = JSON.parse(this.getServiceAccountJson());
+      if (parsed?.project_id) return String(parsed.project_id).trim();
+    } catch {
+    }
+    return "virintern-a327c";
+  }
+  resolveDatabaseId() {
+    return String(process.env.VITE_FIREBASE_DATABASE_ID || "(default)").trim() || "(default)";
+  }
+  async getAccessToken() {
+    if (this.cachedToken && this.cachedToken.expiresAt > Date.now() + 6e4) {
+      return this.cachedToken.token;
+    }
+    const raw = this.getServiceAccountJson();
+    if (!raw.startsWith("{")) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed.client_email || !parsed.private_key) return null;
+      const nowSec = Math.floor(Date.now() / 1e3);
+      const header = base64UrlEncode(JSON.stringify({ alg: "RS256", typ: "JWT" }));
+      const payload = base64UrlEncode(
+        JSON.stringify({
+          iss: parsed.client_email,
+          scope: "https://www.googleapis.com/auth/datastore",
+          aud: parsed.token_uri || "https://oauth2.googleapis.com/token",
+          exp: nowSec + 3600,
+          iat: nowSec
+        })
+      );
+      const signingInput = `${header}.${payload}`;
+      const signer = crypto2.createSign("RSA-SHA256");
+      signer.update(signingInput);
+      const signature = base64UrlEncode(signer.sign(parsed.private_key));
+      const assertion = `${signingInput}.${signature}`;
+      const tokenRes = await fetch(parsed.token_uri || "https://oauth2.googleapis.com/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+          assertion
+        }).toString(),
+        signal: AbortSignal.timeout(5e3)
+      });
+      if (!tokenRes.ok) return null;
+      const tokenData = await tokenRes.json().catch(() => ({}));
+      if (!tokenData?.access_token) return null;
+      const expiresInSec = Number(tokenData.expires_in || 3600);
+      this.cachedToken = {
+        token: String(tokenData.access_token),
+        expiresAt: Date.now() + Math.max(60, expiresInSec) * 1e3
+      };
+      return this.cachedToken.token;
+    } catch {
+      return null;
+    }
+  }
+  buildDocUrl(collection, docId) {
+    const projectId = encodeURIComponent(this.resolveProjectId());
+    const dbId = encodeURIComponent(this.resolveDatabaseId());
+    const col = encodeURIComponent(collection);
+    const id = encodeURIComponent(docId);
+    return `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${dbId}/documents/${col}/${id}`;
+  }
+  async saveDocument(collection, docId, data) {
+    if (!this.isConfigured()) return false;
+    const token = await this.getAccessToken();
+    if (!token) return false;
+    try {
+      const fields = {};
+      for (const [k, v] of Object.entries(data)) {
+        if (v === void 0) continue;
+        fields[k] = encodeFirestoreValue(v);
+      }
+      const resp = await fetch(this.buildDocUrl(collection, docId), {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({ fields }),
+        signal: AbortSignal.timeout(5e3)
+      });
+      return resp.ok;
+    } catch {
+      return false;
+    }
+  }
+  async getDocument(collection, docId) {
+    if (!this.isConfigured()) return null;
+    const token = await this.getAccessToken();
+    if (!token) return null;
+    try {
+      const resp = await fetch(this.buildDocUrl(collection, docId), {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(5e3)
+      });
+      if (!resp.ok) return null;
+      const json = await resp.json().catch(() => null);
+      if (!json?.fields) return null;
+      const out = {};
+      for (const [k, v] of Object.entries(json.fields)) {
+        out[k] = decodeFirestoreValue(v);
+      }
+      return out;
+    } catch {
+      return null;
+    }
+  }
+};
+var defaultVeieFirestoreAdapter = new VeieFirestoreAdapter();
 
 // src/utils/storeAssetSecurity.ts
 import path from "path";
@@ -1733,12 +1916,12 @@ var VEIE_SCHEMA_VERSION = "1.0.0";
 var VEIE_SIGNATURE_VERSION = "veie-ed25519-v1";
 
 // src/veie/cryptoEvidence.ts
-import crypto3 from "crypto";
+import crypto4 from "crypto";
 import fs from "fs";
 import path2 from "path";
 
 // src/veie/sourceCapture.ts
-import crypto2 from "crypto";
+import crypto3 from "crypto";
 var IMMUTABLE_COMMIT_SHA_REGEX = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/i;
 var GITHUB_SLUG_REGEX = /^[a-zA-Z0-9._-]+$/;
 var LOCKFILE_BASENAMES = /* @__PURE__ */ new Set([
@@ -1765,7 +1948,7 @@ var BUILD_CONFIG_BASENAMES = /* @__PURE__ */ new Set([
   "dockerfile"
 ]);
 function sha256Hex(input) {
-  return crypto2.createHash("sha256").update(input).digest("hex");
+  return crypto3.createHash("sha256").update(input).digest("hex");
 }
 function isImmutableCommitSha(ref) {
   return IMMUTABLE_COMMIT_SHA_REGEX.test(String(ref || "").trim());
@@ -2051,14 +2234,14 @@ function verifyEvidenceLeafDigest(leaf) {
 }
 function hashMerkleLeaf(leafDigestHex) {
   const payload = Buffer.from(leafDigestHex, "hex");
-  return crypto3.createHash("sha256").update(Buffer.concat([Buffer.from([0]), payload])).digest();
+  return crypto4.createHash("sha256").update(Buffer.concat([Buffer.from([0]), payload])).digest();
 }
 function hashMerkleInternal(left, right) {
-  return crypto3.createHash("sha256").update(Buffer.concat([Buffer.from([1]), left, right])).digest();
+  return crypto4.createHash("sha256").update(Buffer.concat([Buffer.from([1]), left, right])).digest();
 }
 function buildMerkleTree(leaves) {
   if (leaves.length === 0) {
-    const emptyRoot = crypto3.createHash("sha256").update(Buffer.from([0])).digest("hex");
+    const emptyRoot = crypto4.createHash("sha256").update(Buffer.from([0])).digest("hex");
     return { rootHash: emptyRoot, inclusionProofs: {} };
   }
   let currentLevel = leaves.map((l) => hashMerkleLeaf(l.leafDigest));
@@ -2115,7 +2298,7 @@ function verifyMerkleInclusionProof(leaf, proof, expectedRootHash) {
   return acc.toString("hex") === expectedRootHash;
 }
 function generateEd25519KeyRecord(customKeyId) {
-  const { publicKey, privateKey } = crypto3.generateKeyPairSync("ed25519", {
+  const { publicKey, privateKey } = crypto4.generateKeyPairSync("ed25519", {
     publicKeyEncoding: { type: "spki", format: "pem" },
     privateKeyEncoding: { type: "pkcs8", format: "pem" }
   });
@@ -2168,7 +2351,7 @@ var VeieKeyringManager = class {
     }
     if (envPriv) {
       const normalizedPem = envPriv.replace(/\\n/g, "\n");
-      const pubPem = crypto3.createPublicKey(normalizedPem).export({ type: "spki", format: "pem" }).toString();
+      const pubPem = crypto4.createPublicKey(normalizedPem).export({ type: "spki", format: "pem" }).toString();
       const keyId = envKeyId || `veie-k-${sha256Hex(pubPem).slice(0, 12)}`;
       const existing = this.keys.find((k) => k.keyId === keyId);
       if (!existing) {
@@ -2200,6 +2383,18 @@ var VeieKeyringManager = class {
   resolveDefaultPath() {
     const dir = process.env.VERCEL ? path2.join("/tmp", ".virintern-data") : path2.join(process.cwd(), ".data");
     return path2.join(dir, "veie_keyring.json");
+  }
+  getKeyringMode() {
+    if (process.env.VEIE_SIGNING_PRIVATE_KEY_PEM?.trim()) return "env-key";
+    if (!this.storageFilePath) return "memory-only";
+    if (process.env.VERCEL || this.storageFilePath.startsWith("/tmp/")) return "ephemeral-tmp";
+    return "local-file";
+  }
+  getKeyringWarning() {
+    if (this.getKeyringMode() === "ephemeral-tmp") {
+      return "VEIE signing key is stored in ephemeral /tmp on Vercel. Set VEIE_SIGNING_PRIVATE_KEY_PEM so issued credentials remain verifiable across cold starts.";
+    }
+    return null;
   }
   persist() {
     if (!this.storageFilePath) return;
@@ -2266,7 +2461,7 @@ var VeieKeyringManager = class {
     const active = this.getActiveSigningKey();
     const canonical = canonicalStringify(payload);
     const payloadDigest = sha256Hex(canonical);
-    const signature = crypto3.sign(
+    const signature = crypto4.sign(
       null,
       Buffer.from(canonical, "utf8"),
       active.privateKeyPem
@@ -2314,7 +2509,7 @@ var VeieKeyringManager = class {
       };
     }
     try {
-      const ok = crypto3.verify(
+      const ok = crypto4.verify(
         null,
         Buffer.from(canonical, "utf8"),
         key.publicKeyPem,
@@ -2340,8 +2535,287 @@ var VeieKeyringManager = class {
 // src/veie/storage.ts
 import fs2 from "fs";
 import path3 from "path";
+
+// src/veie/assessments.ts
+function canonicalStringify2(value) {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalStringify2).join(",")}]`;
+  const entries = Object.entries(value).filter(([, v]) => v !== void 0).sort(([a], [b]) => a.localeCompare(b));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalStringify2(v)}`).join(",")}}`;
+}
+function sanitizeAssessmentId(raw) {
+  const clean = String(raw || "").trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 64);
+  return clean;
+}
+function computeAssessmentDigest(input) {
+  return sha256Hex(canonicalStringify2(input));
+}
+function validateAssessmentVersionInput(input) {
+  if (!input.title || !String(input.title).trim()) {
+    throw new Error("Assessment title is required.");
+  }
+  if (!input.domainId || !String(input.domainId).trim()) {
+    throw new Error("Assessment domainId is required.");
+  }
+  if (!Array.isArray(input.publicTests) || input.publicTests.length === 0) {
+    throw new Error("At least one server-controlled public test specification is required.");
+  }
+  if (!Array.isArray(input.rubricRequirements) || input.rubricRequirements.length === 0) {
+    throw new Error("At least one server-controlled rubric requirement is required.");
+  }
+  const seenTests = /* @__PURE__ */ new Set();
+  for (const t of input.publicTests) {
+    if (!t?.testId || !t?.entryFile || !t?.rubricRequirementId) {
+      throw new Error("Each public test must define testId, entryFile, and rubricRequirementId.");
+    }
+    if (String(t.entryFile).includes("..") || String(t.entryFile).startsWith("/")) {
+      throw new Error(`Invalid test entryFile path: "${t.entryFile}"`);
+    }
+    if (seenTests.has(t.testId)) {
+      throw new Error(`Duplicate testId in assessment definition: "${t.testId}"`);
+    }
+    seenTests.add(t.testId);
+  }
+  for (const h of input.hiddenTests || []) {
+    if (!h?.testId || !h?.entryFile || !h?.rubricRequirementId || !h?.sourceTemplate) {
+      throw new Error(
+        "Each hidden test must define testId, entryFile, rubricRequirementId, and sourceTemplate."
+      );
+    }
+    if (String(h.entryFile).includes("..") || String(h.entryFile).startsWith("/")) {
+      throw new Error(`Invalid hidden test entryFile path: "${h.entryFile}"`);
+    }
+    if (seenTests.has(h.testId)) {
+      throw new Error(`Duplicate hidden testId in assessment definition: "${h.testId}"`);
+    }
+    seenTests.add(h.testId);
+  }
+  for (const r of input.rubricRequirements) {
+    if (!r?.requirementId || !r?.title || Number(r.maxPoints) <= 0) {
+      throw new Error("Each rubric requirement needs requirementId, title, and positive maxPoints.");
+    }
+  }
+}
+function createAssessmentDefinition(params) {
+  validateAssessmentVersionInput(params.initialVersion);
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const baseSlug = sanitizeAssessmentId(params.slug || params.initialVersion.title) || "assessment";
+  const assessmentId = sanitizeAssessmentId(params.assessmentId || `asmt-${baseSlug}-${sha256Hex(`${baseSlug}:${now}`).slice(0, 8)}`) || `asmt-${sha256Hex(now).slice(0, 10)}`;
+  const passingScorePct = Math.min(
+    100,
+    Math.max(1, Number(params.initialVersion.passingScorePct ?? 70))
+  );
+  const mandatoryHiddenTests = params.initialVersion.mandatoryHiddenTests !== false;
+  const rubricVersion = String(params.initialVersion.rubricVersion || `${assessmentId}-v1`).trim();
+  const hiddenTests = Array.isArray(params.initialVersion.hiddenTests) ? params.initialVersion.hiddenTests.map((h) => ({ ...h })) : [];
+  const version = {
+    version: 1,
+    rubricVersion,
+    title: String(params.initialVersion.title).trim(),
+    description: String(params.initialVersion.description || "").trim(),
+    domainId: String(params.initialVersion.domainId).trim(),
+    domainName: String(params.initialVersion.domainName || params.initialVersion.domainId).trim(),
+    passingScorePct,
+    mandatoryHiddenTests,
+    publicTests: params.initialVersion.publicTests.map((t) => ({
+      ...t,
+      command: "node",
+      args: Array.isArray(t.args) ? t.args.map(String) : [String(t.entryFile)]
+    })),
+    rubricRequirements: params.initialVersion.rubricRequirements.map((r) => ({
+      ...r,
+      maxPoints: Number(r.maxPoints),
+      minPassRatio: Number(r.minPassRatio ?? 1),
+      requiredTestIds: Array.isArray(r.requiredTestIds) ? r.requiredTestIds.map(String) : []
+    })),
+    hiddenTests,
+    assessmentDigest: "",
+    createdAt: now,
+    createdByUid: params.createdByUid,
+    changeNote: params.initialVersion.changeNote || "Initial immutable assessment version."
+  };
+  version.assessmentDigest = computeAssessmentDigest({
+    assessmentId,
+    version: version.version,
+    rubricVersion: version.rubricVersion,
+    domainId: version.domainId,
+    passingScorePct: version.passingScorePct,
+    mandatoryHiddenTests: version.mandatoryHiddenTests,
+    publicTests: version.publicTests,
+    rubricRequirements: version.rubricRequirements,
+    hiddenTests: version.hiddenTests
+  });
+  return {
+    assessmentId,
+    slug: baseSlug,
+    status: params.status || "draft",
+    latestVersion: 1,
+    versions: [version],
+    createdAt: now,
+    updatedAt: now,
+    createdByUid: params.createdByUid
+  };
+}
+function appendAssessmentVersion(existing, input, createdByUid) {
+  validateAssessmentVersionInput(input);
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const nextVersionNumber = existing.latestVersion + 1;
+  const passingScorePct = Math.min(100, Math.max(1, Number(input.passingScorePct ?? 70)));
+  const mandatoryHiddenTests = input.mandatoryHiddenTests !== false;
+  const rubricVersion = String(input.rubricVersion || `${existing.assessmentId}-v${nextVersionNumber}`).trim();
+  const hiddenTests = Array.isArray(input.hiddenTests) ? input.hiddenTests.map((h) => ({ ...h })) : [];
+  const nextVersion = {
+    version: nextVersionNumber,
+    rubricVersion,
+    title: String(input.title).trim(),
+    description: String(input.description || "").trim(),
+    domainId: String(input.domainId).trim(),
+    domainName: String(input.domainName || input.domainId).trim(),
+    passingScorePct,
+    mandatoryHiddenTests,
+    publicTests: input.publicTests.map((t) => ({
+      ...t,
+      command: "node",
+      args: Array.isArray(t.args) ? t.args.map(String) : [String(t.entryFile)]
+    })),
+    rubricRequirements: input.rubricRequirements.map((r) => ({
+      ...r,
+      maxPoints: Number(r.maxPoints),
+      minPassRatio: Number(r.minPassRatio ?? 1),
+      requiredTestIds: Array.isArray(r.requiredTestIds) ? r.requiredTestIds.map(String) : []
+    })),
+    hiddenTests,
+    assessmentDigest: "",
+    createdAt: now,
+    createdByUid,
+    changeNote: input.changeNote || `Immutable version ${nextVersionNumber}.`
+  };
+  nextVersion.assessmentDigest = computeAssessmentDigest({
+    assessmentId: existing.assessmentId,
+    version: nextVersion.version,
+    rubricVersion: nextVersion.rubricVersion,
+    domainId: nextVersion.domainId,
+    passingScorePct: nextVersion.passingScorePct,
+    mandatoryHiddenTests: nextVersion.mandatoryHiddenTests,
+    publicTests: nextVersion.publicTests,
+    rubricRequirements: nextVersion.rubricRequirements,
+    hiddenTests: nextVersion.hiddenTests
+  });
+  return {
+    ...existing,
+    latestVersion: nextVersionNumber,
+    versions: [...existing.versions, nextVersion],
+    updatedAt: now
+  };
+}
+function resolveAssessmentVersion(definition, requestedVersion) {
+  if (typeof requestedVersion === "number" && Number.isInteger(requestedVersion) && requestedVersion > 0) {
+    return definition.versions.find((v) => v.version === requestedVersion);
+  }
+  return definition.versions.find((v) => v.version === definition.latestVersion);
+}
+function toPublicAssessmentSummary(definition, versionNumber) {
+  const version = resolveAssessmentVersion(definition, versionNumber);
+  if (!version) return null;
+  return {
+    assessmentId: definition.assessmentId,
+    slug: definition.slug,
+    status: definition.status,
+    version: version.version,
+    rubricVersion: version.rubricVersion,
+    title: version.title,
+    description: version.description,
+    domainId: version.domainId,
+    domainName: version.domainName,
+    passingScorePct: version.passingScorePct,
+    mandatoryHiddenTests: version.mandatoryHiddenTests,
+    hiddenTestCount: version.hiddenTests.length,
+    publicTests: version.publicTests,
+    rubricRequirements: version.rubricRequirements,
+    assessmentDigest: version.assessmentDigest,
+    updatedAt: definition.updatedAt
+  };
+}
+function compileHiddenTestDefinitions(version) {
+  if (!version.hiddenTests || version.hiddenTests.length === 0) return void 0;
+  return version.hiddenTests.map((tpl) => ({
+    testId: tpl.testId,
+    testVersion: tpl.testVersion,
+    title: tpl.title,
+    rubricRequirementId: tpl.rubricRequirementId,
+    entryFile: tpl.entryFile,
+    generateTestSource: (seedHex) => tpl.sourceTemplate.replace(/\{\{SEED_HEX\}\}/g, seedHex)
+  }));
+}
+function buildDefaultPublishedAssessments(_schemaVersion) {
+  return [
+    createAssessmentDefinition({
+      assessmentId: "veie-swe-order-pricing-v1",
+      slug: "software-engineering-order-pricing",
+      status: "published",
+      createdByUid: "system-seed",
+      initialVersion: {
+        rubricVersion: "veie-swe-order-pricing-1.0",
+        title: "Software Engineering \u2014 Order Pricing & Formatting",
+        description: "Verified execution assessment binding commit SHA, dependency graph, public unit suites, and mandatory hidden randomized invariant checks.",
+        domainId: "software-engineering",
+        domainName: "Software Engineering",
+        passingScorePct: 70,
+        mandatoryHiddenTests: true,
+        publicTests: [
+          {
+            testId: "test-order",
+            testVersion: "1.0.0",
+            title: "Order Calculation Suite",
+            entryFile: "tests/order.test.mjs",
+            command: "node",
+            args: ["tests/order.test.mjs"],
+            rubricRequirementId: "req-order-logic"
+          },
+          {
+            testId: "test-formatter",
+            testVersion: "1.0.0",
+            title: "Currency Formatter Suite",
+            entryFile: "tests/formatter.test.mjs",
+            command: "node",
+            args: ["tests/formatter.test.mjs"],
+            rubricRequirementId: "req-formatting"
+          }
+        ],
+        rubricRequirements: [
+          {
+            requirementId: "req-order-logic",
+            title: "Discount & Pricing Correctness",
+            maxPoints: 50,
+            requiredTestIds: ["test-order"],
+            minPassRatio: 1
+          },
+          {
+            requirementId: "req-formatting",
+            title: "Output Currency Formatting",
+            maxPoints: 30,
+            requiredTestIds: ["test-formatter"],
+            minPassRatio: 1
+          },
+          {
+            requirementId: "req-robustness-hidden",
+            title: "Hidden Randomized Invariant Verification",
+            maxPoints: 20,
+            requiredTestIds: ["hidden-randomized-invariants"],
+            minPassRatio: 1
+          }
+        ],
+        hiddenTests: [],
+        changeNote: "Default built-in published VEIE assessment template."
+      }
+    })
+  ];
+}
+
+// src/veie/storage.ts
 var VeieStorage = class {
   filePath;
+  firestore;
   loaded = false;
   state = {
     schemaVersion: VEIE_SCHEMA_VERSION,
@@ -2350,33 +2824,60 @@ var VeieStorage = class {
     hiddenCommitments: [],
     benchmarks: [],
     auditLogs: [],
-    workspaceSnapshots: []
+    workspaceSnapshots: [],
+    assessments: [],
+    codeFingerprints: []
   };
-  constructor(customPath) {
+  constructor(customPath, firestoreAdapter) {
     this.filePath = customPath === void 0 ? this.resolveDefaultPath() : customPath;
+    this.firestore = firestoreAdapter === void 0 ? customPath === null ? null : defaultVeieFirestoreAdapter : firestoreAdapter;
   }
   resolveDefaultPath() {
     const dir = process.env.VERCEL ? path3.join("/tmp", ".virintern-data") : path3.join(process.cwd(), ".data");
     return path3.join(dir, "veie_store.json");
   }
+  getStorageMode() {
+    if (this.firestore?.isConfigured()) return "firestore-durable";
+    if (!this.filePath) return "memory-only";
+    if (process.env.VERCEL || this.filePath.startsWith("/tmp/")) return "ephemeral-tmp";
+    return "local-disk";
+  }
+  getDurabilityWarning() {
+    const mode = this.getStorageMode();
+    if (mode === "ephemeral-tmp") {
+      return "VEIE is storing records in Vercel /tmp (ephemeral across cold starts). Configure FIREBASE_SERVICE_ACCOUNT_JSON for durable Firestore persistence.";
+    }
+    return null;
+  }
+  syncToFirestore(collection, docId, data) {
+    if (!this.firestore?.isConfigured()) return;
+    void this.firestore.saveDocument(collection, docId, data).catch(() => {
+    });
+  }
   ensureLoaded() {
     if (this.loaded) return;
     this.loaded = true;
-    if (!this.filePath || !fs2.existsSync(this.filePath)) return;
-    try {
-      const parsed = JSON.parse(fs2.readFileSync(this.filePath, "utf8"));
-      if (parsed && typeof parsed === "object") {
-        this.state = {
-          schemaVersion: VEIE_SCHEMA_VERSION,
-          bundles: Array.isArray(parsed.bundles) ? parsed.bundles : [],
-          credentials: Array.isArray(parsed.credentials) ? parsed.credentials : [],
-          hiddenCommitments: Array.isArray(parsed.hiddenCommitments) ? parsed.hiddenCommitments : [],
-          benchmarks: Array.isArray(parsed.benchmarks) ? parsed.benchmarks : [],
-          auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
-          workspaceSnapshots: Array.isArray(parsed.workspaceSnapshots) ? parsed.workspaceSnapshots : []
-        };
+    if (this.filePath && fs2.existsSync(this.filePath)) {
+      try {
+        const parsed = JSON.parse(fs2.readFileSync(this.filePath, "utf8"));
+        if (parsed && typeof parsed === "object") {
+          this.state = {
+            schemaVersion: VEIE_SCHEMA_VERSION,
+            bundles: Array.isArray(parsed.bundles) ? parsed.bundles : [],
+            credentials: Array.isArray(parsed.credentials) ? parsed.credentials : [],
+            hiddenCommitments: Array.isArray(parsed.hiddenCommitments) ? parsed.hiddenCommitments : [],
+            benchmarks: Array.isArray(parsed.benchmarks) ? parsed.benchmarks : [],
+            auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
+            workspaceSnapshots: Array.isArray(parsed.workspaceSnapshots) ? parsed.workspaceSnapshots : [],
+            assessments: Array.isArray(parsed.assessments) ? parsed.assessments : [],
+            codeFingerprints: Array.isArray(parsed.codeFingerprints) ? parsed.codeFingerprints : []
+          };
+        }
+      } catch {
       }
-    } catch {
+    }
+    if (this.state.assessments.length === 0) {
+      this.state.assessments = buildDefaultPublishedAssessments(VEIE_SCHEMA_VERSION);
     }
   }
   persist() {
@@ -2396,6 +2897,7 @@ var VeieStorage = class {
     if (idx >= 0) this.state.bundles[idx] = bundle;
     else this.state.bundles.unshift(bundle);
     this.persist();
+    this.syncToFirestore("veieEvidenceBundles", bundle.bundleId, bundle);
   }
   getBundle(bundleId) {
     this.ensureLoaded();
@@ -2413,6 +2915,11 @@ var VeieStorage = class {
     if (idx >= 0) this.state.credentials[idx] = credential;
     else this.state.credentials.unshift(credential);
     this.persist();
+    this.syncToFirestore(
+      "veieCredentials",
+      credential.payload.credentialId,
+      credential
+    );
   }
   getCredential(credentialId) {
     this.ensureLoaded();
@@ -2426,6 +2933,11 @@ var VeieStorage = class {
     this.ensureLoaded();
     this.state.hiddenCommitments.unshift(commitment);
     this.persist();
+    this.syncToFirestore(
+      "veieHiddenCommitments",
+      commitment.commitmentId,
+      commitment
+    );
   }
   listHiddenCommitments() {
     this.ensureLoaded();
@@ -2446,6 +2958,7 @@ var VeieStorage = class {
     this.state.auditLogs.unshift(entry);
     this.state.auditLogs = this.state.auditLogs.slice(0, 250);
     this.persist();
+    this.syncToFirestore("veieAuditLogs", entry.eventId, entry);
   }
   listAuditLogs() {
     this.ensureLoaded();
@@ -2465,10 +2978,44 @@ var VeieStorage = class {
     this.ensureLoaded();
     return this.state.workspaceSnapshots.find((s) => s.sourceSnapshotId === sourceSnapshotId);
   }
+  saveAssessment(definition) {
+    this.ensureLoaded();
+    const idx = this.state.assessments.findIndex((a) => a.assessmentId === definition.assessmentId);
+    if (idx >= 0) this.state.assessments[idx] = definition;
+    else this.state.assessments.unshift(definition);
+    this.persist();
+    this.syncToFirestore(
+      "veieAssessments_private",
+      definition.assessmentId,
+      definition
+    );
+  }
+  getAssessment(assessmentId) {
+    this.ensureLoaded();
+    return this.state.assessments.find((a) => a.assessmentId === assessmentId);
+  }
+  listAssessments() {
+    this.ensureLoaded();
+    return this.state.assessments;
+  }
+  saveCodeFingerprint(fingerprint) {
+    this.ensureLoaded();
+    const idx = this.state.codeFingerprints.findIndex(
+      (f) => f.submissionId === fingerprint.submissionId
+    );
+    if (idx >= 0) this.state.codeFingerprints[idx] = fingerprint;
+    else this.state.codeFingerprints.unshift(fingerprint);
+    this.state.codeFingerprints = this.state.codeFingerprints.slice(0, 500);
+    this.persist();
+  }
+  listCodeFingerprints() {
+    this.ensureLoaded();
+    return this.state.codeFingerprints;
+  }
 };
 
 // src/veie/sandboxClient.ts
-import crypto4 from "crypto";
+import crypto5 from "crypto";
 var DEFAULT_SANDBOX_LIMITS = {
   timeoutMs: 5e3,
   maxMemoryMb: 128,
@@ -2477,6 +3024,55 @@ var DEFAULT_SANDBOX_LIMITS = {
   maxProcesses: 8,
   networkDisabled: true
 };
+var LOOPBACK_HOSTS = /* @__PURE__ */ new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+function validateSandboxRunnerUrl(rawUrl) {
+  const trimmed = String(rawUrl || "").trim().replace(/\/+$/, "");
+  if (!trimmed) return { valid: false, normalizedUrl: "", reason: "SANDBOX_RUNNER_URL is empty." };
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { valid: false, normalizedUrl: "", reason: "SANDBOX_RUNNER_URL is not a valid URL." };
+  }
+  if (parsed.username || parsed.password) {
+    return {
+      valid: false,
+      normalizedUrl: "",
+      reason: "SANDBOX_RUNNER_URL must not embed URL credentials."
+    };
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host === "169.254.169.254" || host === "metadata.google.internal" || host === "metadata.goog" || host.endsWith(".internal")) {
+    return {
+      valid: false,
+      normalizedUrl: "",
+      reason: "SANDBOX_RUNNER_URL cannot point to cloud metadata or internal hostnames."
+    };
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return {
+      valid: false,
+      normalizedUrl: "",
+      reason: "SANDBOX_RUNNER_URL must use https:// (or http:// only on loopback in development)."
+    };
+  }
+  const isLoopback = LOOPBACK_HOSTS.has(host);
+  if (parsed.protocol === "http:" && !isLoopback) {
+    return {
+      valid: false,
+      normalizedUrl: "",
+      reason: "Remote SANDBOX_RUNNER_URL must use HTTPS."
+    };
+  }
+  if (process.env.NODE_ENV === "production" && parsed.protocol !== "https:") {
+    return {
+      valid: false,
+      normalizedUrl: "",
+      reason: "Production SANDBOX_RUNNER_URL must use HTTPS."
+    };
+  }
+  return { valid: true, normalizedUrl: `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, "") };
+}
 function getSandboxClientConfig(overrideUrl) {
   const runnerUrl = String(overrideUrl || process.env.SANDBOX_RUNNER_URL || "").trim().replace(/\/+$/, "");
   const runnerToken = String(process.env.SANDBOX_RUNNER_TOKEN || "").trim();
@@ -2493,7 +3089,7 @@ function computeExpectedEnvironmentFingerprint(environmentImage) {
     arch: process.arch,
     runnerVersion: "veie-sandbox-1.0.0"
   });
-  return crypto4.createHash("sha256").update(payload).digest("hex");
+  return crypto5.createHash("sha256").update(payload).digest("hex");
 }
 async function checkSandboxRunnerHealth(overrideUrl) {
   const cfg = getSandboxClientConfig(overrideUrl);
@@ -2508,8 +3104,31 @@ async function checkSandboxRunnerHealth(overrideUrl) {
       reason: "Optional VEIE Sandbox Runner is not configured (SANDBOX_RUNNER_URL unset). Core VirIntern features run normally without it; set SANDBOX_RUNNER_URL and SANDBOX_RUNNER_TOKEN only if enabling isolated VEIE code evaluation."
     };
   }
+  const urlCheck = validateSandboxRunnerUrl(cfg.runnerUrl);
+  if (!urlCheck.valid) {
+    return {
+      available: false,
+      configured: true,
+      optional: true,
+      runnerUrl: "",
+      environmentImage: cfg.environmentImage,
+      environmentFingerprint: computeExpectedEnvironmentFingerprint(cfg.environmentImage),
+      reason: urlCheck.reason || "Invalid SANDBOX_RUNNER_URL configuration."
+    };
+  }
+  if (process.env.NODE_ENV === "production" && !cfg.runnerToken) {
+    return {
+      available: false,
+      configured: true,
+      optional: true,
+      runnerUrl: urlCheck.normalizedUrl,
+      environmentImage: cfg.environmentImage,
+      environmentFingerprint: computeExpectedEnvironmentFingerprint(cfg.environmentImage),
+      reason: "SANDBOX_RUNNER_TOKEN is required in production before dispatching code execution."
+    };
+  }
   try {
-    const resp = await fetch(`${cfg.runnerUrl}/health`, {
+    const resp = await fetch(`${urlCheck.normalizedUrl}/health`, {
       signal: AbortSignal.timeout(3e3)
     });
     if (!resp.ok) {
@@ -2517,7 +3136,7 @@ async function checkSandboxRunnerHealth(overrideUrl) {
         available: false,
         configured: true,
         optional: true,
-        runnerUrl: cfg.runnerUrl,
+        runnerUrl: urlCheck.normalizedUrl,
         environmentImage: cfg.environmentImage,
         environmentFingerprint: computeExpectedEnvironmentFingerprint(cfg.environmentImage),
         reason: `Sandbox runner health check returned HTTP ${resp.status}.`
@@ -2528,18 +3147,21 @@ async function checkSandboxRunnerHealth(overrideUrl) {
       available: Boolean(json?.ok),
       configured: true,
       optional: true,
-      runnerUrl: cfg.runnerUrl,
+      runnerUrl: urlCheck.normalizedUrl,
       environmentImage: String(json?.environmentImage || cfg.environmentImage),
       environmentFingerprint: String(
         json?.environmentFingerprint || computeExpectedEnvironmentFingerprint(cfg.environmentImage)
-      )
+      ),
+      authRequired: typeof json?.authRequired === "boolean" ? json.authRequired : void 0,
+      nonRoot: typeof json?.nonRoot === "boolean" ? json.nonRoot : void 0,
+      networkPolicy: json?.networkPolicy ? String(json.networkPolicy) : void 0
     };
   } catch (err) {
     return {
       available: false,
       configured: true,
       optional: true,
-      runnerUrl: cfg.runnerUrl,
+      runnerUrl: urlCheck.normalizedUrl,
       environmentImage: cfg.environmentImage,
       environmentFingerprint: computeExpectedEnvironmentFingerprint(cfg.environmentImage),
       reason: err?.message || "Unable to reach isolated sandbox runner."
@@ -2555,6 +3177,15 @@ async function executeInIsolatedSandbox(request, options) {
       "SANDBOX_RUNNER_URL is not configured. Untrusted student code cannot be executed inside the main API or Vercel serverless function."
     );
   }
+  const urlCheck = validateSandboxRunnerUrl(cfg.runnerUrl);
+  if (!urlCheck.valid) {
+    throw new Error(urlCheck.reason || "Invalid SANDBOX_RUNNER_URL configuration.");
+  }
+  if (process.env.NODE_ENV === "production" && !runnerToken) {
+    throw new Error(
+      "SANDBOX_RUNNER_TOKEN is required in production to authenticate sandbox execution requests."
+    );
+  }
   if (typeof fetchFn !== "function") {
     throw new Error("Fetch implementation unavailable for sandbox runner RPC.");
   }
@@ -2564,7 +3195,7 @@ async function executeInIsolatedSandbox(request, options) {
   if (runnerToken) {
     headers.Authorization = `Bearer ${runnerToken}`;
   }
-  const resp = await fetchFn(`${cfg.runnerUrl}/execute`, {
+  const resp = await fetchFn(`${urlCheck.normalizedUrl}/execute`, {
     method: "POST",
     headers,
     body: JSON.stringify(request),
@@ -3070,7 +3701,7 @@ function evaluateRubricWithEvidence(params) {
 }
 
 // src/veie/hiddenTesting.ts
-import crypto5 from "crypto";
+import crypto6 from "crypto";
 var DEFAULT_HIDDEN_SUITE = [
   {
     testId: "hidden-randomized-invariants",
@@ -3125,8 +3756,8 @@ console.log('HIDDEN_INVARIANTS_OK:' + ${JSON.stringify(seedHex.slice(0, 6))});
   }
 ];
 function prepareHiddenRandomizedTests(params) {
-  const rawSeedHex = params.deterministicOverrideSeed || crypto5.randomBytes(32).toString("hex");
-  const nonce = crypto5.randomBytes(16).toString("hex");
+  const rawSeedHex = params.deterministicOverrideSeed || crypto6.randomBytes(32).toString("hex");
+  const nonce = crypto6.randomBytes(16).toString("hex");
   const seedCommitmentHash = sha256Hex(
     `${rawSeedHex}|${params.submissionId}|${params.commitSha}|${nonce}`
   );
@@ -3464,6 +4095,9 @@ async function runVeieAssessmentPipeline(params, deps) {
       domainId: params.domainId,
       domainName: params.domainName,
       rubricVersion: params.rubricVersion,
+      ...params.assessmentId ? { assessmentId: params.assessmentId } : {},
+      ...typeof params.assessmentVersion === "number" ? { assessmentVersion: params.assessmentVersion } : {},
+      ...params.assessmentDigest ? { assessmentDigest: params.assessmentDigest } : {},
       commitSha: sourceCapture.commitSha,
       repositoryUrl: sourceCapture.repositoryUrl,
       sourceSnapshotId: sourceCapture.sourceSnapshotId,
@@ -4058,28 +4692,281 @@ async function runResubmissionBenchmarkSuite(params) {
   return report;
 }
 
+// src/veie/integrityAnalysis.ts
+var DEFAULT_SIMILARITY_FLAG_THRESHOLD_PCT = 82;
+var MAX_SHINGLES = 400;
+function stripCommentsAndWhitespace(source) {
+  const withoutComments = String(source || "").replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\/\/[^\n]*/g, " ");
+  return withoutComments.toLowerCase().replace(/[^a-z0-9_]+/g, " ").trim().split(/\s+/).filter((tok) => tok.length > 0 && tok !== "const" && tok !== "let" && tok !== "var");
+}
+function buildSubmissionFingerprint(params) {
+  const entries = Object.entries(params.files || {});
+  const sourceParts = [];
+  let sourceLines = 0;
+  let testLines = 0;
+  for (const [relPath, content] of entries) {
+    const clean = relPath.toLowerCase();
+    if (clean === "package-lock.json" || clean === "package.json" || clean.endsWith(".md")) {
+      continue;
+    }
+    const text = String(content || "");
+    const lineCount = text ? text.split(/\r?\n/).length : 0;
+    if (clean.includes("test") || clean.includes("spec")) {
+      testLines += lineCount;
+    } else {
+      sourceLines += lineCount;
+      sourceParts.push(text);
+    }
+  }
+  const tokens = stripCommentsAndWhitespace(sourceParts.join("\n"));
+  const shingleSize = 5;
+  const uniqueShingles = /* @__PURE__ */ new Set();
+  if (tokens.length >= shingleSize) {
+    for (let i = 0; i <= tokens.length - shingleSize; i++) {
+      const gram = tokens.slice(i, i + shingleSize).join(" ");
+      uniqueShingles.add(sha256Hex(`veie-shingle:${gram}`).slice(0, 16));
+      if (uniqueShingles.size >= MAX_SHINGLES) break;
+    }
+  } else if (tokens.length > 0) {
+    uniqueShingles.add(sha256Hex(`veie-shingle:${tokens.join(" ")}`).slice(0, 16));
+  }
+  return {
+    submissionId: params.submissionId,
+    studentIdentifier: params.studentIdentifier,
+    assessmentId: params.assessmentId,
+    commitSha: params.commitSha,
+    shingleHashes: Array.from(uniqueShingles).sort(),
+    fileCount: entries.length,
+    sourceLines,
+    testLines,
+    createdAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+function computeJaccardSimilarityPct(a, b) {
+  if (a.length === 0 || b.length === 0) return 0;
+  const setA = new Set(a);
+  const setB = new Set(b);
+  let intersection = 0;
+  for (const item of setA) {
+    if (setB.has(item)) intersection += 1;
+  }
+  const union = setA.size + setB.size - intersection;
+  if (union <= 0) return 0;
+  return Math.round(intersection / union * 1e4) / 100;
+}
+function compareAgainstPriorFingerprints(current, priorFingerprints, thresholdPct = DEFAULT_SIMILARITY_FLAG_THRESHOLD_PCT) {
+  let maxSimilarityPct = 0;
+  let closestSubmissionId;
+  let comparedSubmissions = 0;
+  for (const prior of priorFingerprints) {
+    if (prior.submissionId === current.submissionId || prior.studentIdentifier === current.studentIdentifier) {
+      continue;
+    }
+    if (current.assessmentId && prior.assessmentId && current.assessmentId !== prior.assessmentId) {
+      continue;
+    }
+    comparedSubmissions += 1;
+    const sim = computeJaccardSimilarityPct(current.shingleHashes, prior.shingleHashes);
+    if (sim > maxSimilarityPct) {
+      maxSimilarityPct = sim;
+      closestSubmissionId = prior.submissionId;
+    }
+  }
+  return {
+    maxSimilarityPct,
+    flaggedForReview: maxSimilarityPct >= thresholdPct && current.shingleHashes.length >= 6,
+    thresholdPct,
+    comparedSubmissions,
+    ...maxSimilarityPct > 0 && closestSubmissionId ? { closestSubmissionId } : {}
+  };
+}
+function computeContributionMetrics(files, commitSha) {
+  const entries = Object.entries(files || {});
+  let sourceFileCount = 0;
+  let testFileCount = 0;
+  let sourceLines = 0;
+  let testLines = 0;
+  let commentLines = 0;
+  let totalLines = 0;
+  for (const [relPath, content] of entries) {
+    const clean = relPath.toLowerCase();
+    const lines = String(content || "").split(/\r?\n/);
+    totalLines += lines.length;
+    const isTest = clean.includes("test") || clean.includes("spec");
+    if (isTest) {
+      testFileCount += 1;
+      testLines += lines.length;
+    } else if (!clean.endsWith(".json") && !clean.endsWith(".md")) {
+      sourceFileCount += 1;
+      sourceLines += lines.length;
+    }
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (trimmed.startsWith("//") || trimmed.startsWith("/*") || trimmed.startsWith("*")) {
+        commentLines += 1;
+      }
+    }
+  }
+  const commentLineRatioPct = totalLines > 0 ? Math.round(commentLines / totalLines * 1e4) / 100 : 0;
+  const avgFileLines = entries.length > 0 ? Math.round(totalLines / entries.length * 10) / 10 : 0;
+  return {
+    fileCount: entries.length,
+    sourceFileCount,
+    testFileCount,
+    totalLines,
+    sourceLines,
+    testLines,
+    commentLineRatioPct,
+    avgFileLines,
+    commitShaBound: /^[0-9a-f]{40}$/i.test(String(commitSha || ""))
+  };
+}
+function sanitizeAiUseDisclosure(raw) {
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  if (!raw || typeof raw !== "object") {
+    return {
+      level: "undisclosed",
+      toolsUsed: [],
+      notes: "",
+      declaredAt: now
+    };
+  }
+  const allowedLevels = [
+    "none",
+    "assisted",
+    "generated_and_edited",
+    "undisclosed"
+  ];
+  const candidate = String(raw.level || "undisclosed").trim().toLowerCase();
+  const level = allowedLevels.includes(candidate) ? candidate : "undisclosed";
+  const toolsUsed = Array.isArray(raw.toolsUsed) ? raw.toolsUsed.map((t) => String(t || "").trim().slice(0, 48)).filter(Boolean).slice(0, 10) : [];
+  const notes = String(raw.notes || "").trim().slice(0, 500);
+  return { level, toolsUsed, notes, declaredAt: now };
+}
+function generateVivaPrompts(files, aiDisclosure, similarityFlagged) {
+  const prompts = [];
+  const fnNames = /* @__PURE__ */ new Set();
+  for (const [relPath, content] of Object.entries(files || {})) {
+    if (relPath.toLowerCase().includes("test") || relPath.endsWith(".json")) continue;
+    const matches = String(content || "").matchAll(
+      /\b(?:export\s+)?(?:async\s+)?function\s+([a-zA-Z0-9_]{3,40})\s*\(/g
+    );
+    for (const m of matches) {
+      if (m[1]) fnNames.add(`${m[1]} (${relPath})`);
+      if (fnNames.size >= 3) break;
+    }
+    if (fnNames.size >= 3) break;
+  }
+  for (const fnRef of fnNames) {
+    prompts.push(
+      `Walk through how ${fnRef} handles invalid or boundary inputs without changing its public contract.`
+    );
+  }
+  if (prompts.length === 0) {
+    prompts.push(
+      "Explain your module decomposition and which single edge case would break your current implementation first."
+    );
+  }
+  if (aiDisclosure.level === "assisted" || aiDisclosure.level === "generated_and_edited") {
+    prompts.push(
+      "Identify one decision where you verified, corrected, or rejected AI-suggested code and explain how you tested it."
+    );
+  }
+  if (similarityFlagged) {
+    prompts.push(
+      "Live review required: walk through the submitted logic line-by-line and implement a small requested variation."
+    );
+  }
+  return prompts.slice(0, 5);
+}
+function analyzeSubmissionIntegrity(params) {
+  const fingerprint = buildSubmissionFingerprint({
+    submissionId: params.submissionId,
+    studentIdentifier: params.studentIdentifier,
+    assessmentId: params.assessmentId,
+    commitSha: params.commitSha,
+    files: params.files
+  });
+  const contribution = computeContributionMetrics(params.files, params.commitSha);
+  const similarity = compareAgainstPriorFingerprints(
+    fingerprint,
+    params.priorFingerprints,
+    params.similarityThresholdPct
+  );
+  const aiDisclosure = sanitizeAiUseDisclosure(params.aiDisclosure);
+  const vivaPrompts = generateVivaPrompts(params.files, aiDisclosure, similarity.flaggedForReview);
+  return {
+    analyzedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    contribution,
+    similarity,
+    aiDisclosure,
+    vivaPrompts,
+    fingerprint
+  };
+}
+
 // src/veie/router.ts
 function createVeieRouter(deps) {
   const router = express.Router();
   const keyring = deps.keyring || new VeieKeyringManager();
   const storage = deps.storage || new VeieStorage();
+  const strictServerAssessments = deps.strictServerAssessments !== void 0 ? deps.strictServerAssessments : process.env.VEIE_STRICT_SERVER_ASSESSMENTS !== "false";
   const resolveRunnerUrl = () => deps.getSandboxRunnerUrl?.() || process.env.SANDBOX_RUNNER_URL;
+  if (deps.rateLimiter) {
+    router.use(deps.rateLimiter);
+  }
   router.get("/status", async (_req, res) => {
     try {
       const health = await checkSandboxRunnerHealth(resolveRunnerUrl());
+      const storageMode = storage.getStorageMode();
+      const keyringMode = keyring.getKeyringMode();
+      const warnings = [storage.getDurabilityWarning(), keyring.getKeyringWarning()].filter(
+        Boolean
+      );
+      const publishedAssessments = storage.listAssessments().filter((a) => a.status === "published").length;
       return res.json({
         schemaVersion: VEIE_SCHEMA_VERSION,
         signatureVersion: VEIE_SIGNATURE_VERSION,
         sandboxHealth: health,
+        storageMode,
+        keyringMode,
+        durabilityWarnings: warnings,
+        strictServerAssessments,
         publicKeys: keyring.getPublicKeys(),
         metrics: {
           issuedCredentials: storage.listCredentials().length,
           evidenceBundles: storage.listBundles().length,
-          benchmarksCompleted: storage.listBenchmarks().length
+          benchmarksCompleted: storage.listBenchmarks().length,
+          publishedAssessments
         }
       });
     } catch (err) {
       return res.status(500).json({ error: err?.message || "Unable to inspect VEIE status." });
+    }
+  });
+  router.get("/assessments", (_req, res) => {
+    try {
+      const items = storage.listAssessments().filter((a) => a.status === "published").map((a) => toPublicAssessmentSummary(a)).filter((x) => Boolean(x));
+      return res.json({ assessments: items });
+    } catch (err) {
+      return res.status(500).json({ error: err?.message || "Unable to load assessments." });
+    }
+  });
+  router.get("/assessments/:assessmentId", (req, res) => {
+    try {
+      const assessmentId = String(req.params.assessmentId || "").trim();
+      const versionParam = req.query.version ? Number(req.query.version) : void 0;
+      const def = storage.getAssessment(assessmentId);
+      if (!def || def.status !== "published") {
+        return res.status(404).json({ error: "Published assessment not found." });
+      }
+      const summary = toPublicAssessmentSummary(def, versionParam);
+      if (!summary) {
+        return res.status(404).json({ error: "Requested assessment version not found." });
+      }
+      return res.json({ assessment: summary });
+    } catch (err) {
+      return res.status(500).json({ error: err?.message || "Unable to load assessment." });
     }
   });
   router.get("/verify/:credentialId", (req, res) => {
@@ -4154,14 +5041,62 @@ function createVeieRouter(deps) {
       const authUser = req.authUser;
       const isAdminCaller = Boolean(req.isAdminCaller);
       const body = req.body || {};
-      if (!body.repositoryUrl || !Array.isArray(body.testCases) || !Array.isArray(body.rubricRequirements)) {
-        return res.status(400).json({
-          error: "repositoryUrl, testCases, and rubricRequirements are required."
+      if (!body.repositoryUrl) {
+        return res.status(400).json({ error: "repositoryUrl is required." });
+      }
+      if (!isAdminCaller && (body.deterministicHiddenSeed || body.humanApproval || body.hiddenTestDefinitions)) {
+        return res.status(403).json({
+          error: "Only administrators may supply hidden test definitions, hidden seeds, or human approval overrides."
         });
       }
-      if (!isAdminCaller && (body.deterministicHiddenSeed || body.humanApproval)) {
+      if (strictServerAssessments && !isAdminCaller && (body.testCases !== void 0 || body.rubricRequirements !== void 0)) {
         return res.status(403).json({
-          error: "Only administrators may override human approval decisions or hidden seed parameters."
+          error: "Client-supplied testCases and rubricRequirements are not accepted for student evaluations. Submit using a published server assessmentId instead."
+        });
+      }
+      let resolvedAssessmentId;
+      let resolvedAssessmentVersion;
+      let resolvedAssessmentDigest;
+      let resolvedTestCases = body.testCases;
+      let resolvedRubricRequirements = body.rubricRequirements;
+      let resolvedRubricVersion = String(body.rubricVersion || "veie-rubric-1.0");
+      let resolvedDomainId = String(body.domainId || "software-engineering");
+      let resolvedDomainName = String(body.domainName || "Software Engineering");
+      let resolvedIncludeHidden = Boolean(body.includeHiddenTests);
+      let resolvedHiddenDefs = void 0;
+      const requestedAssessmentId = typeof body.assessmentId === "string" && body.assessmentId.trim() ? body.assessmentId.trim() : "";
+      if (requestedAssessmentId || strictServerAssessments && !isAdminCaller) {
+        if (!requestedAssessmentId) {
+          return res.status(400).json({
+            error: "assessmentId is required. Select a published server-controlled assessment from GET /api/veie/assessments."
+          });
+        }
+        const def = storage.getAssessment(requestedAssessmentId);
+        if (!def || !isAdminCaller && def.status !== "published") {
+          return res.status(404).json({
+            error: "Published server-controlled assessment not found."
+          });
+        }
+        const requestedVer = body.assessmentVersion !== void 0 ? Number(body.assessmentVersion) : void 0;
+        const ver = resolveAssessmentVersion(def, requestedVer);
+        if (!ver) {
+          return res.status(404).json({
+            error: "Requested immutable assessment version not found."
+          });
+        }
+        resolvedAssessmentId = def.assessmentId;
+        resolvedAssessmentVersion = ver.version;
+        resolvedAssessmentDigest = ver.assessmentDigest;
+        resolvedTestCases = ver.publicTests;
+        resolvedRubricRequirements = ver.rubricRequirements;
+        resolvedRubricVersion = ver.rubricVersion;
+        resolvedDomainId = ver.domainId;
+        resolvedDomainName = ver.domainName;
+        resolvedIncludeHidden = ver.mandatoryHiddenTests || Boolean(body.includeHiddenTests);
+        resolvedHiddenDefs = compileHiddenTestDefinitions(ver);
+      } else if (!Array.isArray(resolvedTestCases) || !Array.isArray(resolvedRubricRequirements)) {
+        return res.status(400).json({
+          error: "repositoryUrl, testCases, and rubricRequirements are required."
         });
       }
       const health = await checkSandboxRunnerHealth(resolveRunnerUrl());
@@ -4170,23 +5105,28 @@ function createVeieRouter(deps) {
           error: health.reason || "Isolated sandbox runner service is unavailable. Execution cannot run inside the API process."
         });
       }
+      const submissionId = String(body.submissionId || `veie-sub-${Date.now()}`);
       const opaqueStudentId = isAdminCaller && typeof body.studentIdentifier === "string" && body.studentIdentifier.trim() ? body.studentIdentifier.trim() : `stu_${sha256Hex(`virintern-opaque:${authUser?.uid || "anonymous"}`).slice(0, 12)}`;
       const result = await runVeieAssessmentPipeline(
         {
-          submissionId: String(body.submissionId || `veie-sub-${Date.now()}`),
+          submissionId,
           studentIdentifier: opaqueStudentId,
           studentName: String(body.studentName || authUser?.name || "VirIntern Candidate"),
-          domainId: String(body.domainId || "software-engineering"),
-          domainName: String(body.domainName || "Software Engineering"),
-          rubricVersion: String(body.rubricVersion || "veie-rubric-1.0"),
+          domainId: resolvedDomainId,
+          domainName: resolvedDomainName,
+          rubricVersion: resolvedRubricVersion,
+          assessmentId: resolvedAssessmentId,
+          assessmentVersion: resolvedAssessmentVersion,
+          assessmentDigest: resolvedAssessmentDigest,
           repositoryUrl: String(body.repositoryUrl),
           commitSha: body.commitSha ? String(body.commitSha) : void 0,
           gitHubRef: body.gitHubRef ? String(body.gitHubRef) : void 0,
           branchHint: body.branchHint ? String(body.branchHint) : void 0,
           files: body.files,
-          testCases: body.testCases,
-          rubricRequirements: body.rubricRequirements,
-          includeHiddenTests: Boolean(body.includeHiddenTests),
+          testCases: resolvedTestCases,
+          rubricRequirements: resolvedRubricRequirements,
+          includeHiddenTests: resolvedIncludeHidden,
+          hiddenTestDefinitions: resolvedHiddenDefs,
           deterministicHiddenSeed: isAdminCaller ? body.deterministicHiddenSeed : void 0,
           baselineBundleId: body.baselineBundleId ? String(body.baselineBundleId) : void 0,
           explicitFullRerun: Boolean(body.explicitFullRerun),
@@ -4197,13 +5137,40 @@ function createVeieRouter(deps) {
         },
         { keyring, storage }
       );
+      const integrityReport = analyzeSubmissionIntegrity({
+        submissionId,
+        studentIdentifier: opaqueStudentId,
+        assessmentId: resolvedAssessmentId,
+        commitSha: result.sourceCapture.commitSha,
+        files: body.files && typeof body.files === "object" ? body.files : {},
+        priorFingerprints: storage.listCodeFingerprints(),
+        aiDisclosure: body.aiDisclosure
+      });
+      storage.saveCodeFingerprint(integrityReport.fingerprint);
+      if (integrityReport.similarity.flaggedForReview) {
+        storage.appendAuditLog({
+          eventId: `veie-evt-${sha256Hex(`${submissionId}|similarity|${Date.now()}`).slice(0, 12)}`,
+          timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+          actorType: "system",
+          actorId: "veie-integrity-analyzer",
+          action: "SIMILARITY_FLAGGED_FOR_REVIEW",
+          details: `Submission ${submissionId} matched ${integrityReport.similarity.maxSimilarityPct}% shingle similarity against prior submission (threshold ${integrityReport.similarity.thresholdPct}%).`,
+          digestRef: result.bundle.merkleRoot
+        });
+      }
       return res.json({
         success: true,
         sourceCapture: result.sourceCapture,
         sourceDiff: result.sourceDiff,
         dependencyGraph: result.dependencyGraph,
         bundle: result.bundle,
-        credential: result.credential
+        credential: result.credential,
+        integritySummary: {
+          contribution: integrityReport.contribution,
+          similarity: integrityReport.similarity,
+          aiDisclosure: integrityReport.aiDisclosure,
+          vivaPrompts: integrityReport.vivaPrompts
+        }
       });
     } catch (err) {
       const msg = String(err?.message || "VEIE evaluation failed.");
@@ -4216,13 +5183,158 @@ function createVeieRouter(deps) {
       return res.status(500).json({ error: msg });
     }
   });
+  router.get("/admin/assessments", deps.requireAdmin, (_req, res) => {
+    const assessments = storage.listAssessments().map((a) => ({
+      assessmentId: a.assessmentId,
+      slug: a.slug,
+      status: a.status,
+      latestVersion: a.latestVersion,
+      createdAt: a.createdAt,
+      updatedAt: a.updatedAt,
+      createdByUid: a.createdByUid,
+      versions: a.versions.map((v) => ({
+        version: v.version,
+        rubricVersion: v.rubricVersion,
+        title: v.title,
+        domainId: v.domainId,
+        domainName: v.domainName,
+        passingScorePct: v.passingScorePct,
+        mandatoryHiddenTests: v.mandatoryHiddenTests,
+        publicTestCount: v.publicTests.length,
+        hiddenTestCount: v.hiddenTests.length,
+        assessmentDigest: v.assessmentDigest,
+        createdAt: v.createdAt,
+        createdByUid: v.createdByUid,
+        changeNote: v.changeNote
+      }))
+    }));
+    return res.json({ assessments });
+  });
+  router.post("/admin/assessments", deps.requireAdmin, (req, res) => {
+    try {
+      const body = req.body || {};
+      const actorUid = String(req.authUser?.uid || "admin");
+      const created = createAssessmentDefinition({
+        assessmentId: body.assessmentId ? String(body.assessmentId) : void 0,
+        slug: body.slug ? String(body.slug) : void 0,
+        status: ["draft", "published", "archived"].includes(body.status) ? body.status : "draft",
+        createdByUid: actorUid,
+        initialVersion: {
+          rubricVersion: body.rubricVersion,
+          title: body.title,
+          description: body.description,
+          domainId: body.domainId,
+          domainName: body.domainName,
+          passingScorePct: body.passingScorePct,
+          mandatoryHiddenTests: body.mandatoryHiddenTests,
+          publicTests: body.publicTests,
+          rubricRequirements: body.rubricRequirements,
+          hiddenTests: body.hiddenTests,
+          changeNote: body.changeNote
+        }
+      });
+      storage.saveAssessment(created);
+      storage.appendAuditLog({
+        eventId: `veie-evt-${sha256Hex(`${created.assessmentId}|create|${Date.now()}`).slice(0, 12)}`,
+        timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+        actorType: "admin",
+        actorId: actorUid,
+        action: "ASSESSMENT_CREATED",
+        details: `Created server-controlled assessment ${created.assessmentId} v1 (${created.status}).`,
+        digestRef: created.versions[0]?.assessmentDigest
+      });
+      return res.status(201).json({ assessment: toPublicAssessmentSummary(created) });
+    } catch (err) {
+      return res.status(400).json({ error: err?.message || "Unable to create assessment." });
+    }
+  });
+  router.post("/admin/assessments/:assessmentId/versions", deps.requireAdmin, (req, res) => {
+    try {
+      const assessmentId = String(req.params.assessmentId || "").trim();
+      const existing = storage.getAssessment(assessmentId);
+      if (!existing) {
+        return res.status(404).json({ error: "Assessment not found." });
+      }
+      const actorUid = String(req.authUser?.uid || "admin");
+      const body = req.body || {};
+      const updated = appendAssessmentVersion(
+        existing,
+        {
+          rubricVersion: body.rubricVersion,
+          title: body.title,
+          description: body.description,
+          domainId: body.domainId,
+          domainName: body.domainName,
+          passingScorePct: body.passingScorePct,
+          mandatoryHiddenTests: body.mandatoryHiddenTests,
+          publicTests: body.publicTests,
+          rubricRequirements: body.rubricRequirements,
+          hiddenTests: body.hiddenTests,
+          changeNote: body.changeNote
+        },
+        actorUid
+      );
+      storage.saveAssessment(updated);
+      const latestVer = updated.versions[updated.versions.length - 1];
+      storage.appendAuditLog({
+        eventId: `veie-evt-${sha256Hex(`${assessmentId}|v${updated.latestVersion}|${Date.now()}`).slice(0, 12)}`,
+        timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+        actorType: "admin",
+        actorId: actorUid,
+        action: "ASSESSMENT_VERSION_PUBLISHED",
+        details: `Added immutable version v${updated.latestVersion} to assessment ${assessmentId}.`,
+        digestRef: latestVer?.assessmentDigest
+      });
+      return res.status(201).json({ assessment: toPublicAssessmentSummary(updated) });
+    } catch (err) {
+      return res.status(400).json({ error: err?.message || "Unable to publish new version." });
+    }
+  });
+  router.patch("/admin/assessments/:assessmentId/status", deps.requireAdmin, (req, res) => {
+    try {
+      const assessmentId = String(req.params.assessmentId || "").trim();
+      const nextStatus = String(req.body?.status || "").trim();
+      if (!["draft", "published", "archived"].includes(nextStatus)) {
+        return res.status(400).json({ error: "status must be draft, published, or archived." });
+      }
+      const existing = storage.getAssessment(assessmentId);
+      if (!existing) {
+        return res.status(404).json({ error: "Assessment not found." });
+      }
+      const updated = {
+        ...existing,
+        status: nextStatus,
+        updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      storage.saveAssessment(updated);
+      storage.appendAuditLog({
+        eventId: `veie-evt-${sha256Hex(`${assessmentId}|status|${nextStatus}|${Date.now()}`).slice(0, 12)}`,
+        timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+        actorType: "admin",
+        actorId: String(req.authUser?.uid || "admin"),
+        action: "ASSESSMENT_STATUS_CHANGED",
+        details: `Changed assessment ${assessmentId} status from ${existing.status} to ${nextStatus}.`
+      });
+      return res.json({ assessment: toPublicAssessmentSummary(updated) });
+    } catch (err) {
+      return res.status(500).json({ error: err?.message || "Unable to update assessment status." });
+    }
+  });
   router.get("/admin/overview", deps.requireAdmin, async (_req, res) => {
     try {
       const sandboxHealth = await checkSandboxRunnerHealth(resolveRunnerUrl());
+      const warnings = [storage.getDurabilityWarning(), keyring.getKeyringWarning()].filter(
+        Boolean
+      );
       return res.json({
         schemaVersion: VEIE_SCHEMA_VERSION,
         signatureVersion: VEIE_SIGNATURE_VERSION,
         sandboxHealth,
+        storageMode: storage.getStorageMode(),
+        keyringMode: keyring.getKeyringMode(),
+        durabilityWarnings: warnings,
+        strictServerAssessments,
+        assessmentsCount: storage.listAssessments().length,
         publicKeys: keyring.getPublicKeys(),
         credentials: storage.listCredentials(),
         bundles: storage.listBundles(),
@@ -4834,22 +5946,26 @@ async function verifyFirebaseAuthRequest(req, options) {
   const idToken = extractAuthToken(req, Boolean(options?.allowQueryToken));
   if (!idToken) return null;
   const jwtPayload = decodeFirebaseJwtPayload(idToken);
-  let tokenExpMs = Date.now() + 6e4;
-  if (jwtPayload) {
-    if (typeof jwtPayload.exp === "number") {
-      tokenExpMs = jwtPayload.exp * 1e3;
-      if (tokenExpMs <= Date.now()) {
-        return null;
-      }
-    }
-    if (jwtPayload.firebase?.sign_in_provider === "anonymous") {
-      return null;
-    }
-    if (jwtPayload.email_verified === false) {
-      return null;
-    }
+  if (!jwtPayload) {
+    return null;
   }
-  const tokenKey = crypto6.createHash("sha256").update(idToken).digest("hex");
+  if (typeof jwtPayload.exp !== "number" || typeof jwtPayload.iat !== "number") {
+    return null;
+  }
+  const tokenExpMs = jwtPayload.exp * 1e3;
+  if (tokenExpMs <= Date.now()) {
+    return null;
+  }
+  if (jwtPayload.aud && String(jwtPayload.aud) !== FIRESTORE_PROJECT_ID) {
+    return null;
+  }
+  if (jwtPayload.firebase?.sign_in_provider === "anonymous") {
+    return null;
+  }
+  if (jwtPayload.email_verified === false) {
+    return null;
+  }
+  const tokenKey = crypto7.createHash("sha256").update(idToken).digest("hex");
   const cached = verifiedTokenCache.get(tokenKey);
   if (cached && cached.expiresAt > Date.now()) {
     return cached.user;
@@ -4867,6 +5983,13 @@ async function verifyFirebaseAuthRequest(req, options) {
     const data = await resp.json();
     const acct = Array.isArray(data?.users) ? data.users[0] : null;
     if (!acct?.localId || acct.disabled === true || acct.emailVerified !== true) return null;
+    if (acct.validSince !== void 0 && acct.validSince !== null && String(acct.validSince).trim() !== "") {
+      const validSinceSec = Number(acct.validSince);
+      if (Number.isFinite(validSinceSec) && validSinceSec > Number(jwtPayload.iat)) {
+        verifiedTokenCache.delete(tokenKey);
+        return null;
+      }
+    }
     let customClaims;
     if (typeof acct.customAttributes === "string" && acct.customAttributes.trim().startsWith("{")) {
       try {
@@ -4937,7 +6060,8 @@ function createRateLimiter(options) {
   const hits = /* @__PURE__ */ new Map();
   return (req, res, next) => {
     const ip = String(req.headers["x-forwarded-for"] || req.ip || req.socket?.remoteAddress || "unknown").split(",")[0].trim() || "unknown";
-    const key = `${options.keyPrefix}:${ip}`;
+    const authUid = req.authUser?.uid || "";
+    const key = authUid ? `${options.keyPrefix}:${ip}:${authUid}` : `${options.keyPrefix}:${ip}`;
     const now = Date.now();
     const current = hits.get(key);
     if (!current || current.resetAt <= now) {
@@ -4970,6 +6094,7 @@ var paymentRateLimiter = createRateLimiter({ windowMs: 6e4, max: 30, keyPrefix: 
 var webhookRateLimiter = createRateLimiter({ windowMs: 6e4, max: 120, keyPrefix: "webhook" });
 var lookupRateLimiter = createRateLimiter({ windowMs: 6e4, max: 30, keyPrefix: "lookup" });
 var evalRateLimiter = createRateLimiter({ windowMs: 6e4, max: 20, keyPrefix: "eval" });
+var veieRateLimiter = createRateLimiter({ windowMs: 6e4, max: 40, keyPrefix: "veie" });
 async function requireAuth(req, res, next) {
   const authUser = await verifyFirebaseAuthRequest(req);
   if (!authUser) {
@@ -5011,7 +6136,7 @@ async function requireApprovedCompanyOrAdmin(req, res, next) {
   return next();
 }
 var cachedServiceAccountToken = null;
-function base64UrlEncode(input) {
+function base64UrlEncode2(input) {
   return Buffer.from(input).toString("base64").replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
 }
 async function getOptionalServiceAccountAccessToken() {
@@ -5024,8 +6149,8 @@ async function getOptionalServiceAccountAccessToken() {
     const parsed = JSON.parse(rawJson);
     if (!parsed.client_email || !parsed.private_key) return null;
     const nowSec = Math.floor(Date.now() / 1e3);
-    const header = base64UrlEncode(JSON.stringify({ alg: "RS256", typ: "JWT" }));
-    const payload = base64UrlEncode(
+    const header = base64UrlEncode2(JSON.stringify({ alg: "RS256", typ: "JWT" }));
+    const payload = base64UrlEncode2(
       JSON.stringify({
         iss: parsed.client_email,
         scope: "https://www.googleapis.com/auth/datastore",
@@ -5035,9 +6160,9 @@ async function getOptionalServiceAccountAccessToken() {
       })
     );
     const signingInput = `${header}.${payload}`;
-    const signer = crypto6.createSign("RSA-SHA256");
+    const signer = crypto7.createSign("RSA-SHA256");
     signer.update(signingInput);
-    const signature = base64UrlEncode(signer.sign(parsed.private_key));
+    const signature = base64UrlEncode2(signer.sign(parsed.private_key));
     const assertion = `${signingInput}.${signature}`;
     const tokenRes = await fetch(parsed.token_uri || "https://oauth2.googleapis.com/token", {
       method: "POST",
@@ -6156,7 +7281,7 @@ app.post("/api/evaluations/submit-and-evaluate", requireAuth, async (req, res) =
     }
     const userId = isAdminCaller ? requestedUserId : authUser.uid;
     const rawSubId = String(submission.submissionId || submission.id || "").trim();
-    const submissionId = rawSubId && /^[a-zA-Z0-9_-]{1,128}$/.test(rawSubId) ? rawSubId : `sub_${crypto6.randomUUID()}`;
+    const submissionId = rawSubId && /^[a-zA-Z0-9_-]{1,128}$/.test(rawSubId) ? rawSubId : `sub_${crypto7.randomUUID()}`;
     const storedUser = usersStore.get(userId);
     const userName = String((submission.userName && submission.userName !== "Intern" ? submission.userName : "") || storedUser?.name || authUser.displayName || "Intern");
     const userEmail = String(submission.userEmail || storedUser?.email || authUser.email || "");
@@ -6374,7 +7499,7 @@ app.post("/api/submissions", requireAuth, (req, res) => {
       return res.status(403).json({ error: "Students cannot self-assign review or approval status." });
     }
     const rawSubId = String(submission.submissionId || submission.id || "").trim();
-    const submissionId = rawSubId && /^[a-zA-Z0-9_-]{1,128}$/.test(rawSubId) ? rawSubId : `sub_${crypto6.randomUUID()}`;
+    const submissionId = rawSubId && /^[a-zA-Z0-9_-]{1,128}$/.test(rawSubId) ? rawSubId : `sub_${crypto7.randomUUID()}`;
     const existing = submissionsStore.get(submissionId);
     if (existing && existing.userId !== targetUserId && !isAdminCaller) {
       return res.status(403).json({ error: "Submission ID belongs to another student." });
@@ -6605,7 +7730,7 @@ app.post("/api/admin/verify-submission", requireAdmin, (req, res) => {
     evaluationsStore.set(evalId, evaluationItem);
     saveJsonFile("evaluations.json", Object.fromEntries(evaluationsStore));
     const auditLog = {
-      id: `audit_${crypto6.randomUUID()}`,
+      id: `audit_${crypto7.randomUUID()}`,
       adminId,
       action: "ADMIN_MANUAL_VERIFICATION",
       targetType: "SUBMISSION",
@@ -7010,7 +8135,7 @@ app.post("/api/admin/override-evaluation", requireAdmin, (req, res) => {
       broadcastEvent("submission_verified", { submission: sub, evaluation });
     }
     const auditLog = {
-      id: `audit_${crypto6.randomUUID()}`,
+      id: `audit_${crypto7.randomUUID()}`,
       adminId,
       action: "ADMIN_SCORE_OVERRIDE",
       targetType: "EVALUATION",
@@ -7056,7 +8181,7 @@ app.post("/api/admin/flag-submission", requireAdmin, (req, res) => {
       saveJsonFile("submissions.json", Object.fromEntries(submissionsStore));
     }
     const auditLog = {
-      id: `audit_${crypto6.randomUUID()}`,
+      id: `audit_${crypto7.randomUUID()}`,
       adminId,
       action: "FLAG_SUSPICIOUS_SUBMISSION",
       targetType: "SUBMISSION",
@@ -7970,7 +9095,7 @@ app.post("/api/opportunities", async (req, res) => {
       validatedExternalUrl = check.normalizedUrl;
     }
     const requestedId = typeof data.id === "string" && /^[a-zA-Z0-9_\-]{1,128}$/.test(data.id.trim()) ? data.id.trim() : "";
-    const id = requestedId || `opp_${Date.now()}_${crypto6.randomBytes(4).toString("hex")}`;
+    const id = requestedId || `opp_${Date.now()}_${crypto7.randomBytes(4).toString("hex")}`;
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const toList = (val) => Array.isArray(val) ? val.map((v) => String(v).trim()).filter(Boolean).slice(0, 30) : [];
     const item = {
@@ -8454,7 +9579,7 @@ app.post("/api/document-templates", requireAdmin, async (req, res) => {
     documentTemplatesStore.set(templateId, savedTemplate);
     saveJsonFile("document_templates.json", Object.fromEntries(documentTemplatesStore));
     auditLogsStore.unshift({
-      id: `audit_${Date.now()}_${crypto6.randomBytes(4).toString("hex")}`,
+      id: `audit_${Date.now()}_${crypto7.randomBytes(4).toString("hex")}`,
       adminId: authUser.uid,
       action: existing ? "DOCUMENT_TEMPLATE_UPDATED" : "DOCUMENT_TEMPLATE_CREATED",
       targetType: "TEMPLATE",
@@ -8494,7 +9619,7 @@ app.patch("/api/document-templates/:templateId/status", requireAdmin, async (req
     documentTemplatesStore.set(templateId, updated);
     saveJsonFile("document_templates.json", Object.fromEntries(documentTemplatesStore));
     auditLogsStore.unshift({
-      id: `audit_${Date.now()}_${crypto6.randomBytes(4).toString("hex")}`,
+      id: `audit_${Date.now()}_${crypto7.randomBytes(4).toString("hex")}`,
       adminId: authUser.uid,
       action: isActive ? "DOCUMENT_TEMPLATE_ACTIVATED" : "DOCUMENT_TEMPLATE_DEACTIVATED",
       targetType: "TEMPLATE",
@@ -9013,7 +10138,7 @@ app.post("/api/documents/:documentId/reissue", async (req, res) => {
       ]);
     }
     auditLogsStore.unshift({
-      id: `audit_${Date.now()}_${crypto6.randomBytes(4).toString("hex")}`,
+      id: `audit_${Date.now()}_${crypto7.randomBytes(4).toString("hex")}`,
       adminId: authUser.uid,
       action: "DOCUMENT_REISSUED",
       targetType: "DOCUMENT",
@@ -10454,7 +11579,13 @@ app.post("/api/razorpay/fail", paymentRateLimiter, async (req, res) => {
 app.post("/api/razorpay/webhook", webhookRateLimiter, async (req, res) => {
   try {
     const rzp = getRazorpayConfig();
-    const webhookSecret = (process.env.RAZORPAY_WEBHOOK_SECRET || rzp.keySecret || "").trim();
+    const dedicatedWebhookSecret = (process.env.RAZORPAY_WEBHOOK_SECRET || "").trim();
+    const webhookSecret = dedicatedWebhookSecret || (rzp.keySecret || "").trim();
+    if (!dedicatedWebhookSecret && webhookSecret && isProduction) {
+      console.warn(
+        "[Razorpay][Webhook] Using RAZORPAY_KEY_SECRET fallback; configure a dedicated RAZORPAY_WEBHOOK_SECRET in production."
+      );
+    }
     const signature = String(req.headers["x-razorpay-signature"] || "").trim();
     const rawBody = String(req.rawBody || "");
     if (!webhookSecret || !signature || !rawBody) {
@@ -10474,8 +11605,19 @@ app.post("/api/razorpay/webhook", webhookRateLimiter, async (req, res) => {
     const refundId = String(refundEntity.id || "").trim();
     const eventIdHeader = String(req.headers["x-razorpay-event-id"] || "").trim();
     const idempotencyKey = eventIdHeader || `${eventType}:${razorpayOrderId}:${razorpayPaymentId || refundId}`;
+    const safeDocId = idempotencyKey ? crypto7.createHash("sha256").update(idempotencyKey).digest("hex").slice(0, 32) : "";
     if (idempotencyKey && processedRazorpayEventsStore.has(idempotencyKey)) {
       return res.json({ received: true, duplicate: true });
+    }
+    if (safeDocId && defaultVeieFirestoreAdapter.isConfigured()) {
+      const priorEvent = await defaultVeieFirestoreAdapter.getDocument(
+        "razorpayWebhookEvents",
+        safeDocId
+      );
+      if (priorEvent) {
+        processedRazorpayEventsStore.add(idempotencyKey);
+        return res.json({ received: true, duplicate: true });
+      }
     }
     const target = Array.from(purchasesStore.values()).find(
       (p) => razorpayOrderId && (p.razorpayOrderId === razorpayOrderId || p.orderId === razorpayOrderId) || razorpayPaymentId && p.razorpayPaymentId === razorpayPaymentId
@@ -10483,27 +11625,36 @@ app.post("/api/razorpay/webhook", webhookRateLimiter, async (req, res) => {
     if (target) {
       const now = (/* @__PURE__ */ new Date()).toISOString();
       if (eventType === "payment.captured" || eventType === "order.paid") {
-        const expectedPaise = convertInrToPaise(target.finalAmount);
-        const webhookAmountPaise = Number(
-          paymentEntity.amount ?? orderEntity.amount_paid ?? orderEntity.amount
-        );
-        const webhookCurrency = String(
-          paymentEntity.currency || orderEntity.currency || "INR"
-        ).toUpperCase();
-        if (webhookCurrency === "INR" && Number.isFinite(webhookAmountPaise) && webhookAmountPaise === expectedPaise) {
-          finalizeVerifiedPurchase(target, {
-            razorpayOrderId: razorpayOrderId || target.razorpayOrderId,
-            razorpayPaymentId: razorpayPaymentId || target.razorpayPaymentId,
-            gatewaySignature: signature
-          });
+        if (target.status === "refunded") {
+          console.info("[Razorpay][Webhook] Ignoring late capture for already-refunded purchase:", target.id);
         } else {
-          target.status = "failed";
-          target.accessStatus = "none";
-          target.failureReason = `Razorpay webhook amount/currency mismatch (${webhookAmountPaise} ${webhookCurrency} vs ${expectedPaise} INR).`;
-          target.updatedAt = now;
-          purchasesStore.set(target.id, target);
-          saveJsonFile("purchases.json", Object.fromEntries(purchasesStore));
-          broadcastEvent("purchases_updated", { purchase: sanitizePurchaseForClient(target, false) });
+          const expectedPaise = convertInrToPaise(target.finalAmount);
+          const webhookAmountPaise = Number(
+            paymentEntity.amount ?? orderEntity.amount_paid ?? orderEntity.amount
+          );
+          const webhookCurrency = String(
+            paymentEntity.currency || orderEntity.currency || "INR"
+          ).toUpperCase();
+          if (webhookCurrency === "INR" && Number.isFinite(webhookAmountPaise) && webhookAmountPaise === expectedPaise) {
+            finalizeVerifiedPurchase(target, {
+              razorpayOrderId: razorpayOrderId || target.razorpayOrderId,
+              razorpayPaymentId: razorpayPaymentId || target.razorpayPaymentId,
+              gatewaySignature: signature
+            });
+          } else if (target.status !== "successful") {
+            target.status = "failed";
+            target.accessStatus = "none";
+            target.failureReason = `Razorpay webhook amount/currency mismatch (${webhookAmountPaise} ${webhookCurrency} vs ${expectedPaise} INR).`;
+            target.updatedAt = now;
+            purchasesStore.set(target.id, target);
+            saveJsonFile("purchases.json", Object.fromEntries(purchasesStore));
+            broadcastEvent("purchases_updated", { purchase: sanitizePurchaseForClient(target, false) });
+          } else {
+            console.warn(
+              "[Razorpay][Webhook] Ignored amount mismatch webhook for already-successful purchase:",
+              target.id
+            );
+          }
         }
       } else if (eventType === "payment.failed") {
         if (target.status === "pending") {
@@ -10552,10 +11703,21 @@ app.post("/api/razorpay/webhook", webhookRateLimiter, async (req, res) => {
         trimmedEvents.forEach((k) => processedRazorpayEventsStore.add(k));
       }
       saveJsonFile("processed_razorpay_events.json", trimmedEvents);
+      if (safeDocId && defaultVeieFirestoreAdapter.isConfigured()) {
+        void defaultVeieFirestoreAdapter.saveDocument("razorpayWebhookEvents", safeDocId, {
+          eventType,
+          razorpayOrderId,
+          razorpayPaymentId,
+          processedAt: (/* @__PURE__ */ new Date()).toISOString()
+        });
+      }
     }
     return res.json({ received: true });
   } catch (err) {
-    return res.status(500).json({ error: err?.message || "Razorpay webhook processing failed." });
+    console.error("[Razorpay][Webhook]", err?.message || "Webhook processing error");
+    return res.status(500).json({
+      error: isProduction ? "Razorpay webhook processing failed." : err?.message || "Razorpay webhook processing failed."
+    });
   }
 });
 app.post("/api/admin/purchases/:id/access", async (req, res) => {
@@ -10717,7 +11879,8 @@ app.post("/api/admin/purchases/grant-direct", async (req, res) => {
 });
 var veieInstance = createVeieRouter({
   requireAuth,
-  requireAdmin
+  requireAdmin,
+  rateLimiter: veieRateLimiter
 });
 app.use("/api/veie", veieInstance.router);
 app.get("/api/health", (_req, res) => {
@@ -10731,9 +11894,8 @@ app.use("/api", (err, _req, res, next) => {
     status: safeStatus,
     message: err?.message || "Unexpected API error"
   });
-  return res.status(safeStatus).json({
-    error: err?.message || "Internal server error."
-  });
+  const clientError = safeStatus >= 500 && isProduction ? "Internal server error." : err?.message || "Internal server error.";
+  return res.status(safeStatus).json({ error: clientError });
 });
 recalculateLeaderboard();
 function startServer() {

@@ -287,6 +287,20 @@ export class VeieKeyringManager {
     return path.join(dir, 'veie_keyring.json');
   }
 
+  public getKeyringMode(): 'env-key' | 'ephemeral-tmp' | 'local-file' | 'memory-only' {
+    if (process.env.VEIE_SIGNING_PRIVATE_KEY_PEM?.trim()) return 'env-key';
+    if (!this.storageFilePath) return 'memory-only';
+    if (process.env.VERCEL || this.storageFilePath.startsWith('/tmp/')) return 'ephemeral-tmp';
+    return 'local-file';
+  }
+
+  public getKeyringWarning(): string | null {
+    if (this.getKeyringMode() === 'ephemeral-tmp') {
+      return 'VEIE signing key is stored in ephemeral /tmp on Vercel. Set VEIE_SIGNING_PRIVATE_KEY_PEM so issued credentials remain verifiable across cold starts.';
+    }
+    return null;
+  }
+
   private persist(): void {
     if (!this.storageFilePath) return;
     try {

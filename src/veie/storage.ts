@@ -9,6 +9,17 @@ import {
   VeieEvidenceBundle,
   VeieSignedCredential,
 } from './types.ts';
+import {
+  type VeieAssessmentDefinition,
+  buildDefaultPublishedAssessments,
+} from './assessments.ts';
+import type { SubmissionCodeFingerprint } from './integrityAnalysis.ts';
+import {
+  VeieFirestoreAdapter,
+  defaultVeieFirestoreAdapter,
+} from './firestoreAdapter.ts';
+
+export type VeieStorageMode = 'firestore-durable' | 'ephemeral-tmp' | 'local-disk' | 'memory-only';
 
 export interface StoredWorkspaceSnapshotRecord {
   sourceSnapshotId: string;
@@ -26,10 +37,13 @@ export interface VeiePersistedState {
   benchmarks: BenchmarkComparisonReport[];
   auditLogs: EvidenceAuditTrailEntry[];
   workspaceSnapshots: StoredWorkspaceSnapshotRecord[];
+  assessments: VeieAssessmentDefinition[];
+  codeFingerprints: SubmissionCodeFingerprint[];
 }
 
 export class VeieStorage {
   private filePath: string | null;
+  private firestore: VeieFirestoreAdapter | null;
   private loaded = false;
   private state: VeiePersistedState = {
     schemaVersion: VEIE_SCHEMA_VERSION,
@@ -39,10 +53,18 @@ export class VeieStorage {
     benchmarks: [],
     auditLogs: [],
     workspaceSnapshots: [],
+    assessments: [],
+    codeFingerprints: [],
   };
 
-  constructor(customPath?: string | null) {
+  constructor(customPath?: string | null, firestoreAdapter?: VeieFirestoreAdapter | null) {
     this.filePath = customPath === undefined ? this.resolveDefaultPath() : customPath;
+    this.firestore =
+      firestoreAdapter === undefined
+        ? customPath === null
+          ? null
+          : defaultVeieFirestoreAdapter
+        : firestoreAdapter;
   }
 
   private resolveDefaultPath(): string {
@@ -52,27 +74,54 @@ export class VeieStorage {
     return path.join(dir, 'veie_store.json');
   }
 
+  public getStorageMode(): VeieStorageMode {
+    if (this.firestore?.isConfigured()) return 'firestore-durable';
+    if (!this.filePath) return 'memory-only';
+    if (process.env.VERCEL || this.filePath.startsWith('/tmp/')) return 'ephemeral-tmp';
+    return 'local-disk';
+  }
+
+  public getDurabilityWarning(): string | null {
+    const mode = this.getStorageMode();
+    if (mode === 'ephemeral-tmp') {
+      return 'VEIE is storing records in Vercel /tmp (ephemeral across cold starts). Configure FIREBASE_SERVICE_ACCOUNT_JSON for durable Firestore persistence.';
+    }
+    return null;
+  }
+
+  private syncToFirestore(collection: string, docId: string, data: Record<string, unknown>): void {
+    if (!this.firestore?.isConfigured()) return;
+    // Fire-and-forget non-blocking durable write; callers still have synchronous in-memory/disk consistency
+    void this.firestore.saveDocument(collection, docId, data).catch(() => {});
+  }
+
   private ensureLoaded(): void {
     if (this.loaded) return;
     this.loaded = true;
-    if (!this.filePath || !fs.existsSync(this.filePath)) return;
-    try {
-      const parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf8'));
-      if (parsed && typeof parsed === 'object') {
-        this.state = {
-          schemaVersion: VEIE_SCHEMA_VERSION,
-          bundles: Array.isArray(parsed.bundles) ? parsed.bundles : [],
-          credentials: Array.isArray(parsed.credentials) ? parsed.credentials : [],
-          hiddenCommitments: Array.isArray(parsed.hiddenCommitments) ? parsed.hiddenCommitments : [],
-          benchmarks: Array.isArray(parsed.benchmarks) ? parsed.benchmarks : [],
-          auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
-          workspaceSnapshots: Array.isArray(parsed.workspaceSnapshots)
-            ? parsed.workspaceSnapshots
-            : [],
-        };
+    if (this.filePath && fs.existsSync(this.filePath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf8'));
+        if (parsed && typeof parsed === 'object') {
+          this.state = {
+            schemaVersion: VEIE_SCHEMA_VERSION,
+            bundles: Array.isArray(parsed.bundles) ? parsed.bundles : [],
+            credentials: Array.isArray(parsed.credentials) ? parsed.credentials : [],
+            hiddenCommitments: Array.isArray(parsed.hiddenCommitments) ? parsed.hiddenCommitments : [],
+            benchmarks: Array.isArray(parsed.benchmarks) ? parsed.benchmarks : [],
+            auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
+            workspaceSnapshots: Array.isArray(parsed.workspaceSnapshots)
+              ? parsed.workspaceSnapshots
+              : [],
+            assessments: Array.isArray(parsed.assessments) ? parsed.assessments : [],
+            codeFingerprints: Array.isArray(parsed.codeFingerprints) ? parsed.codeFingerprints : [],
+          };
+        }
+      } catch {
+        // Keep clean default state
       }
-    } catch {
-      // Keep clean default state
+    }
+    if (this.state.assessments.length === 0) {
+      this.state.assessments = buildDefaultPublishedAssessments(VEIE_SCHEMA_VERSION);
     }
   }
 
@@ -95,6 +144,7 @@ export class VeieStorage {
     if (idx >= 0) this.state.bundles[idx] = bundle;
     else this.state.bundles.unshift(bundle);
     this.persist();
+    this.syncToFirestore('veieEvidenceBundles', bundle.bundleId, bundle as unknown as Record<string, unknown>);
   }
 
   public getBundle(bundleId: string): VeieEvidenceBundle | undefined {
@@ -115,6 +165,11 @@ export class VeieStorage {
     if (idx >= 0) this.state.credentials[idx] = credential;
     else this.state.credentials.unshift(credential);
     this.persist();
+    this.syncToFirestore(
+      'veieCredentials',
+      credential.payload.credentialId,
+      credential as unknown as Record<string, unknown>
+    );
   }
 
   public getCredential(credentialId: string): VeieSignedCredential | undefined {
@@ -131,6 +186,11 @@ export class VeieStorage {
     this.ensureLoaded();
     this.state.hiddenCommitments.unshift(commitment);
     this.persist();
+    this.syncToFirestore(
+      'veieHiddenCommitments',
+      commitment.commitmentId,
+      commitment as unknown as Record<string, unknown>
+    );
   }
 
   public listHiddenCommitments(): HiddenTestSeedCommitment[] {
@@ -155,6 +215,7 @@ export class VeieStorage {
     this.state.auditLogs.unshift(entry);
     this.state.auditLogs = this.state.auditLogs.slice(0, 250);
     this.persist();
+    this.syncToFirestore('veieAuditLogs', entry.eventId, entry as unknown as Record<string, unknown>);
   }
 
   public listAuditLogs(): EvidenceAuditTrailEntry[] {
@@ -176,5 +237,44 @@ export class VeieStorage {
   public getWorkspaceSnapshot(sourceSnapshotId: string): StoredWorkspaceSnapshotRecord | undefined {
     this.ensureLoaded();
     return this.state.workspaceSnapshots.find((s) => s.sourceSnapshotId === sourceSnapshotId);
+  }
+
+  public saveAssessment(definition: VeieAssessmentDefinition): void {
+    this.ensureLoaded();
+    const idx = this.state.assessments.findIndex((a) => a.assessmentId === definition.assessmentId);
+    if (idx >= 0) this.state.assessments[idx] = definition;
+    else this.state.assessments.unshift(definition);
+    this.persist();
+    this.syncToFirestore(
+      'veieAssessments_private',
+      definition.assessmentId,
+      definition as unknown as Record<string, unknown>
+    );
+  }
+
+  public getAssessment(assessmentId: string): VeieAssessmentDefinition | undefined {
+    this.ensureLoaded();
+    return this.state.assessments.find((a) => a.assessmentId === assessmentId);
+  }
+
+  public listAssessments(): VeieAssessmentDefinition[] {
+    this.ensureLoaded();
+    return this.state.assessments;
+  }
+
+  public saveCodeFingerprint(fingerprint: SubmissionCodeFingerprint): void {
+    this.ensureLoaded();
+    const idx = this.state.codeFingerprints.findIndex(
+      (f) => f.submissionId === fingerprint.submissionId
+    );
+    if (idx >= 0) this.state.codeFingerprints[idx] = fingerprint;
+    else this.state.codeFingerprints.unshift(fingerprint);
+    this.state.codeFingerprints = this.state.codeFingerprints.slice(0, 500);
+    this.persist();
+  }
+
+  public listCodeFingerprints(): SubmissionCodeFingerprint[] {
+    this.ensureLoaded();
+    return this.state.codeFingerprints;
   }
 }

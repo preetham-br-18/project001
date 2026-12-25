@@ -54,6 +54,9 @@ export interface RunVeieAssessmentParams {
   domainId: string;
   domainName: string;
   rubricVersion: string;
+  assessmentId?: string;
+  assessmentVersion?: number;
+  assessmentDigest?: string;
   repositoryUrl: string;
   commitSha?: string;
   gitHubRef?: string;
@@ -408,6 +411,11 @@ export async function runVeieAssessmentPipeline(
       domainId: params.domainId,
       domainName: params.domainName,
       rubricVersion: params.rubricVersion,
+      ...(params.assessmentId ? { assessmentId: params.assessmentId } : {}),
+      ...(typeof params.assessmentVersion === 'number'
+        ? { assessmentVersion: params.assessmentVersion }
+        : {}),
+      ...(params.assessmentDigest ? { assessmentDigest: params.assessmentDigest } : {}),
       commitSha: sourceCapture.commitSha,
       repositoryUrl: sourceCapture.repositoryUrl,
       sourceSnapshotId: sourceCapture.sourceSnapshotId,

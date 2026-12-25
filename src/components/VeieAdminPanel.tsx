@@ -32,8 +32,16 @@ interface VeieOverviewResponse {
     runnerUrl: string;
     environmentImage: string;
     environmentFingerprint: string;
+    authRequired?: boolean;
+    nonRoot?: boolean;
+    networkPolicy?: string;
     reason?: string;
   };
+  storageMode?: 'firestore-durable' | 'ephemeral-tmp' | 'local-disk' | 'memory-only';
+  keyringMode?: 'env-key' | 'ephemeral-tmp' | 'local-file' | 'memory-only';
+  durabilityWarnings?: string[];
+  strictServerAssessments?: boolean;
+  assessmentsCount?: number;
   publicKeys: PublicKeyInfo[];
   credentials: VeieSignedCredential[];
   bundles: VeieEvidenceBundle[];
@@ -239,6 +247,17 @@ export const VeieAdminPanel: React.FC = () => {
           <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 flex items-center gap-2">
             <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
             <span>{statusMsg}</span>
+          </div>
+        )}
+
+        {overview?.durabilityWarnings && overview.durabilityWarnings.length > 0 && (
+          <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-1">
+            {overview.durabilityWarnings.map((w, idx) => (
+              <div key={idx} className="flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                <span>{w}</span>
+              </div>
+            ))}
           </div>
         )}
 

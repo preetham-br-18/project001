@@ -23,6 +23,7 @@ import {
   normalizeResumeInput,
   stripPrivateShortlistFields,
 } from './src/utils/urlValidation.ts';
+import { defaultVeieFirestoreAdapter } from './src/veie/firestoreAdapter.ts';
 import {
   type StoreAssetKind,
   type StoreAssetMeta,
@@ -1121,20 +1122,24 @@ async function verifyFirebaseAuthRequest(
   if (!idToken) return null;
 
   const jwtPayload = decodeFirebaseJwtPayload(idToken);
-  let tokenExpMs = Date.now() + 60_000;
-  if (jwtPayload) {
-    if (typeof jwtPayload.exp === 'number') {
-      tokenExpMs = jwtPayload.exp * 1000;
-      if (tokenExpMs <= Date.now()) {
-        return null;
-      }
-    }
-    if (jwtPayload.firebase?.sign_in_provider === 'anonymous') {
-      return null;
-    }
-    if (jwtPayload.email_verified === false) {
-      return null;
-    }
+  if (!jwtPayload) {
+    return null;
+  }
+  if (typeof jwtPayload.exp !== 'number' || typeof jwtPayload.iat !== 'number') {
+    return null;
+  }
+  const tokenExpMs = jwtPayload.exp * 1000;
+  if (tokenExpMs <= Date.now()) {
+    return null;
+  }
+  if (jwtPayload.aud && String(jwtPayload.aud) !== FIRESTORE_PROJECT_ID) {
+    return null;
+  }
+  if (jwtPayload.firebase?.sign_in_provider === 'anonymous') {
+    return null;
+  }
+  if (jwtPayload.email_verified === false) {
+    return null;
   }
 
   const tokenKey = crypto.createHash('sha256').update(idToken).digest('hex');
@@ -1156,6 +1161,15 @@ async function verifyFirebaseAuthRequest(
     const data: any = await resp.json();
     const acct = Array.isArray(data?.users) ? data.users[0] : null;
     if (!acct?.localId || acct.disabled === true || acct.emailVerified !== true) return null;
+
+    // Enforce Firebase token revocation: reject tokens issued prior to validSince
+    if (acct.validSince !== undefined && acct.validSince !== null && String(acct.validSince).trim() !== '') {
+      const validSinceSec = Number(acct.validSince);
+      if (Number.isFinite(validSinceSec) && validSinceSec > Number(jwtPayload.iat)) {
+        verifiedTokenCache.delete(tokenKey);
+        return null;
+      }
+    }
 
     let customClaims: Record<string, any> | undefined;
     if (typeof acct.customAttributes === 'string' && acct.customAttributes.trim().startsWith('{')) {
@@ -1243,7 +1257,8 @@ function createRateLimiter(options: { windowMs: number; max: number; keyPrefix: 
       String(req.headers['x-forwarded-for'] || req.ip || req.socket?.remoteAddress || 'unknown')
         .split(',')[0]
         .trim() || 'unknown';
-    const key = `${options.keyPrefix}:${ip}`;
+    const authUid = (req as AuthenticatedRequest).authUser?.uid || '';
+    const key = authUid ? `${options.keyPrefix}:${ip}:${authUid}` : `${options.keyPrefix}:${ip}`;
     const now = Date.now();
     const current = hits.get(key);
     if (!current || current.resetAt <= now) {
@@ -1277,6 +1292,7 @@ const paymentRateLimiter = createRateLimiter({ windowMs: 60_000, max: 30, keyPre
 const webhookRateLimiter = createRateLimiter({ windowMs: 60_000, max: 120, keyPrefix: 'webhook' });
 const lookupRateLimiter = createRateLimiter({ windowMs: 60_000, max: 30, keyPrefix: 'lookup' });
 const evalRateLimiter = createRateLimiter({ windowMs: 60_000, max: 20, keyPrefix: 'eval' });
+const veieRateLimiter = createRateLimiter({ windowMs: 60_000, max: 40, keyPrefix: 'veie' });
 
 type AuthenticatedRequest = express.Request & {
   authUser?: VerifiedRequestUser;
@@ -7692,7 +7708,13 @@ app.post('/api/razorpay/fail', paymentRateLimiter, async (req, res) => {
 app.post('/api/razorpay/webhook', webhookRateLimiter, async (req, res) => {
   try {
     const rzp = getRazorpayConfig();
-    const webhookSecret = (process.env.RAZORPAY_WEBHOOK_SECRET || rzp.keySecret || '').trim();
+    const dedicatedWebhookSecret = (process.env.RAZORPAY_WEBHOOK_SECRET || '').trim();
+    const webhookSecret = dedicatedWebhookSecret || (rzp.keySecret || '').trim();
+    if (!dedicatedWebhookSecret && webhookSecret && isProduction) {
+      console.warn(
+        '[Razorpay][Webhook] Using RAZORPAY_KEY_SECRET fallback; configure a dedicated RAZORPAY_WEBHOOK_SECRET in production.'
+      );
+    }
     const signature = String(req.headers['x-razorpay-signature'] || '').trim();
     const rawBody = String((req as any).rawBody || '');
 
@@ -7717,9 +7739,22 @@ app.post('/api/razorpay/webhook', webhookRateLimiter, async (req, res) => {
     const eventIdHeader = String(req.headers['x-razorpay-event-id'] || '').trim();
     const idempotencyKey =
       eventIdHeader || `${eventType}:${razorpayOrderId}:${razorpayPaymentId || refundId}`;
+    const safeDocId = idempotencyKey
+      ? crypto.createHash('sha256').update(idempotencyKey).digest('hex').slice(0, 32)
+      : '';
 
     if (idempotencyKey && processedRazorpayEventsStore.has(idempotencyKey)) {
       return res.json({ received: true, duplicate: true });
+    }
+    if (safeDocId && defaultVeieFirestoreAdapter.isConfigured()) {
+      const priorEvent = await defaultVeieFirestoreAdapter.getDocument(
+        'razorpayWebhookEvents',
+        safeDocId
+      );
+      if (priorEvent) {
+        processedRazorpayEventsStore.add(idempotencyKey);
+        return res.json({ received: true, duplicate: true });
+      }
     }
 
     const target = Array.from(purchasesStore.values()).find(
@@ -7731,32 +7766,42 @@ app.post('/api/razorpay/webhook', webhookRateLimiter, async (req, res) => {
     if (target) {
       const now = new Date().toISOString();
       if (eventType === 'payment.captured' || eventType === 'order.paid') {
-        const expectedPaise = convertInrToPaise(target.finalAmount);
-        const webhookAmountPaise = Number(
-          paymentEntity.amount ?? orderEntity.amount_paid ?? orderEntity.amount
-        );
-        const webhookCurrency = String(
-          paymentEntity.currency || orderEntity.currency || 'INR'
-        ).toUpperCase();
-
-        if (
-          webhookCurrency === 'INR' &&
-          Number.isFinite(webhookAmountPaise) &&
-          webhookAmountPaise === expectedPaise
-        ) {
-          finalizeVerifiedPurchase(target, {
-            razorpayOrderId: razorpayOrderId || target.razorpayOrderId,
-            razorpayPaymentId: razorpayPaymentId || target.razorpayPaymentId,
-            gatewaySignature: signature,
-          });
+        // Guard against out-of-order delivery: never re-grant access after refund.processed
+        if (target.status === 'refunded') {
+          console.info('[Razorpay][Webhook] Ignoring late capture for already-refunded purchase:', target.id);
         } else {
-          target.status = 'failed';
-          target.accessStatus = 'none';
-          target.failureReason = `Razorpay webhook amount/currency mismatch (${webhookAmountPaise} ${webhookCurrency} vs ${expectedPaise} INR).`;
-          target.updatedAt = now;
-          purchasesStore.set(target.id, target);
-          saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
-          broadcastEvent('purchases_updated', { purchase: sanitizePurchaseForClient(target, false) });
+          const expectedPaise = convertInrToPaise(target.finalAmount);
+          const webhookAmountPaise = Number(
+            paymentEntity.amount ?? orderEntity.amount_paid ?? orderEntity.amount
+          );
+          const webhookCurrency = String(
+            paymentEntity.currency || orderEntity.currency || 'INR'
+          ).toUpperCase();
+
+          if (
+            webhookCurrency === 'INR' &&
+            Number.isFinite(webhookAmountPaise) &&
+            webhookAmountPaise === expectedPaise
+          ) {
+            finalizeVerifiedPurchase(target, {
+              razorpayOrderId: razorpayOrderId || target.razorpayOrderId,
+              razorpayPaymentId: razorpayPaymentId || target.razorpayPaymentId,
+              gatewaySignature: signature,
+            });
+          } else if (target.status !== 'successful') {
+            target.status = 'failed';
+            target.accessStatus = 'none';
+            target.failureReason = `Razorpay webhook amount/currency mismatch (${webhookAmountPaise} ${webhookCurrency} vs ${expectedPaise} INR).`;
+            target.updatedAt = now;
+            purchasesStore.set(target.id, target);
+            saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
+            broadcastEvent('purchases_updated', { purchase: sanitizePurchaseForClient(target, false) });
+          } else {
+            console.warn(
+              '[Razorpay][Webhook] Ignored amount mismatch webhook for already-successful purchase:',
+              target.id
+            );
+          }
         }
       } else if (eventType === 'payment.failed') {
         if (target.status === 'pending') {
@@ -7807,11 +7852,24 @@ app.post('/api/razorpay/webhook', webhookRateLimiter, async (req, res) => {
         trimmedEvents.forEach((k) => processedRazorpayEventsStore.add(k));
       }
       saveJsonFile('processed_razorpay_events.json', trimmedEvents);
+      if (safeDocId && defaultVeieFirestoreAdapter.isConfigured()) {
+        void defaultVeieFirestoreAdapter.saveDocument('razorpayWebhookEvents', safeDocId, {
+          eventType,
+          razorpayOrderId,
+          razorpayPaymentId,
+          processedAt: new Date().toISOString(),
+        });
+      }
     }
 
     return res.json({ received: true });
   } catch (err: any) {
-    return res.status(500).json({ error: err?.message || 'Razorpay webhook processing failed.' });
+    console.error('[Razorpay][Webhook]', err?.message || 'Webhook processing error');
+    return res.status(500).json({
+      error: isProduction
+        ? 'Razorpay webhook processing failed.'
+        : err?.message || 'Razorpay webhook processing failed.',
+    });
   }
 });
 
@@ -7986,6 +8044,7 @@ app.post('/api/admin/purchases/grant-direct', async (req, res) => {
 const veieInstance = createVeieRouter({
   requireAuth,
   requireAdmin,
+  rateLimiter: veieRateLimiter,
 });
 app.use('/api/veie', veieInstance.router);
 
@@ -8003,9 +8062,11 @@ app.use('/api', (err: any, _req: express.Request, res: express.Response, next: e
     status: safeStatus,
     message: err?.message || 'Unexpected API error',
   });
-  return res.status(safeStatus).json({
-    error: err?.message || 'Internal server error.',
-  });
+  const clientError =
+    safeStatus >= 500 && isProduction
+      ? 'Internal server error.'
+      : err?.message || 'Internal server error.';
+  return res.status(safeStatus).json({ error: clientError });
 });
 
 // Recalculate leaderboard cleanly on startup from verified real evaluations
