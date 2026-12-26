@@ -333,9 +333,13 @@ export function validateProductDraftFields(product: Partial<PaidProduct>): Produ
   // Validate Google Drive URL if provided (for Draft, Unpublished, or Published Store products)
   const rawDriveUrl = String(product.googleDriveUrl || '').trim();
   if (rawDriveUrl) {
-    const parsedDrive = parseGoogleDriveProductUrl(rawDriveUrl);
-    if (parsedDrive.ok === false) {
-      errors.googleDriveUrl = parsedDrive.error;
+    if (rawDriveUrl.length > 2048) {
+      errors.googleDriveUrl = 'Google Drive Download URL must be 2,048 characters or fewer.';
+    } else {
+      const parsedDrive = parseGoogleDriveProductUrl(rawDriveUrl);
+      if (parsedDrive.ok === false) {
+        errors.googleDriveUrl = parsedDrive.error;
+      }
     }
   }
 

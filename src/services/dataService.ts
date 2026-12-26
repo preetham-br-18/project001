@@ -1664,17 +1664,22 @@ class DataService {
   private logFirestorePermissionDiagnostic(
     operationType: OperationType,
     path: string,
-    err: unknown
+    err: unknown,
+    extraContext?: { payloadKeys?: string[] }
   ): string {
     const current = auth?.currentUser;
     const uid = current?.uid || null;
     const email = current?.email || null;
     const emailVerified = current?.emailVerified ?? null;
+    const errorCode = String((err as any)?.code || 'unknown');
+    const errorMessage = err instanceof Error ? err.message : String(err);
     const errInfo = {
       projectId: firebaseConfig.projectId,
-      error: err instanceof Error ? err.message : String(err),
+      code: errorCode,
+      error: errorMessage,
       operationType,
       path,
+      ...(extraContext?.payloadKeys ? { payloadKeys: extraContext.payloadKeys } : {}),
       authInfo: {
         userId: uid,
         email,
@@ -1690,10 +1695,7 @@ class DataService {
       },
     };
     console.error('Firestore Error: ', JSON.stringify(errInfo));
-    if (email && isBootstrapAdminEmail(email) && emailVerified === false && !this.verifiedAdminUids.has(uid || '')) {
-      return `Permission denied: Admin email "${email}" is not verified in Firebase Auth (email_verified=false) and UID "${uid}" is not in adminUsers on project "${firebaseConfig.projectId}". Please verify your email or sign in with Google.`;
-    }
-    return `Permission denied: Admin authorization required in Firestore rules to manage products (project: ${firebaseConfig.projectId}, uid: ${uid || 'unauthenticated'}, emailVerified: ${String(emailVerified)}). Ensure firestore.rules is published on ${firebaseConfig.projectId} and your UID is authorized in adminUsers.`;
+    return `Firestore ${operationType} failed on ${path} [${errorCode}]: ${errorMessage} (project: ${firebaseConfig.projectId}, uid: ${uid || 'unauthenticated'}, emailVerified: ${String(emailVerified)}).`;
   }
 
   private async refreshAdminAuthAndBackfillBootstrap(): Promise<void> {
@@ -9974,6 +9976,12 @@ class DataService {
       offerExpiryDate: product.offerExpiryDate?.trim().slice(0, 64) || undefined,
       accessDuration: (product.accessDuration || 'Lifetime').trim().slice(0, 100),
       currency: (product.currency || 'INR').toUpperCase().trim().slice(0, 12),
+      isFeatured: Boolean(product.isFeatured),
+      isBestSeller: Boolean(product.isBestSeller),
+      isNewArrival: Boolean(product.isNewArrival),
+      isPopular: Boolean(product.isPopular),
+      isRecommended: Boolean(product.isRecommended),
+      limitedTimeOffer: Boolean(product.limitedTimeOffer),
       displayOrder: resolvedDisplayOrder,
       isDeleted: Boolean(product.isDeleted),
       createdAt: (product.createdAt || now).slice(0, 64),
@@ -10012,7 +10020,8 @@ class DataService {
             const msg = this.logFirestorePermissionDiagnostic(
               existingIdx >= 0 ? OperationType.UPDATE : OperationType.CREATE,
               `paidProducts/${normalized.id}`,
-              finalErr
+              finalErr,
+              { payloadKeys: Object.keys(firestorePayload) }
             );
             throw new Error(msg);
           }
