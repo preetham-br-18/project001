@@ -15,9 +15,3 @@ dist/
 
 # Local ephemeral server storage
 .data/
-
-# Firebase CLI cache & logs
-.firebase/
-firebase-debug.log
-firebase-debug.*.log
-
