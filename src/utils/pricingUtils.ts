@@ -12,6 +12,37 @@ export function roundMoney(val: number): number {
   return Math.max(0, Math.round(val * 100) / 100);
 }
 
+/**
+ * Parses numeric or formatted currency strings (e.g., "₹1,499", "$29.50", "INR 999")
+ * into a finite number, or NaN if invalid.
+ */
+export function parsePriceNumber(val: unknown): number {
+  if (typeof val === 'number') return Number.isFinite(val) ? val : NaN;
+  if (typeof val === 'string') {
+    const cleaned = val
+      .trim()
+      .replace(/^(?:INR|USD|EUR|GBP|CAD|AUD)\s+/i, '')
+      .replace(/[₹$€£,\s]/g, '');
+    if (!cleaned) return NaN;
+    const parsed = Number(cleaned);
+    return Number.isFinite(parsed) ? parsed : NaN;
+  }
+  return NaN;
+}
+
+/**
+ * Normalizes a product ID to strictly satisfy Firestore `isValidId` (`^[a-zA-Z0-9_-]{1,128}$`).
+ */
+export function normalizeProductId(rawId?: string | null, fallbackSlug?: string | null): string {
+  const sanitize = (input?: string | null) =>
+    String(input || '')
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 128);
+  return sanitize(rawId) || sanitize(fallbackSlug) || `prod-${Date.now()}`;
+}
+
 export function formatCurrency(amount: number, currency = 'INR'): string {
   const safe = roundMoney(amount);
   const code = (currency || 'INR').toUpperCase();
@@ -297,18 +328,18 @@ export function validateProductDraftFields(product: Partial<PaidProduct>): Produ
   }
 
   const sellRaw = product.sellingPrice;
-  const sell = Number(sellRaw);
+  const sell = parsePriceNumber(sellRaw);
   if (sellRaw === undefined || sellRaw === null || !Number.isFinite(sell) || sell < 0) {
-    errors.sellingPrice = 'Selling price cannot be negative.';
+    errors.sellingPrice = 'Selling price must be a valid non-negative number.';
   }
 
   const hasOriginalPrice =
     product.originalPrice !== undefined &&
     product.originalPrice !== null &&
     String(product.originalPrice).trim() !== '';
-  const orig = hasOriginalPrice ? Number(product.originalPrice) : sell;
+  const orig = hasOriginalPrice ? parsePriceNumber(product.originalPrice) : sell;
   if (!Number.isFinite(orig) || orig < 0) {
-    errors.originalPrice = 'Original price cannot be negative.';
+    errors.originalPrice = 'Original price must be a valid non-negative number.';
   } else if (Number.isFinite(sell) && sell >= 0 && sell > orig) {
     errors.sellingPrice = 'Selling price cannot exceed original price.';
   }
@@ -409,15 +440,180 @@ export const ALLOWED_PAID_PRODUCT_FIRESTORE_KEYS = [
   'displayOrder', 'isDeleted', 'createdAt', 'updatedAt',
 ] as const;
 
+const ALLOWED_PRODUCT_TYPES = new Set([
+  'ebook',
+  'pdf',
+  'notes',
+  'template',
+  'guide',
+  'prep_kit',
+  'bundle',
+  'course_material',
+  'other',
+]);
+
+const ALLOWED_CATALOG_SCOPES = new Set(['career_kit', 'store']);
+const ALLOWED_PRODUCT_STATUSES = new Set(['draft', 'published', 'unpublished']);
+// Restrict to the subset accepted by both legacy and updated firestore.rules
+const COMPATIBLE_UPLOAD_STATUSES = new Set(['none', 'uploading', 'ready', 'failed']);
+
+function toBoundedString(val: unknown, maxLen: number): string | undefined {
+  if (typeof val !== 'string') return undefined;
+  const trimmed = val.trim();
+  if (!trimmed) return undefined;
+  return trimmed.slice(0, maxLen);
+}
+
+function toIsoDateString(val: unknown): string | undefined {
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    return trimmed ? trimmed.slice(0, 64) : undefined;
+  }
+  if (val && typeof val === 'object' && typeof (val as any).toDate === 'function') {
+    try {
+      const d = (val as any).toDate();
+      if (d instanceof Date && !Number.isNaN(d.getTime())) {
+        return d.toISOString().slice(0, 64);
+      }
+    } catch {}
+  }
+  return undefined;
+}
+
+function toStringList(val: unknown, maxItems: number): string[] | undefined {
+  if (!Array.isArray(val)) return undefined;
+  return val
+    .filter((item): item is string => typeof item === 'string')
+    .map((item) => item.trim())
+    .filter(Boolean)
+    .slice(0, maxItems);
+}
+
+function toOptionalFiniteNumber(val: unknown): number | undefined {
+  if (val === undefined || val === null || typeof val === 'boolean') return undefined;
+  if (typeof val === 'string' && !val.trim()) return undefined;
+  const num = Number(val);
+  return Number.isFinite(num) ? num : undefined;
+}
+
 /**
- * Produces a clean Firestore payload containing only keys permitted by
- * firestore.rules `isValidPaidProduct` and omitting undefined, null, or NaN values.
+ * Produces a clean, normalized Firestore payload containing only keys permitted by
+ * firestore.rules `isValidPaidProduct` with strictly validated types, enums, and bounds.
  */
-export function sanitizePaidProductForFirestore(product: PaidProduct): Record<string, any> {
-  const payload: Record<string, any> = {};
+export function sanitizePaidProductForFirestore(
+  product: PaidProduct,
+  docIdOverride?: string
+): Record<string, any> {
   const source = product as unknown as Record<string, any>;
+  const now = new Date().toISOString().slice(0, 64);
+  const resolvedId = normalizeProductId(docIdOverride || source.id, source.slug);
+  const rawSell = parsePriceNumber(source.sellingPrice);
+  const rawOrig = parsePriceNumber(source.originalPrice);
+  const safeOrig = roundMoney(Number.isFinite(rawOrig) && rawOrig >= 0 ? rawOrig : Number.isFinite(rawSell) && rawSell >= 0 ? rawSell : 0);
+  const safeSell = roundMoney(Number.isFinite(rawSell) && rawSell >= 0 ? rawSell : 0);
+  const clampedSell = safeSell <= safeOrig ? safeSell : safeOrig;
+
+  const vis = source.isDeleted
+    ? applyProductStatusFlags('draft')
+    : normalizeProductVisibilityFlags(product);
+
+  const rawDrive = typeof source.googleDriveUrl === 'string' ? source.googleDriveUrl.trim() : '';
+  const parsedDrive = rawDrive ? parseGoogleDriveProductUrl(rawDrive) : null;
+  const canonicalDriveUrl =
+    parsedDrive && parsedDrive.ok && parsedDrive.normalizedUrl.length <= 2048
+      ? parsedDrive.normalizedUrl
+      : '';
+  const canonicalDriveFileId =
+    parsedDrive && parsedDrive.ok ? parsedDrive.fileId.slice(0, 128) : toBoundedString(source.googleDriveFileId, 128);
+
+  const rawUploadStatus = typeof source.uploadStatus === 'string' ? source.uploadStatus.trim() : '';
+  let normalizedUploadStatus: string | undefined;
+  if (COMPATIBLE_UPLOAD_STATUSES.has(rawUploadStatus)) {
+    normalizedUploadStatus = rawUploadStatus;
+  } else if (rawUploadStatus === 'external_drive') {
+    normalizedUploadStatus = canonicalDriveUrl ? 'ready' : 'none';
+  } else if (rawUploadStatus === 'missing') {
+    normalizedUploadStatus = 'none';
+  }
+
+  const fileSizeBytes = toOptionalFiniteNumber(source.digitalFileSizeBytes);
+  const pageCount = toOptionalFiniteNumber(source.pageCount);
+  const ratingAverage = toOptionalFiniteNumber(source.ratingAverage);
+  const reviewCount = toOptionalFiniteNumber(source.reviewCount);
+  const displayOrder = toOptionalFiniteNumber(source.displayOrder);
+
+  const candidate: Record<string, any> = {
+    id: resolvedId,
+    slug: toBoundedString(source.slug, 128),
+    name: toBoundedString(source.name, 200) || '',
+    subtitle: toBoundedString(source.subtitle, 240),
+    description: typeof source.description === 'string' ? source.description.trim().slice(0, 1000) : undefined,
+    fullDetails: typeof source.fullDetails === 'string' ? source.fullDetails.trim().slice(0, 10000) : undefined,
+    category: toBoundedString(source.category, 100) || '',
+    catalogScope: ALLOWED_CATALOG_SCOPES.has(source.catalogScope) ? source.catalogScope : undefined,
+    productType: ALLOWED_PRODUCT_TYPES.has(source.productType) ? source.productType : undefined,
+    status: ALLOWED_PRODUCT_STATUSES.has(vis.status) ? vis.status : 'draft',
+    version: toBoundedString(source.version, 24),
+    uploadStatus: normalizedUploadStatus,
+    storageProvider: toBoundedString(source.storageProvider, 64),
+    digitalFileSha256: toBoundedString(source.digitalFileSha256, 128),
+    googleDriveUrl: canonicalDriveUrl || undefined,
+    googleDriveFileId: canonicalDriveUrl ? canonicalDriveFileId : undefined,
+    hasGoogleDriveDelivery: Boolean(canonicalDriveUrl),
+    thumbnailUrl: toBoundedString(source.thumbnailUrl, 2048) ?? '',
+    originalPrice: safeOrig,
+    sellingPrice: clampedSell,
+    discountPercentage: computeDiscountPercentage(safeOrig, clampedSell),
+    discountAmount: roundMoney(Math.max(0, safeOrig - clampedSell)),
+    features: toStringList(source.features, 40) ?? [],
+    whatYouWillLearn: toStringList(source.whatYouWillLearn, 40),
+    chapters: toStringList(source.chapters, 80),
+    whoShouldBuy: toStringList(source.whoShouldBuy, 40),
+    faq: Array.isArray(source.faq)
+      ? source.faq
+          .filter((item: any) => item && typeof item === 'object' && !Array.isArray(item))
+          .map((item: any) => ({
+            question: typeof item.question === 'string' ? item.question.trim() : '',
+            answer: typeof item.answer === 'string' ? item.answer.trim() : '',
+          }))
+          .filter((item) => item.question && item.answer)
+          .slice(0, 30)
+      : undefined,
+    previewSampleText: toBoundedString(source.previewSampleText, 12000),
+    previewFileUrl: toBoundedString(source.previewFileUrl, 2048),
+    previewFileName: toBoundedString(source.previewFileName, 255),
+    digitalFileId: toBoundedString(source.digitalFileId, 128),
+    digitalFileName: toBoundedString(source.digitalFileName, 255),
+    digitalFileSizeBytes: fileSizeBytes !== undefined ? Math.max(0, Math.round(fileSizeBytes)) : undefined,
+    digitalFormat: toBoundedString(source.digitalFormat, 100),
+    pageCount: pageCount !== undefined ? Math.max(0, Math.min(50000, Math.round(pageCount))) : undefined,
+    ratingAverage: ratingAverage !== undefined ? Math.max(0, Math.min(5, ratingAverage)) : undefined,
+    reviewCount: reviewCount !== undefined ? Math.max(0, Math.round(reviewCount)) : undefined,
+    accessDuration: toBoundedString(source.accessDuration, 100) || 'Lifetime',
+    currency: (toBoundedString(source.currency, 12) || 'INR').toUpperCase().slice(0, 12),
+    isActive: Boolean(vis.isActive),
+    isVisible: Boolean(vis.isVisible),
+    active: Boolean(vis.active),
+    visibleToStudents: Boolean(vis.visibleToStudents),
+    published: Boolean(vis.published),
+    isFeatured: Boolean(source.isFeatured),
+    isBestSeller: Boolean(source.isBestSeller),
+    isNewArrival: Boolean(source.isNewArrival),
+    isPopular: Boolean(source.isPopular),
+    isRecommended: Boolean(source.isRecommended),
+    badgeLabel: toBoundedString(source.badgeLabel, 64),
+    limitedTimeOffer: Boolean(source.limitedTimeOffer),
+    offerStartDate: toBoundedString(source.offerStartDate, 64),
+    offerExpiryDate: toBoundedString(source.offerExpiryDate, 64),
+    displayOrder: displayOrder !== undefined ? Math.max(0, Math.round(displayOrder)) : 0,
+    isDeleted: Boolean(source.isDeleted),
+    createdAt: toIsoDateString(source.createdAt) || now,
+    updatedAt: toIsoDateString(source.updatedAt) || now,
+  };
+
+  const payload: Record<string, any> = {};
   for (const key of ALLOWED_PAID_PRODUCT_FIRESTORE_KEYS) {
-    const val = source[key];
+    const val = candidate[key];
     if (val === undefined || val === null) continue;
     if (typeof val === 'number' && !Number.isFinite(val)) continue;
     payload[key] = val;

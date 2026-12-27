@@ -50,7 +50,9 @@ import {
   getOfferStatus,
   isProductAvailableForPurchase,
   isStoreProduct,
+  normalizeProductId,
   normalizeProductVisibilityFlags,
+  parsePriceNumber,
   resolveProductBooleanFlags,
   validateOfferDraft,
   validateProductCoverImageUrl,
@@ -463,10 +465,9 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
       return;
     }
     const targetSlug = sanitizeProductSlug(editingProduct.slug, editingProduct.name);
-    const finalId =
-      editingProduct.id.trim() ||
-      targetSlug ||
-      `prod-${Date.now()}`;
+    const finalId = normalizeProductId(editingProduct.id, targetSlug);
+    const origPrice = parsePriceNumber(editingProduct.originalPrice);
+    const sellPrice = parsePriceNumber(editingProduct.sellingPrice);
 
     const visibilityFlags = overrideStatus
       ? applyProductStatusFlags(overrideStatus)
@@ -482,20 +483,19 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
       id: finalId,
       slug: targetSlug || finalId,
       thumbnailUrl: resolvedThumbnailUrl,
+      originalPrice: origPrice,
+      sellingPrice: sellPrice,
       status: visibilityFlags.status,
       published: visibilityFlags.published,
-      isActive: visibilityFlags.isActive,
-      active: visibilityFlags.active,
-      isVisible: visibilityFlags.isVisible,
-      visibleToStudents: visibilityFlags.visibleToStudents,
-      googleDriveUrl: editingProduct.googleDriveUrl?.trim() || '',
+      isActive: Boolean(visibilityFlags.isActive),
+      active: Boolean(visibilityFlags.active),
+      isVisible: Boolean(visibilityFlags.isVisible),
+      visibleToStudents: Boolean(visibilityFlags.visibleToStudents),
+      googleDriveUrl: parsedDrive && parsedDrive.ok ? parsedDrive.normalizedUrl : editingProduct.googleDriveUrl?.trim() || '',
       googleDriveFileId: parsedDrive && parsedDrive.ok ? parsedDrive.fileId : '',
       hasGoogleDriveDelivery: Boolean(parsedDrive && parsedDrive.ok),
-      discountPercentage: computeDiscountPercentage(
-        editingProduct.originalPrice,
-        editingProduct.sellingPrice
-      ),
-      discountAmount: Math.max(0, editingProduct.originalPrice - editingProduct.sellingPrice),
+      discountPercentage: computeDiscountPercentage(origPrice, sellPrice),
+      discountAmount: Number.isFinite(origPrice) && Number.isFinite(sellPrice) ? Math.max(0, origPrice - sellPrice) : 0,
     };
 
     // Preserve cover input and preview in state when submitting
@@ -567,6 +567,7 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
         ...prod,
         sellingPrice: nextPrice,
         discountPercentage: computeDiscountPercentage(prod.originalPrice, nextPrice),
+        discountAmount: Math.max(0, prod.originalPrice - nextPrice),
       });
       showNotice('success', `Updated "${prod.name}" selling price to ${formatCurrency(nextPrice, prod.currency)}.`);
     } catch (err: any) {
@@ -590,6 +591,7 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
         originalPrice: quickOriginalPrice,
         sellingPrice: quickSellingPrice,
         discountPercentage: computeDiscountPercentage(quickOriginalPrice, quickSellingPrice),
+        discountAmount: Math.max(0, quickOriginalPrice - quickSellingPrice),
       });
       showNotice('success', `Updated pricing for "${quickPriceTarget.name}".`);
       setQuickPriceTarget(null);

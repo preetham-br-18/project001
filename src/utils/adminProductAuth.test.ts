@@ -10,11 +10,220 @@ import {
 import {
   ALLOWED_PAID_PRODUCT_FIRESTORE_KEYS,
   applyProductStatusFlags,
+  isProductAvailableForPurchase,
+  normalizeProductId,
+  parsePriceNumber,
   sanitizePaidProductForFirestore,
   validateProductDraft,
 } from './pricingUtils';
 import { parseGoogleDriveProductUrl } from './googleDriveUtils';
 import { PaidProduct } from '../types';
+
+function isValidFirestoreId(id: string): boolean {
+  return typeof id === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(id);
+}
+
+/**
+ * Mirrors firestore.rules `isValidPaidProduct(data, productId)` line-for-line,
+ * using the strict legacy uploadStatus set so payloads pass BOTH older live rules
+ * and updated firestore.rules.
+ */
+function assertPassesFirestorePaidProductRules(
+  data: Record<string, any>,
+  productId: string
+): void {
+  assert.equal(isValidFirestoreId(productId), true, `Invalid doc ID: ${productId}`);
+
+  const required = [
+    'id',
+    'name',
+    'category',
+    'originalPrice',
+    'sellingPrice',
+    'isActive',
+    'isVisible',
+  ];
+  for (const key of required) {
+    assert.equal(key in data, true, `Missing required field: ${key}`);
+  }
+
+  const allowed = new Set<string>(ALLOWED_PAID_PRODUCT_FIRESTORE_KEYS);
+  for (const key of Object.keys(data)) {
+    assert.equal(allowed.has(key), true, `Disallowed extra key: ${key}`);
+    assert.notEqual(data[key], undefined, `Key ${key} must not be undefined`);
+    assert.notEqual(data[key], null, `Key ${key} must not be null`);
+  }
+
+  assert.equal(typeof data.id, 'string');
+  assert.equal(data.id, productId);
+  assert.ok(data.id.length <= 128);
+
+  if ('slug' in data) {
+    assert.equal(typeof data.slug, 'string');
+    assert.ok(data.slug.length <= 128);
+  }
+  assert.equal(typeof data.name, 'string');
+  assert.ok(data.name.length >= 1 && data.name.length <= 200);
+  if ('subtitle' in data) {
+    assert.equal(typeof data.subtitle, 'string');
+    assert.ok(data.subtitle.length <= 240);
+  }
+  assert.equal(typeof data.category, 'string');
+  assert.ok(data.category.length >= 1 && data.category.length <= 100);
+
+  if ('catalogScope' in data) {
+    assert.ok(['career_kit', 'store'].includes(data.catalogScope));
+  }
+  if ('productType' in data) {
+    assert.ok(
+      ['ebook', 'pdf', 'notes', 'template', 'guide', 'prep_kit', 'bundle', 'course_material', 'other'].includes(
+        data.productType
+      )
+    );
+  }
+  if ('status' in data) {
+    assert.ok(['draft', 'published', 'unpublished'].includes(data.status));
+  }
+  if ('version' in data) {
+    assert.equal(typeof data.version, 'string');
+    assert.ok(data.version.length <= 24);
+  }
+  if ('uploadStatus' in data) {
+    assert.ok(
+      ['none', 'uploading', 'ready', 'failed'].includes(data.uploadStatus),
+      `uploadStatus "${data.uploadStatus}" must be compatible with both live and updated rules`
+    );
+  }
+  if ('storageProvider' in data) {
+    assert.equal(typeof data.storageProvider, 'string');
+    assert.ok(data.storageProvider.length <= 64);
+  }
+  if ('digitalFileSha256' in data) {
+    assert.equal(typeof data.digitalFileSha256, 'string');
+    assert.ok(data.digitalFileSha256.length <= 128);
+  }
+  if ('googleDriveUrl' in data) {
+    assert.equal(typeof data.googleDriveUrl, 'string');
+    assert.ok(data.googleDriveUrl.length <= 2048);
+    assert.ok(
+      data.googleDriveUrl === '' || /^https:\/\/(drive|docs)\.google\.com\/.*/.test(data.googleDriveUrl),
+      `Invalid googleDriveUrl: ${data.googleDriveUrl}`
+    );
+  }
+  if ('googleDriveFileId' in data) {
+    assert.equal(typeof data.googleDriveFileId, 'string');
+    assert.ok(data.googleDriveFileId.length <= 128);
+  }
+  if ('hasGoogleDriveDelivery' in data) {
+    assert.equal(typeof data.hasGoogleDriveDelivery, 'boolean');
+  }
+
+  assert.equal(typeof data.originalPrice, 'number');
+  assert.ok(Number.isFinite(data.originalPrice) && data.originalPrice >= 0);
+  assert.equal(typeof data.sellingPrice, 'number');
+  assert.ok(
+    Number.isFinite(data.sellingPrice) && data.sellingPrice >= 0 && data.sellingPrice <= data.originalPrice
+  );
+
+  assert.equal(typeof data.isActive, 'boolean');
+  assert.equal(typeof data.isVisible, 'boolean');
+  for (const boolKey of [
+    'active',
+    'visibleToStudents',
+    'published',
+    'isFeatured',
+    'isBestSeller',
+    'isNewArrival',
+    'isPopular',
+    'isRecommended',
+    'limitedTimeOffer',
+    'isDeleted',
+  ]) {
+    if (boolKey in data) {
+      assert.equal(typeof data[boolKey], 'boolean', `${boolKey} must be boolean`);
+    }
+  }
+
+  if ('discountPercentage' in data) {
+    assert.equal(typeof data.discountPercentage, 'number');
+    assert.ok(data.discountPercentage >= 0 && data.discountPercentage <= 100);
+  }
+  if ('discountAmount' in data) {
+    assert.equal(typeof data.discountAmount, 'number');
+    assert.ok(data.discountAmount >= 0);
+  }
+  if ('displayOrder' in data) {
+    assert.equal(typeof data.displayOrder, 'number');
+    assert.ok(data.displayOrder >= 0);
+  }
+
+  const stringBounds: Record<string, number> = {
+    description: 1000,
+    fullDetails: 10000,
+    thumbnailUrl: 2048,
+    accessDuration: 100,
+    currency: 12,
+    previewSampleText: 12000,
+    previewFileUrl: 2048,
+    previewFileName: 255,
+    digitalFileId: 128,
+    digitalFileName: 255,
+    digitalFormat: 100,
+    badgeLabel: 64,
+    offerStartDate: 64,
+    offerExpiryDate: 64,
+    createdAt: 64,
+    updatedAt: 64,
+  };
+  for (const [k, maxLen] of Object.entries(stringBounds)) {
+    if (k in data) {
+      assert.equal(typeof data[k], 'string', `${k} must be string`);
+      assert.ok(data[k].length <= maxLen, `${k} exceeds ${maxLen} chars`);
+    }
+  }
+
+  const listBounds: Record<string, number> = {
+    features: 40,
+    whatYouWillLearn: 40,
+    chapters: 80,
+    whoShouldBuy: 40,
+  };
+  for (const [k, maxLen] of Object.entries(listBounds)) {
+    if (k in data) {
+      assert.ok(Array.isArray(data[k]), `${k} must be array`);
+      assert.ok(data[k].length <= maxLen, `${k} exceeds ${maxLen} items`);
+      for (const item of data[k]) {
+        assert.equal(typeof item, 'string', `${k} elements must be strings`);
+      }
+    }
+  }
+
+  if ('faq' in data) {
+    assert.ok(Array.isArray(data.faq) && data.faq.length <= 30);
+    for (const item of data.faq) {
+      assert.ok(item && typeof item === 'object' && !Array.isArray(item));
+      assert.equal(typeof item.question, 'string');
+      assert.equal(typeof item.answer, 'string');
+    }
+  }
+
+  if ('digitalFileSizeBytes' in data) {
+    assert.equal(typeof data.digitalFileSizeBytes, 'number');
+    assert.ok(data.digitalFileSizeBytes >= 0);
+  }
+  if ('pageCount' in data) {
+    assert.equal(typeof data.pageCount, 'number');
+    assert.ok(data.pageCount >= 0 && data.pageCount <= 50000);
+  }
+  if ('ratingAverage' in data) {
+    assert.equal(typeof data.ratingAverage, 'number');
+    assert.ok(data.ratingAverage >= 0 && data.ratingAverage <= 5);
+  }
+  if ('reviewCount' in data) {
+    assert.equal(typeof data.reviewCount, 'number');
+    assert.ok(data.reviewCount >= 0);
+  }
+}
 
 function makeValidProduct(overrides: Partial<PaidProduct> = {}): PaidProduct {
   return {
@@ -78,57 +287,170 @@ describe('Admin Authorization Alignment with Firestore Rules', () => {
 });
 
 describe('PaidProduct Firestore Payload Sanitization & Rules Compliance', () => {
-  it('strips undefined, null, NaN, and unknown fields while preserving allowed keys', () => {
+  it('validates Store Digital Product creation payload against strict isValidPaidProduct rules', () => {
+    const storeDraft = makeValidProduct({
+      id: 'store-dsa-notes-2026',
+      slug: 'dsa-master-notes',
+      catalogScope: 'store',
+      productType: 'guide',
+      ...applyProductStatusFlags('draft'),
+      uploadStatus: 'external_drive',
+      storageProvider: 'google_drive',
+      originalPrice: 699,
+      sellingPrice: 249,
+      features: ['180+ pages', 'Solved problems', '  '],
+      whatYouWillLearn: ['Arrays', 'Dynamic Programming'],
+      chapters: ['Chapter 1: Complexity', 'Chapter 2: Trees'],
+      whoShouldBuy: ['CS students'],
+      faq: [{ question: 'How do I access?', answer: 'Via Google Drive after purchase.' }],
+      previewSampleText: 'Sample chapter excerpt...',
+      badgeLabel: 'Bestseller',
+      isBestSeller: true,
+      isNewArrival: true,
+    });
+
+    assert.equal(validateProductDraft(storeDraft), null);
+    const payload = sanitizePaidProductForFirestore(storeDraft, storeDraft.id);
+    assertPassesFirestorePaidProductRules(payload, storeDraft.id);
+    assert.equal(payload.id, 'store-dsa-notes-2026');
+    assert.equal(payload.uploadStatus, 'ready');
+    assert.equal(payload.isActive, false);
+    assert.equal(payload.isVisible, false);
+    assert.equal(payload.discountPercentage, 64);
+    assert.equal(payload.discountAmount, 450);
+    assert.deepEqual(payload.features, ['180+ pages', 'Solved problems']);
+    assert.equal(isProductAvailableForPurchase(payload as PaidProduct), false);
+  });
+
+  it('validates Career Package creation payload against strict isValidPaidProduct rules', () => {
+    const careerPkg = makeValidProduct({
+      id: 'pkg-career-kit-pro',
+      slug: 'career-kit-pro',
+      name: 'Career Kit Pro Bundle',
+      category: 'Career Kit',
+      catalogScope: 'career_kit',
+      productType: 'bundle',
+      ...applyProductStatusFlags('published'),
+      googleDriveUrl: '',
+      hasGoogleDriveDelivery: false,
+      uploadStatus: 'missing',
+      originalPrice: 999,
+      sellingPrice: 199,
+    });
+
+    assert.equal(validateProductDraft(careerPkg), null);
+    const payload = sanitizePaidProductForFirestore(careerPkg, careerPkg.id);
+    assertPassesFirestorePaidProductRules(payload, careerPkg.id);
+    assert.equal(payload.uploadStatus, 'none');
+    assert.equal(payload.hasGoogleDriveDelivery, false);
+    assert.equal('googleDriveUrl' in payload, false);
+    assert.equal(payload.isActive, true);
+    assert.equal(payload.isVisible, true);
+    assert.equal(isProductAvailableForPurchase(payload as PaidProduct), true);
+  });
+
+  it('parses formatted currency strings into finite numbers and rejects sellingPrice > originalPrice', () => {
+    assert.equal(parsePriceNumber('₹1,499'), 1499);
+    assert.equal(parsePriceNumber('$299.50'), 299.5);
+    assert.equal(parsePriceNumber('INR 999'), 999);
+
+    const edited = makeValidProduct({
+      originalPrice: '₹1,499' as unknown as number,
+      sellingPrice: '₹499.50' as unknown as number,
+    });
+    assert.equal(validateProductDraft(edited), null);
+    const payload = sanitizePaidProductForFirestore(edited, edited.id);
+    assertPassesFirestorePaidProductRules(payload, edited.id);
+    assert.equal(payload.originalPrice, 1499);
+    assert.equal(payload.sellingPrice, 499.5);
+    assert.equal(payload.discountAmount, 999.5);
+
+    const invalidPrice = makeValidProduct({
+      originalPrice: 200,
+      sellingPrice: 250,
+    });
+    assert.ok(validateProductDraft(invalidPrice));
+  });
+
+  it('strips undefined, null, NaN, empty numerics, non-string array items, and unknown fields', () => {
+    const dirtyId = normalizeProductId('  --My Product! 2026--  ', 'fallback-slug');
+    assert.equal(isValidFirestoreId(dirtyId), true);
+    assert.equal(dirtyId, 'My-Product-2026');
+
     const dirtyProduct = {
       ...makeValidProduct({
+        id: '  --My Product! 2026--  ',
         subtitle: undefined,
         pageCount: Number.NaN,
+        digitalFileSizeBytes: '' as unknown as number,
+        reviewCount: null as unknown as number,
+        ratingAverage: false as unknown as number,
+        uploadStatus: 'external_drive',
+        features: ['Valid item', 42, null, '  ', 'Second item'] as unknown as string[],
+        faq: [
+          { question: 'Q1', answer: 'A1' },
+          'bad-entry',
+          { question: '', answer: 'Missing Q' },
+        ] as unknown as PaidProduct['faq'],
+        createdAt: {
+          toDate: () => new Date('2026-12-10T12:00:00.000Z'),
+        } as unknown as string,
       }),
       nullField: null,
       legacyGhostKey: 'should-be-removed',
     } as unknown as PaidProduct;
 
     const clean = sanitizePaidProductForFirestore(dirtyProduct);
-    const allowedSet = new Set<string>(ALLOWED_PAID_PRODUCT_FIRESTORE_KEYS);
+    assertPassesFirestorePaidProductRules(clean, clean.id);
 
-    for (const key of Object.keys(clean)) {
-      assert.equal(allowedSet.has(key), true, `Unexpected key leaked into Firestore payload: ${key}`);
-      assert.notEqual(clean[key], undefined);
-      assert.notEqual(clean[key], null);
-      if (typeof clean[key] === 'number') {
-        assert.equal(Number.isFinite(clean[key]), true);
-      }
-    }
-
+    assert.equal(clean.id, 'My-Product-2026');
+    assert.equal(clean.uploadStatus, 'ready');
+    assert.equal(clean.createdAt, '2026-12-10T12:00:00.000Z');
+    assert.deepEqual(clean.features, ['Valid item', 'Second item']);
+    assert.deepEqual(clean.faq, [{ question: 'Q1', answer: 'A1' }]);
     assert.equal('legacyGhostKey' in clean, false);
     assert.equal('nullField' in clean, false);
     assert.equal('subtitle' in clean, false);
     assert.equal('pageCount' in clean, false);
+    assert.equal('digitalFileSizeBytes' in clean, false);
+    assert.equal('reviewCount' in clean, false);
+    assert.equal('ratingAverage' in clean, false);
   });
 
-  it('supports draft, published, unpublished, and soft-delete state transitions cleanly', () => {
-    const published = makeValidProduct(applyProductStatusFlags('published'));
-    assert.equal(validateProductDraft(published), null);
+  it('supports draft, published, unpublished, and soft-delete transitions with student visibility', () => {
+    const published = sanitizePaidProductForFirestore(
+      makeValidProduct(applyProductStatusFlags('published')),
+      'store-sys-design-1'
+    );
+    assertPassesFirestorePaidProductRules(published, 'store-sys-design-1');
     assert.equal(published.isActive, true);
     assert.equal(published.isVisible, true);
     assert.equal(published.published, true);
+    assert.equal(isProductAvailableForPurchase(published as PaidProduct), true);
 
-    const unpublished = makeValidProduct(applyProductStatusFlags('unpublished'));
-    assert.equal(validateProductDraft(unpublished), null);
+    const unpublished = sanitizePaidProductForFirestore(
+      makeValidProduct(applyProductStatusFlags('unpublished')),
+      'store-sys-design-1'
+    );
+    assertPassesFirestorePaidProductRules(unpublished, 'store-sys-design-1');
     assert.equal(unpublished.isActive, true);
     assert.equal(unpublished.isVisible, false);
     assert.equal(unpublished.published, false);
+    assert.equal(isProductAvailableForPurchase(unpublished as PaidProduct), false);
 
     const softDeleted = sanitizePaidProductForFirestore(
       makeValidProduct({
         ...applyProductStatusFlags('draft'),
         isDeleted: true,
-      })
+      }),
+      'store-sys-design-1'
     );
+    assertPassesFirestorePaidProductRules(softDeleted, 'store-sys-design-1');
     assert.equal(softDeleted.isDeleted, true);
     assert.equal(softDeleted.isActive, false);
     assert.equal(softDeleted.isVisible, false);
     assert.equal(softDeleted.published, false);
+    assert.equal(isProductAvailableForPurchase(softDeleted as PaidProduct), false);
   });
 
   it('canonicalizes mixed-case Google Drive hosts to satisfy Firestore regex rules', () => {

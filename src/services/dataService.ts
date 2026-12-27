@@ -67,7 +67,9 @@ import {
   computeMonetizationAnalytics,
   deriveProductStatus,
   isProductAvailableForPurchase,
+  normalizeProductId,
   normalizeProductVisibilityFlags,
+  parsePriceNumber,
   roundMoney,
   sanitizePaidProductForFirestore,
   validateOfferDraft,
@@ -9957,10 +9959,19 @@ class DataService {
     if (errMsg) throw new Error(errMsg);
 
     const now = new Date().toISOString();
-    const orig = roundMoney(Number(product.originalPrice));
-    const sell = roundMoney(Number(product.sellingPrice));
-    const cleanList = (arr?: string[], maxItems = 40) =>
-      Array.isArray(arr) ? arr.map((item) => item.trim()).filter(Boolean).slice(0, maxItems) : undefined;
+    const parsedOrig = parsePriceNumber(product.originalPrice);
+    const parsedSell = parsePriceNumber(product.sellingPrice);
+    if (!Number.isFinite(parsedOrig) || parsedOrig < 0) {
+      throw new Error('Original price must be a valid non-negative number.');
+    }
+    if (!Number.isFinite(parsedSell) || parsedSell < 0) {
+      throw new Error('Selling price must be a valid non-negative number.');
+    }
+    const orig = roundMoney(parsedOrig);
+    const sell = roundMoney(parsedSell);
+    if (sell > orig) {
+      throw new Error('Selling price cannot exceed the original price.');
+    }
 
     const visibilityFlags = product.isDeleted
       ? applyProductStatusFlags('draft')
@@ -9974,7 +9985,7 @@ class DataService {
     if (parsedCover.ok === false) {
       throw new Error(parsedCover.error);
     }
-    const cleanId = (product.id.trim().replace(/[^a-zA-Z0-9_-]/g, '-') || `prod-${Date.now()}`).slice(0, 128);
+    const cleanId = normalizeProductId(product.id, product.slug);
     const resolvedSlug = (sanitizeProductSlug(product.slug, product.name) || cleanId).slice(0, 128);
 
     const existingList = this.getLocal<PaidProduct[]>('paid_products', [this.getDefaultSeedProduct()]);
@@ -9985,7 +9996,7 @@ class DataService {
       ? existingList[existingIdx].displayOrder ?? existingIdx + 1
       : existingList.length + 1;
 
-    const normalized: PaidProduct = {
+    const draftForSanitize: PaidProduct = {
       ...product,
       id: cleanId,
       slug: resolvedSlug,
@@ -9996,12 +10007,11 @@ class DataService {
       category: product.category.trim().slice(0, 100),
       thumbnailUrl: parsedCover.normalizedUrl,
       status: visibilityFlags.status,
-      published: visibilityFlags.published,
-      isActive: visibilityFlags.isActive,
-      active: visibilityFlags.active,
-      isVisible: visibilityFlags.isVisible,
-      visibleToStudents: visibilityFlags.visibleToStudents,
-      version: product.version?.trim().slice(0, 24) || undefined,
+      published: Boolean(visibilityFlags.published),
+      isActive: Boolean(visibilityFlags.isActive),
+      active: Boolean(visibilityFlags.active),
+      isVisible: Boolean(visibilityFlags.isVisible),
+      visibleToStudents: Boolean(visibilityFlags.visibleToStudents),
       googleDriveUrl: parsedDrive && parsedDrive.ok ? parsedDrive.normalizedUrl : undefined,
       googleDriveFileId: parsedDrive && parsedDrive.ok ? parsedDrive.fileId : undefined,
       hasGoogleDriveDelivery: Boolean(parsedDrive && parsedDrive.ok),
@@ -10009,40 +10019,6 @@ class DataService {
       sellingPrice: sell,
       discountPercentage: computeDiscountPercentage(orig, sell),
       discountAmount: roundMoney(Math.max(0, orig - sell)),
-      features: Array.isArray(product.features) ? product.features.map((f) => f.trim()).filter(Boolean).slice(0, 40) : [],
-      whatYouWillLearn: cleanList(product.whatYouWillLearn, 40),
-      chapters: cleanList(product.chapters, 80),
-      whoShouldBuy: cleanList(product.whoShouldBuy, 40),
-      faq: Array.isArray(product.faq)
-        ? product.faq
-            .map((item) => ({
-              question: (item.question || '').trim(),
-              answer: (item.answer || '').trim(),
-            }))
-            .filter((item) => item.question && item.answer)
-            .slice(0, 30)
-        : undefined,
-      previewSampleText: product.previewSampleText?.trim().slice(0, 12000) || undefined,
-      previewFileUrl: product.previewFileUrl?.trim().slice(0, 2048) || undefined,
-      previewFileName: product.previewFileName?.trim().slice(0, 255) || undefined,
-      digitalFileId: product.digitalFileId?.trim().slice(0, 128) || undefined,
-      digitalFileName: product.digitalFileName?.trim().slice(0, 255) || undefined,
-      digitalFormat: product.digitalFormat?.trim().slice(0, 100) || undefined,
-      pageCount:
-        product.pageCount !== undefined && Number.isFinite(Number(product.pageCount))
-          ? Math.max(0, Math.min(50000, Math.round(Number(product.pageCount))))
-          : undefined,
-      ratingAverage:
-        product.ratingAverage !== undefined && Number.isFinite(Number(product.ratingAverage))
-          ? Math.max(0, Math.min(5, Number(product.ratingAverage)))
-          : undefined,
-      reviewCount:
-        product.reviewCount !== undefined && Number.isFinite(Number(product.reviewCount))
-          ? Math.max(0, Math.round(Number(product.reviewCount)))
-          : undefined,
-      badgeLabel: product.badgeLabel?.trim().slice(0, 64) || undefined,
-      offerStartDate: product.offerStartDate?.trim().slice(0, 64) || undefined,
-      offerExpiryDate: product.offerExpiryDate?.trim().slice(0, 64) || undefined,
       accessDuration: (product.accessDuration || 'Lifetime').trim().slice(0, 100),
       currency: (product.currency || 'INR').toUpperCase().trim().slice(0, 12),
       isFeatured: Boolean(product.isFeatured),
@@ -10053,16 +10029,37 @@ class DataService {
       limitedTimeOffer: Boolean(product.limitedTimeOffer),
       displayOrder: resolvedDisplayOrder,
       isDeleted: Boolean(product.isDeleted),
-      createdAt: (product.createdAt || now).slice(0, 64),
-      updatedAt: now.slice(0, 64),
+      createdAt: product.createdAt || now,
+      updatedAt: now,
     };
 
-    const firestorePayload = sanitizePaidProductForFirestore(normalized);
+    const firestorePayload = sanitizePaidProductForFirestore(draftForSanitize, cleanId);
+    const docId = String(firestorePayload.id);
+    if (
+      docId !== cleanId ||
+      typeof firestorePayload.originalPrice !== 'number' ||
+      typeof firestorePayload.sellingPrice !== 'number' ||
+      firestorePayload.sellingPrice > firestorePayload.originalPrice ||
+      typeof firestorePayload.isActive !== 'boolean' ||
+      typeof firestorePayload.isVisible !== 'boolean'
+    ) {
+      throw new Error('Normalized product payload failed client-side Firestore rule checks.');
+    }
+    const normalized: PaidProduct = {
+      ...draftForSanitize,
+      ...(firestorePayload as Partial<PaidProduct>),
+      id: docId,
+      originalPrice: firestorePayload.originalPrice,
+      sellingPrice: firestorePayload.sellingPrice,
+      isActive: firestorePayload.isActive,
+      isVisible: firestorePayload.isVisible,
+    };
+
     let firestoreSaved = false;
     let serverSaved = false;
 
     const writeProductToFirestore = async () => {
-      await withTimeout(setDoc(doc(db, 'paidProducts', normalized.id), firestorePayload), 6000);
+      await withTimeout(setDoc(doc(db, 'paidProducts', docId), firestorePayload), 6000);
     };
 
     if (await canQueryFirestoreWithAuth()) {
@@ -10217,8 +10214,8 @@ class DataService {
     if (canFs) {
       const executeDeleteInFirestore = async () => {
         if (deletedRecord) {
-          const payload = sanitizePaidProductForFirestore(deletedRecord);
-          await withTimeout(setDoc(doc(db, 'paidProducts', cleanId), payload), 5000);
+          const payload = sanitizePaidProductForFirestore(deletedRecord, cleanId);
+          await withTimeout(setDoc(doc(db, 'paidProducts', String(payload.id)), payload), 5000);
         } else {
           await withTimeout(deleteDoc(doc(db, 'paidProducts', cleanId)), 5000);
         }
