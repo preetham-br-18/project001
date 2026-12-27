@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   ADMIN_UID,
   SECONDARY_ADMIN_UID,
+  SUPER_ADMIN_UID,
   isAuthorizedAdmin,
   isBootstrapAdminEmail,
 } from '../firebase/config';
@@ -53,15 +54,20 @@ function makeValidProduct(overrides: Partial<PaidProduct> = {}): PaidProduct {
 }
 
 describe('Admin Authorization Alignment with Firestore Rules', () => {
-  it('recognizes primary and secondary admin UIDs regardless of email verification flag', () => {
+  it('recognizes primary, secondary, and new super admin UIDs regardless of email verification flag', () => {
+    assert.equal(SUPER_ADMIN_UID, '5nq3W9HD52cZDfodGLjJaSy6Bmr1');
     assert.equal(isAuthorizedAdmin(ADMIN_UID, 'preethamirl@gmail.com', false), true);
     assert.equal(isAuthorizedAdmin(SECONDARY_ADMIN_UID, 'admin@virintern.org', false), true);
+    assert.equal(isAuthorizedAdmin(SUPER_ADMIN_UID, 'virintern.in@gmail.com', false), true);
   });
 
   it('requires email_verified=true for bootstrap admin emails without hardcoded UID match', () => {
     assert.equal(isBootstrapAdminEmail('Preethu1845@gmail.com'), true);
+    assert.equal(isBootstrapAdminEmail('VirIntern.in@gmail.com'), true);
     assert.equal(isAuthorizedAdmin('non-bootstrap-uid', 'preethu1845@gmail.com', true), true);
     assert.equal(isAuthorizedAdmin('non-bootstrap-uid', 'preethu1845@gmail.com', false), false);
+    assert.equal(isAuthorizedAdmin('non-bootstrap-uid', 'virintern.in@gmail.com', true), true);
+    assert.equal(isAuthorizedAdmin('non-bootstrap-uid', 'virintern.in@gmail.com', false), false);
     assert.equal(isAuthorizedAdmin('spoofer-uid', 'preethamirl@gmail.com', false), false);
   });
 

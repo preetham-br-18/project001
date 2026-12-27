@@ -4662,9 +4662,8 @@ class DataService {
     if (!authReady || !auth?.currentUser?.uid) return [];
     const currentUid = auth.currentUser.uid;
     const isAdminUser =
-      currentUid === ADMIN_UID ||
       this.verifiedAdminUids.has(currentUid) ||
-      isAuthorizedAdmin(auth.currentUser.email, currentUid);
+      isAuthorizedAdmin(currentUid, auth.currentUser.email, Boolean(auth.currentUser.emailVerified));
     if (currentUid !== userId && !isAdminUser) return [];
 
     const found = new Map<string, IssuedDocumentRecord>();
@@ -4728,9 +4727,8 @@ class DataService {
 
     const currentUid = auth.currentUser.uid;
     const isAdminUser =
-      currentUid === ADMIN_UID ||
       this.verifiedAdminUids.has(currentUid) ||
-      isAuthorizedAdmin(auth.currentUser.email, currentUid);
+      isAuthorizedAdmin(currentUid, auth.currentUser.email, Boolean(auth.currentUser.emailVerified));
     const canWriteAsAdmin = Boolean(options?.allowAdminOverwrite && isAdminUser);
     const docId = normalizeVerificationId(docRec.documentId || docRec.id);
     if (!docId) return { persistedIssued: false, persistedPublic: false };
@@ -4834,9 +4832,8 @@ class DataService {
     if (!authReady || !auth?.currentUser?.uid) return;
     const currentUid = auth.currentUser.uid;
     const isAdminUser =
-      currentUid === ADMIN_UID ||
       this.verifiedAdminUids.has(currentUid) ||
-      isAuthorizedAdmin(auth.currentUser.email, currentUid);
+      isAuthorizedAdmin(currentUid, auth.currentUser.email, Boolean(auth.currentUser.emailVerified));
 
     for (const docRec of docs) {
       if (!docRec?.documentId) continue;
@@ -6273,6 +6270,78 @@ class DataService {
       await setDoc(ref, cleanFirestoreData(payload), { merge: true });
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `adminUsers/${record.uid}`);
+    }
+  }
+
+  public subscribeAllAdminUsers(
+    callback: (records: AdminUserRecord[]) => void,
+    onError?: (err: Error) => void
+  ): () => void {
+    let disposed = false;
+    const unsub = this.subscribeSharedFirestore(
+      'admin_users_all',
+      () => collection(db, 'adminUsers'),
+      (snap) => {
+        if (disposed) return;
+        const list: AdminUserRecord[] = [];
+        snap.forEach((docSnap: any) => {
+          const data = docSnap.data() as AdminUserRecord;
+          list.push({
+            ...data,
+            uid: data.uid || docSnap.id,
+            active: data.active === true || data.status === 'active',
+            status: data.status || (data.active ? 'active' : 'inactive'),
+            permissions:
+              Array.isArray(data.permissions) && data.permissions.length > 0
+                ? data.permissions
+                : FULL_ADMIN_PERMISSIONS,
+          });
+        });
+        list.sort((a, b) => (a.role === 'super_admin' ? -1 : 1) - (b.role === 'super_admin' ? -1 : 1) || (a.email || a.uid).localeCompare(b.email || b.uid));
+        callback(list);
+      },
+      (err: any) => {
+        if (!disposed && onError) {
+          onError(new Error(err?.message || 'Unable to load administrators.'));
+        }
+      }
+    );
+    return () => {
+      disposed = true;
+      unsub();
+    };
+  }
+
+  public async deleteAdminUserRecord(uid: string): Promise<void> {
+    const cleanUid = String(uid || '').trim();
+    if (!cleanUid) throw new Error('Valid admin UID is required');
+    const ref = safeDoc('adminUsers', cleanUid);
+    if (!ref) throw new Error('Invalid adminUsers document reference');
+    try {
+      await deleteDoc(ref);
+      this.verifiedAdminUids.delete(cleanUid);
+      const actorUid = auth?.currentUser?.uid;
+      if (actorUid) {
+        const logId = `audit_admin_del_${Date.now()}`;
+        await withTimeout(
+          setDoc(
+            doc(db, 'auditLogs', logId),
+            cleanFirestoreData({
+              id: logId,
+              adminId: actorUid,
+              adminEmail: auth?.currentUser?.email || '',
+              action: 'REMOVE_ADMIN_USER',
+              targetType: 'USER',
+              targetId: cleanUid,
+              reason: `Removed administrator ${cleanUid}`,
+              timestamp: new Date().toISOString(),
+            })
+          ),
+          4000
+        ).catch(() => {});
+      }
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, `adminUsers/${cleanUid}`);
     }
   }
 
@@ -11401,9 +11470,8 @@ class DataService {
     if (authReady && auth?.currentUser) {
       const currentUid = auth.currentUser.uid;
       const isAdminUser =
-        currentUid === ADMIN_UID ||
         this.verifiedAdminUids.has(currentUid) ||
-        isAuthorizedAdmin(auth.currentUser.email, currentUid);
+        isAuthorizedAdmin(currentUid, auth.currentUser.email, Boolean(auth.currentUser.emailVerified));
       if (currentUid === userId || isAdminUser) {
         try {
           const q = query(collection(db, 'issuedDocuments'), where('userId', '==', userId));

@@ -66,16 +66,17 @@ describe('VirIntern Auth — Mandatory Email Verification Removed', () => {
 
   it('firestore.rules removes email_verified from isAuthenticated() while keeping it strictly for bootstrap admin email matching', () => {
     const rules = read('firestore.rules');
-    const isAuthBlock = rules.match(/function isAuthenticated\(\)\s*\{[\s\S]*?\}/);
+    const isAuthBlock = rules.match(/function isAuthenticated\(\)\s*\{[\s\S]*?\n    \}/);
     assert.ok(isAuthBlock, 'isAuthenticated function should exist');
     assert.doesNotMatch(isAuthBlock[0], /email_verified/);
-    assert.match(isAuthBlock[0], /sign_in_provider != 'anonymous'/);
+    assert.match(isAuthBlock[0], /sign_in_provider.*!= 'anonymous'/);
 
-    const isAdminBlock = rules.match(/function isAdmin\(\)\s*\{[\s\S]*?\}/);
+    const isAdminBlock = rules.match(/function isAdmin\(\)\s*\{[\s\S]*?\n    \}/);
     assert.ok(isAdminBlock, 'isAdmin function should exist');
     // Email-string-only bootstrap admin check must still require email_verified == true
-    assert.match(isAdminBlock[0], /request\.auth\.token\.email_verified == true/);
+    assert.match(isAdminBlock[0], /email_verified['",\s)]*(?:false\)\s*)?== true/);
     // Hardcoded UIDs and /adminUsers/{uid} remain active
+    assert.match(isAdminBlock[0], /5nq3W9HD52cZDfodGLjJaSy6Bmr1/);
     assert.match(isAdminBlock[0], /isActiveAdminDoc\(request\.auth\.uid\)/);
   });
 

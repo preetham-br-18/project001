@@ -38,6 +38,7 @@ interface AuthContextValue {
   authError: string | null;
   clearAuthError: () => void;
   isAdmin: boolean;
+  isSuperAdmin: boolean;
   isFirebaseReady: boolean;
   hasAdminPermission: (permission: AdminPermission) => boolean;
   loginWithEmail: (email: string, password: string) => Promise<UserProfile>;
@@ -160,7 +161,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         // - Email-string-only bootstrap admin matching still requires Firebase emailVerified=true to prevent spoofing.
         const emailVerified = Boolean(fbUser.emailVerified);
         const hasAdminClaim = Boolean(
-          tokenResult?.claims?.admin === true || tokenResult?.claims?.role === 'admin'
+          tokenResult?.claims?.admin === true ||
+            tokenResult?.claims?.super_admin === true ||
+            tokenResult?.claims?.role === 'admin' ||
+            tokenResult?.claims?.role === 'super_admin'
         );
         const isBootstrapAdmin = isAuthorizedAdmin(uid, email, emailVerified);
         const isAllowlistAdmin = isActiveAdminRecord(adminDoc) || hasAdminClaim;
@@ -732,7 +736,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       activeFbUser?.getIdTokenResult().catch(() => null) ?? Promise.resolve(null),
     ]);
     const hasAdminClaim = Boolean(
-      tokenResult?.claims?.admin === true || tokenResult?.claims?.role === 'admin'
+      tokenResult?.claims?.admin === true ||
+        tokenResult?.claims?.super_admin === true ||
+        tokenResult?.claims?.role === 'admin' ||
+        tokenResult?.claims?.role === 'super_admin'
     );
     setHasAdminCustomClaim(hasAdminClaim);
     setAdminRecord(adminLookup.record);
@@ -770,14 +777,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         hasAdminCustomClaim)
   );
 
+  const isSuperAdmin = Boolean(
+    isAdmin &&
+      (isAuthorizedAdmin(user?.uid, user?.email, Boolean(firebaseUser?.emailVerified)) ||
+        (isActiveAdminRecord(adminRecord) && adminRecord?.role === 'super_admin') ||
+        hasAdminCustomClaim)
+  );
+
   const hasAdminPermission = (permission: AdminPermission): boolean => {
     if (!isAdmin) return false;
-    if (
-      isAuthorizedAdmin(user?.uid, user?.email, Boolean(firebaseUser?.emailVerified)) ||
-      hasAdminCustomClaim
-    ) {
-      return true;
-    }
+    if (isSuperAdmin) return true;
     const perms = adminRecord?.permissions;
     if (!perms || perms.length === 0) return true;
     return perms.includes(permission) || FULL_ADMIN_PERMISSIONS.every((p) => perms.includes(p));
@@ -793,6 +802,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         authError,
         clearAuthError,
         isAdmin,
+        isSuperAdmin,
         isFirebaseReady: isFirebaseConfigured,
         hasAdminPermission,
         loginWithEmail,

@@ -39,13 +39,14 @@ import { getSafeExternalHref } from '../utils/urlValidation';
 import { AdminPricingMonetization } from './AdminPricingMonetization';
 import { AdminDocumentTemplates } from './AdminDocumentTemplates';
 import { VeieAdminPanel } from './VeieAdminPanel';
+import { AdminUsersPanel } from './AdminUsersPanel';
 import { UserAvatar } from './UserAvatar';
 import { AnimatedCounter, VIRINTERN_EASE } from './MotionPrimitives';
 
-type AdminSubTab = 'queue' | 'roster' | 'domains' | 'templates' | 'companies' | 'monetization' | 'veie' | 'audit';
+type AdminSubTab = 'queue' | 'roster' | 'domains' | 'templates' | 'companies' | 'monetization' | 'veie' | 'admins' | 'audit';
 
 export const AdminPortal: React.FC = () => {
-  const { user, isAdmin, loading, adminRecord } = useAuth();
+  const { user, isAdmin, isSuperAdmin, loading, adminRecord } = useAuth();
   const [subTab, setSubTab] = useState<AdminSubTab>('queue');
   const [queueSearch, setQueueSearch] = useState('');
   const [rosterSearch, setRosterSearch] = useState('');
@@ -492,6 +493,7 @@ export const AdminPortal: React.FC = () => {
               ],
               ['monetization', 'Pricing & Monetization'],
               ['veie', 'VEIE Integrity'],
+              ...(isSuperAdmin ? ([['admins', 'Admins']] as [AdminSubTab, string][]) : []),
               ['audit', `Audit Logs (${auditLogs.length})`],
             ] as [AdminSubTab, string][]
           ).map(([id, label]) => {
@@ -1703,6 +1705,9 @@ export const AdminPortal: React.FC = () => {
 
       {/* TAB 6: VEIE CRYPTOGRAPHIC EVIDENCE & BENCHMARKS */}
       {subTab === 'veie' && <VeieAdminPanel />}
+
+      {/* TAB 6b: SUPER ADMIN MANAGEMENT */}
+      {subTab === 'admins' && <AdminUsersPanel />}
 
       {/* TAB 7: AUDIT LOGS */}
       {subTab === 'audit' && (

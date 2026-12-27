@@ -50,25 +50,47 @@ service cloud.firestore {
     }
 
     // Authoritative Admin RBAC:
-    // 1. Trusted Firebase custom claims (admin == true || role == 'admin')
-    // 2. Primary & delegated bootstrap Admin UIDs
+    // 1. Trusted Firebase custom claims (admin == true || super_admin == true || role in ['admin', 'super_admin'])
+    // 2. Primary, delegated & Super Admin bootstrap UIDs
     // 3. Verified bootstrap admin emails (must have email_verified == true)
     // 4. Active document in /adminUsers/{request.auth.uid}
     function isAdmin() {
       return isAuthenticated() && (
         request.auth.token.get('admin', false) == true ||
-        request.auth.token.get('role', '') == 'admin' ||
-        request.auth.uid in ['fEzJGHdgeASWWwE86wkUqhJ2Vs92', '5zMyE0jJrHM55OVfCYCShOOS1hx1'] ||
+        request.auth.token.get('super_admin', false) == true ||
+        request.auth.token.get('role', '') in ['admin', 'super_admin'] ||
+        request.auth.uid in [
+          'fEzJGHdgeASWWwE86wkUqhJ2Vs92',
+          '5zMyE0jJrHM55OVfCYCShOOS1hx1',
+          '5nq3W9HD52cZDfodGLjJaSy6Bmr1'
+        ] ||
         (
           request.auth.token.get('email_verified', false) == true &&
           request.auth.token.get('email', '') is string &&
           request.auth.token.get('email', '').lower() in [
             'preethamir@gmail.com',
             'preethamirl@gmail.com',
-            'preethu1845@gmail.com'
+            'preethu1845@gmail.com',
+            'virintern.in@gmail.com'
           ]
         ) ||
         isActiveAdminDoc(request.auth.uid)
+      );
+    }
+
+    function isSuperAdmin() {
+      return isAuthenticated() && (
+        request.auth.token.get('super_admin', false) == true ||
+        request.auth.token.get('role', '') == 'super_admin' ||
+        request.auth.uid in [
+          'fEzJGHdgeASWWwE86wkUqhJ2Vs92',
+          '5zMyE0jJrHM55OVfCYCShOOS1hx1',
+          '5nq3W9HD52cZDfodGLjJaSy6Bmr1'
+        ] ||
+        (
+          isActiveAdminDoc(request.auth.uid) &&
+          adminDocData(request.auth.uid).get('role', '') == 'super_admin'
+        )
       );
     }
 
@@ -1338,7 +1360,11 @@ service cloud.firestore {
           'actorId' in incoming() &&
           incoming().actorId == request.auth.uid &&
           (
-            incoming().userId in ['fEzJGHdgeASWWwE86wkUqhJ2Vs92', '5zMyE0jJrHM55OVfCYCShOOS1hx1'] ||
+            incoming().userId in [
+              'fEzJGHdgeASWWwE86wkUqhJ2Vs92',
+              '5zMyE0jJrHM55OVfCYCShOOS1hx1',
+              '5nq3W9HD52cZDfodGLjJaSy6Bmr1'
+            ] ||
             isActiveAdminDoc(incoming().userId)
           )
         )

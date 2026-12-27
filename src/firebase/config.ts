@@ -106,12 +106,14 @@ export const YOUTUBE_CONFIG = {
 export const ADMIN_EMAILS = [
   'preethamirl@gmail.com',
   'preethu1845@gmail.com',
+  'virintern.in@gmail.com',
 ];
 
 export const DEFAULT_ADMIN_EMAIL = 'preethamirl@gmail.com';
 export const ADMIN_UID = 'fEzJGHdgeASWWwE86wkUqhJ2Vs92';
 export const SECONDARY_ADMIN_UID = '5zMyE0jJrHM55OVfCYCShOOS1hx1';
-export const ADMIN_UIDS = [ADMIN_UID, SECONDARY_ADMIN_UID] as const;
+export const SUPER_ADMIN_UID = '5nq3W9HD52cZDfodGLjJaSy6Bmr1';
+export const ADMIN_UIDS = [ADMIN_UID, SECONDARY_ADMIN_UID, SUPER_ADMIN_UID] as const;
 
 export const isBootstrapAdminEmail = (email?: string | null): boolean => {
   if (!email) return false;

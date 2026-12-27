@@ -1055,9 +1055,10 @@ function dispatchServerNotification(
 }
 
 const ADMIN_UID = 'fEzJGHdgeASWWwE86wkUqhJ2Vs92';
-const ADMIN_UIDS = [ADMIN_UID, '5zMyE0jJrHM55OVfCYCShOOS1hx1'];
+const SUPER_ADMIN_UID = '5nq3W9HD52cZDfodGLjJaSy6Bmr1';
+const ADMIN_UIDS = [ADMIN_UID, '5zMyE0jJrHM55OVfCYCShOOS1hx1', SUPER_ADMIN_UID];
 const DEFAULT_ADMIN_EMAIL = 'preethamirl@gmail.com';
-const ADMIN_EMAILS = ['preethamirl@gmail.com', 'preethu1845@gmail.com'];
+const ADMIN_EMAILS = ['preethamirl@gmail.com', 'preethu1845@gmail.com', 'virintern.in@gmail.com'];
 const EXPECTED_FIREBASE_PROJECT_ID = 'virintern-a327c';
 const VERIFIED_FIREBASE_WEB_API_KEY = 'AIzaSyCCXAqn57Z7XIWkQi5Dh4sCCqQE6V7CLCM';
 const MISTYPED_ENV_API_KEY = 'AIzaSyCCXAqn57Z7ZXIWkQi5Dh4sCCqQE6V7CLCM';
@@ -1215,7 +1216,12 @@ async function isServerAuthorizedAdminForRequest(
   options?: { allowQueryToken?: boolean }
 ): Promise<boolean> {
   if (!authUser) return false;
-  if (authUser.customClaims?.admin === true || authUser.customClaims?.role === 'admin') {
+  if (
+    authUser.customClaims?.admin === true ||
+    authUser.customClaims?.super_admin === true ||
+    authUser.customClaims?.role === 'admin' ||
+    authUser.customClaims?.role === 'super_admin'
+  ) {
     return true;
   }
   if (isServerAuthorizedAdmin(authUser.uid, authUser.email, authUser.emailVerified)) {
