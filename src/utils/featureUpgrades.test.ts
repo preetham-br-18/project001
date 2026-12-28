@@ -24,7 +24,7 @@ const HOUR_MS = 60 * 60 * 1000;
 test('emailTemplates: brand configuration and escaping protect HTML safely', () => {
   assert.equal(VIRINTERN_EMAIL_CONFIG.senderDisplayName, 'VirIntern');
   assert.equal(VIRINTERN_EMAIL_CONFIG.supportEmail, 'VirIntern.in@gmail.com');
-  assert.match(VIRINTERN_EMAIL_CONFIG.logoUrl, /^https:\/\/virintern\.vercel\.app\//);
+  assert.match(VIRINTERN_EMAIL_CONFIG.logoUrl, /^https:\/\/virintern\.in\//);
   assert.equal(escapeEmailHtml('<script>alert("x")</script>'), '&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;');
 });
 
@@ -37,7 +37,7 @@ test('emailTemplates: verification email includes logo, subject, %LINK%, VirInte
   assert.match(tpl.subject, /VirIntern/i);
   assert.match(tpl.html, /VirIntern\.in@gmail\.com/);
   assert.match(tpl.html, /%LINK%/);
-  assert.match(tpl.html, /https:\/\/virintern\.vercel\.app\//);
+  assert.match(tpl.html, /https:\/\/virintern\.in\//);
   assert.doesNotMatch(tpl.html, /<script>/i);
   assert.match(tpl.html, /Aarav &lt;Sharma&gt;/);
   assert.match(tpl.text, /%LINK%/);

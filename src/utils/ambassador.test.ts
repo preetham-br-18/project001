@@ -276,8 +276,8 @@ test('validateAmbassadorApplication, fraud guard, levels, and code helpers work'
   assert.match(generateAmbassadorCode('Priya', 3), /^AMB-PRIY03[A-Z0-9]{2}$/);
   assert.equal(maskEmailForPrivacy('student.name@example.com'), 'st***@example.com');
   assert.equal(
-    buildReferralLink('AMB-TEST01', 'https://virintern.vercel.app'),
-    'https://virintern.vercel.app/?ref=AMB-TEST01'
+    buildReferralLink('AMB-TEST01', 'https://virintern.in'),
+    'https://virintern.in/?ref=AMB-TEST01'
   );
 });
 

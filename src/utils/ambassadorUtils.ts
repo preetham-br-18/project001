@@ -481,8 +481,8 @@ export function buildPublicAmbassadorLeaderboard(
   }));
 }
 
-export function buildReferralLink(code: string, origin = 'https://virintern.vercel.app'): string {
-  const safeOrigin = String(origin || 'https://virintern.vercel.app').replace(/\/+$/, '');
+export function buildReferralLink(code: string, origin = 'https://virintern.in'): string {
+  const safeOrigin = String(origin || 'https://virintern.in').replace(/\/+$/, '');
   const cleanCode = sanitizeReferralCode(code);
   return `${safeOrigin}/?ref=${encodeURIComponent(cleanCode)}`;
 }

@@ -14,8 +14,8 @@ export const VIRINTERN_EMAIL_CONFIG = {
   senderDisplayName: 'VirIntern',
   recommendedCustomFromAddress: 'noreply@virintern.com',
   supportEmail: 'VirIntern.in@gmail.com',
-  websiteUrl: 'https://virintern.vercel.app',
-  logoUrl: 'https://virintern.vercel.app/favicon.png',
+  websiteUrl: 'https://virintern.in',
+  logoUrl: 'https://virintern.in/favicon.png',
   brandPrimaryColor: '#0A66C2',
   brandLightBg: '#F0F7FF',
 } as const;
@@ -116,7 +116,7 @@ function wrapVirInternLayout(params: {
           <tr>
             <td style="background-color:#F8FAFC;border-top:1px solid #E2E8F0;padding:20px 32px;font-size:12px;line-height:1.6;color:#64748B;">
               <p style="margin:0 0 6px;">Need help? Contact us at <a href="mailto:${supportEmail}" style="color:#0A66C2;text-decoration:none;font-weight:600;">${supportEmail}</a></p>
-              <p style="margin:0;">&copy; ${new Date().getFullYear()} VirIntern &middot; <a href="${VIRINTERN_EMAIL_CONFIG.websiteUrl}" style="color:#64748B;text-decoration:none;">virintern.vercel.app</a></p>
+              <p style="margin:0;">&copy; ${new Date().getFullYear()} VirIntern &middot; <a href="${VIRINTERN_EMAIL_CONFIG.websiteUrl}" style="color:#64748B;text-decoration:none;">VirIntern.in</a></p>
             </td>
           </tr>
         </table>

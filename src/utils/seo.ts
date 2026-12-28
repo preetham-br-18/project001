@@ -13,7 +13,7 @@ const DEFAULT_SEO: RouteSeoMeta = {
   canonicalPath: '/',
 };
 
-const SITE_ORIGIN = 'https://virintern.vercel.app';
+const SITE_ORIGIN = 'https://virintern.in';
 
 export const ROUTE_SEO_META: Record<OfficialAppTab, RouteSeoMeta> = {
   home: DEFAULT_SEO,

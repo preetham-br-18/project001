@@ -11,7 +11,7 @@ import type { ActiveTab } from './Navbar';
 import { VirInternLogo } from './VirInternLogo';
 
 export const VIRINTERN_SUPPORT_EMAIL = 'VirIntern.in@gmail.com';
-export const VIRINTERN_WEBSITE_URL = 'https://virintern.vercel.app';
+export const VIRINTERN_WEBSITE_URL = 'https://virintern.in';
 
 interface FooterProps {
   activeTab: ActiveTab;
@@ -112,13 +112,13 @@ export const Footer: React.FC<FooterProps> = ({
                 and recruiter discovery built for ambitious students and hiring teams.
               </p>
 
-              <p className="text-xs text-slate-500">
-                Official platform:{' '}
+              <p className="text-xs text-slate-500 leading-relaxed">
+                Official website:{' '}
                 <a
                   href={VIRINTERN_WEBSITE_URL}
-                  className="font-medium text-[#0A66C2] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0A66C2]/40 rounded-sm"
+                  className="font-medium text-[#0A66C2] hover:underline whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0A66C2]/40 rounded-sm"
                 >
-                  virintern.vercel.app
+                  https://virintern.in
                 </a>
               </p>
             </div>

@@ -200,7 +200,7 @@ export const PrivacyPolicyPage: React.FC<LegalPageProps> = ({ onBack, onSelectTa
       content: (
         <>
           <p>
-            VirIntern (<a href={VIRINTERN_WEBSITE_URL} className="text-[#0A66C2] hover:underline">virintern.vercel.app</a>)
+            VirIntern (<a href={VIRINTERN_WEBSITE_URL} className="text-[#0A66C2] hover:underline">VirIntern.in</a>)
             collects information necessary to operate virtual internship tracks, talent discovery,
             certificate verification, and digital resource purchases. Depending on how you use the
             platform, we may collect:

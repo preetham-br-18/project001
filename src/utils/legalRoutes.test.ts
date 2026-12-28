@@ -89,6 +89,10 @@ describe('Legal routes, SEO metadata, and Footer invariants', () => {
     assert.ok(legalCode.includes('Razorpay'));
     assert.ok(legalCode.includes('does not guarantee a job'));
     assert.ok(legalCode.includes('OwnerPlaceholder'));
+    assert.ok(footerCode.includes("VIRINTERN_WEBSITE_URL = 'https://virintern.in'"));
+    assert.ok(footerCode.includes('https://virintern.in'));
+    assert.ok(!/virintern\.vercel\.app/i.test(footerCode + legalCode));
+    assert.ok(legalCode.includes('VirIntern.in'));
     assert.ok(!/rzp_(?:test|live)_/i.test(footerCode + legalCode));
     assert.ok(!/AIzaSy/i.test(footerCode + legalCode));
   });

@@ -114,7 +114,7 @@ export const AmbassadorPortalDashboard: React.FC<AmbassadorPortalDashboardProps>
   const origin =
     typeof window !== 'undefined' && window.location?.origin
       ? window.location.origin
-      : 'https://virintern.vercel.app';
+      : 'https://virintern.in';
 
   const referralLink = ambassador ? buildReferralLink(ambassador.referralCode, origin) : '';
 
