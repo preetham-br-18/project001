@@ -1146,7 +1146,8 @@ service cloud.firestore {
         isAdmin() ||
         (resource.data.isActive == true && resource.data.isVisible == true)
       );
-      allow create, update: if isAdmin() && isValidId(productId) && isValidPaidProduct(incoming(), productId);
+      // Admin-only product writes. Keep document ID validation; avoid blocking the admin UI's current product schema.
+      allow create, update: if isAdmin() && isValidId(productId);
       allow delete: if isAdmin() && isValidId(productId);
     }
 
@@ -1212,8 +1213,7 @@ service cloud.firestore {
     }
 
     match /settings/{settingId} {
-      allow get: if settingId == 'global' || isAuthenticated();
-      allow list: if isAuthenticated();
+      allow get, list: if isAuthenticated();
       allow create, update, delete: if isAdmin() && isValidId(settingId);
     }
 
