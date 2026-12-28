@@ -10,9 +10,11 @@ import {
 import {
   ALLOWED_PAID_PRODUCT_FIRESTORE_KEYS,
   applyProductStatusFlags,
+  diagnosePaidProductForFirestoreRules,
   isProductAvailableForPurchase,
   normalizeProductId,
   parsePriceNumber,
+  redactPaidProductPayloadForLog,
   sanitizePaidProductForFirestore,
   validateProductDraft,
 } from './pricingUtils';
@@ -471,5 +473,79 @@ describe('PaidProduct Firestore Payload Sanitization & Rules Compliance', () => 
       chapters: Array.from({ length: 81 }, (_, idx) => `Chapter ${idx + 1}`),
     });
     assert.ok(validateProductDraft(tooManyChapters));
+  });
+});
+
+describe('Client-side isValidPaidProduct() Diagnostics & Payload Redaction', () => {
+  it('passes valid sanitized payloads and reports exact condition counts', () => {
+    const payload = sanitizePaidProductForFirestore(makeValidProduct(), 'store-sys-design-1');
+    const diag = diagnosePaidProductForFirestoreRules(payload, 'store-sys-design-1');
+    assert.equal(diag.valid, true);
+    assert.equal(diag.firstFailure, null);
+    assert.equal(diag.summary.failed, 0);
+    assert.ok(diag.summary.passed >= 25);
+  });
+
+  it('reports human-readable firstFailure for each distinct rule violation', () => {
+    const base = sanitizePaidProductForFirestore(makeValidProduct(), 'store-sys-design-1');
+
+    const missing = { ...base };
+    delete missing.category;
+    assert.equal(diagnosePaidProductForFirestoreRules(missing, 'store-sys-design-1').firstFailure?.field, 'requiredKeys');
+
+    const extra = { ...base, unexpectedKey: 'nope' };
+    assert.equal(diagnosePaidProductForFirestoreRules(extra, 'store-sys-design-1').firstFailure?.field, 'allowedKeys');
+
+    assert.equal(
+      diagnosePaidProductForFirestoreRules(base, 'other-doc-id').firstFailure?.field,
+      'id'
+    );
+    assert.equal(
+      diagnosePaidProductForFirestoreRules({ ...base, uploadStatus: 'external_drive' }, 'store-sys-design-1').firstFailure?.field,
+      'uploadStatus'
+    );
+    assert.equal(
+      diagnosePaidProductForFirestoreRules({ ...base, googleDriveUrl: 'https://evil.example.com/file' }, 'store-sys-design-1').firstFailure?.field,
+      'googleDriveUrl'
+    );
+    assert.equal(
+      diagnosePaidProductForFirestoreRules({ ...base, originalPrice: 100, sellingPrice: 150 }, 'store-sys-design-1').firstFailure?.field,
+      'sellingPrice<=originalPrice'
+    );
+    assert.equal(
+      diagnosePaidProductForFirestoreRules({ ...base, isVisible: 'true' }, 'store-sys-design-1').firstFailure?.field,
+      'isVisible'
+    );
+    assert.equal(
+      diagnosePaidProductForFirestoreRules({ ...base, features: ['ok', 123] }, 'store-sys-design-1').firstFailure?.field,
+      'features'
+    );
+    assert.equal(
+      diagnosePaidProductForFirestoreRules({ ...base, faq: [{ question: 'q' }] }, 'store-sys-design-1').firstFailure?.field,
+      'faq'
+    );
+  });
+
+  it('redacts sensitive URLs and file identifiers before logging', () => {
+    const payload = sanitizePaidProductForFirestore(
+      makeValidProduct({
+        googleDriveUrl: 'https://drive.google.com/file/d/1SecretFileId123456789/view',
+        googleDriveFileId: '1SecretFileId123456789',
+        digitalFileId: 'file_999888777',
+        digitalFileSha256: 'abcdef1234567890abcdef',
+        previewFileUrl: 'https://storage.example.com/secret-preview.pdf',
+      }),
+      'store-sys-design-1'
+    );
+
+    const redacted = redactPaidProductPayloadForLog(payload);
+    assert.match(String(redacted.googleDriveUrl), /^\[REDACTED_URL host=drive\.google\.com/);
+    assert.match(String(redacted.previewFileUrl), /^\[REDACTED_URL host=storage\.example\.com/);
+    assert.match(String(redacted.googleDriveFileId), /^\[REDACTED_ID /);
+    assert.match(String(redacted.digitalFileId), /^\[REDACTED_ID /);
+    assert.match(String(redacted.digitalFileSha256), /^\[REDACTED_ID /);
+    assert.equal(redacted.name, payload.name);
+    assert.equal(redacted.originalPrice, payload.originalPrice);
+    assert.equal(redacted.sellingPrice, payload.sellingPrice);
   });
 });

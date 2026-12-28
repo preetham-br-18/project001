@@ -621,6 +621,420 @@ export function sanitizePaidProductForFirestore(
   return payload;
 }
 
+export interface PaidProductRuleCheckResult {
+  field: string;
+  rule: string;
+  passed: boolean;
+  reason?: string;
+}
+
+export interface PaidProductRulesDiagnostic {
+  valid: boolean;
+  productId: string;
+  firstFailure: PaidProductRuleCheckResult | null;
+  summary: {
+    passed: number;
+    failed: number;
+    total: number;
+  };
+  checks: PaidProductRuleCheckResult[];
+  note: string;
+}
+
+const REQUIRED_PAID_PRODUCT_KEYS = [
+  'id',
+  'name',
+  'category',
+  'originalPrice',
+  'sellingPrice',
+  'isActive',
+  'isVisible',
+] as const;
+
+const REDACTED_URL_FIELDS = new Set(['googleDriveUrl', 'previewFileUrl']);
+const REDACTED_ID_FIELDS = new Set(['googleDriveFileId', 'digitalFileId', 'digitalFileSha256']);
+
+function redactSensitiveValue(key: string, val: unknown): unknown {
+  if (val === undefined || val === null) return val;
+  if (REDACTED_URL_FIELDS.has(key) && typeof val === 'string') {
+    if (!val) return '';
+    try {
+      const parsed = new URL(val);
+      return `[REDACTED_URL host=${parsed.hostname} length=${val.length}]`;
+    } catch {
+      return `[REDACTED_URL length=${val.length}]`;
+    }
+  }
+  if (REDACTED_ID_FIELDS.has(key) && typeof val === 'string') {
+    if (!val) return '';
+    return `[REDACTED_ID len=${val.length} prefix=${val.slice(0, 4)}***]`;
+  }
+  if (key === 'thumbnailUrl' && typeof val === 'string' && val.startsWith('data:')) {
+    return `[REDACTED_DATA_URI length=${val.length}]`;
+  }
+  if (key === 'previewSampleText' && typeof val === 'string' && val.length > 120) {
+    return `${val.slice(0, 60)}… [truncated len=${val.length}]`;
+  }
+  return val;
+}
+
+export function redactPaidProductPayloadForLog(payload: Record<string, any>): Record<string, any> {
+  const out: Record<string, any> = {};
+  for (const key of Object.keys(payload)) {
+    out[key] = redactSensitiveValue(key, payload[key]);
+  }
+  return out;
+}
+
+/**
+ * Client-side diagnostic mirroring firestore.rules `isValidId(productId)` and
+ * `isValidPaidProduct(data, productId)`. For diagnostics only — never replaces
+ * server-side Firestore security rule enforcement.
+ */
+export function diagnosePaidProductForFirestoreRules(
+  data: Record<string, any>,
+  productId: string
+): PaidProductRulesDiagnostic {
+  const checks: PaidProductRuleCheckResult[] = [];
+  const push = (field: string, rule: string, passed: boolean, reason?: string) => {
+    checks.push(passed ? { field, rule, passed: true } : { field, rule, passed: false, reason });
+  };
+
+  const keys = Object.keys(data || {});
+  const allowedSet = new Set<string>(ALLOWED_PAID_PRODUCT_FIRESTORE_KEYS);
+
+  // 1. Required keys
+  const missingKeys = REQUIRED_PAID_PRODUCT_KEYS.filter((k) => !(k in data));
+  push(
+    'requiredKeys',
+    'data.keys().hasAll([id, name, category, originalPrice, sellingPrice, isActive, isVisible])',
+    missingKeys.length === 0,
+    missingKeys.length > 0 ? `Missing required field(s): ${missingKeys.join(', ')}` : undefined
+  );
+
+  // 2. Allowed keys
+  const extraKeys = keys.filter((k) => !allowedSet.has(k));
+  push(
+    'allowedKeys',
+    'data.keys().hasOnly(57 whitelisted keys)',
+    extraKeys.length === 0,
+    extraKeys.length > 0 ? `Disallowed extra field(s): ${extraKeys.join(', ')}` : undefined
+  );
+
+  // 3. Document ID & product.id parity
+  const idRegexOk =
+    typeof productId === 'string' &&
+    productId.length >= 1 &&
+    productId.length <= 128 &&
+    /^[a-zA-Z0-9_-]+$/.test(productId);
+  push(
+    'productId',
+    'isValidId(productId): string, 1..128 chars, ^[a-zA-Z0-9_-]+$',
+    idRegexOk,
+    !idRegexOk ? `Document ID "${String(productId)}" fails ^[a-zA-Z0-9_-]{1,128}$` : undefined
+  );
+
+  const idMatchOk =
+    typeof data.id === 'string' && data.id === productId && data.id.length <= 128;
+  push(
+    'id',
+    'data.id is string && data.id == productId && data.id.size() <= 128',
+    idMatchOk,
+    !idMatchOk
+      ? `Payload id "${String(data.id)}" (${typeof data.id}) does not match doc ID "${String(productId)}"`
+      : undefined
+  );
+
+  // 4. Required name & category lengths
+  const nameOk = typeof data.name === 'string' && data.name.length >= 1 && data.name.length <= 200;
+  push(
+    'name',
+    'string, 1..200 chars',
+    nameOk,
+    !nameOk ? `name must be a non-empty string up to 200 chars (got ${typeof data.name}, len=${String(data.name ?? '').length})` : undefined
+  );
+
+  const categoryOk =
+    typeof data.category === 'string' && data.category.length >= 1 && data.category.length <= 100;
+  push(
+    'category',
+    'string, 1..100 chars',
+    categoryOk,
+    !categoryOk
+      ? `category must be a non-empty string up to 100 chars (got ${typeof data.category}, len=${String(data.category ?? '').length})`
+      : undefined
+  );
+
+  // 5. Enums: catalogScope, productType, status, uploadStatus
+  if ('catalogScope' in data) {
+    const ok = typeof data.catalogScope === 'string' && ALLOWED_CATALOG_SCOPES.has(data.catalogScope);
+    push(
+      'catalogScope',
+      "in ['career_kit', 'store']",
+      ok,
+      !ok ? `Invalid catalogScope "${String(data.catalogScope)}"` : undefined
+    );
+  }
+  if ('productType' in data) {
+    const ok = typeof data.productType === 'string' && ALLOWED_PRODUCT_TYPES.has(data.productType);
+    push(
+      'productType',
+      "in ['ebook','pdf','notes','template','guide','prep_kit','bundle','course_material','other']",
+      ok,
+      !ok ? `Invalid productType "${String(data.productType)}"` : undefined
+    );
+  }
+  if ('status' in data) {
+    const ok = typeof data.status === 'string' && ALLOWED_PRODUCT_STATUSES.has(data.status);
+    push(
+      'status',
+      "in ['draft', 'published', 'unpublished']",
+      ok,
+      !ok ? `Invalid status "${String(data.status)}"` : undefined
+    );
+  }
+  if ('uploadStatus' in data) {
+    const ok = typeof data.uploadStatus === 'string' && COMPATIBLE_UPLOAD_STATUSES.has(data.uploadStatus);
+    const updatedOnly = data.uploadStatus === 'missing' || data.uploadStatus === 'external_drive';
+    push(
+      'uploadStatus',
+      "in ['none','uploading','ready','failed'] (legacy+updated rules compatible)",
+      ok,
+      !ok
+        ? updatedOnly
+          ? `uploadStatus "${String(data.uploadStatus)}" fails older deployed rules; normalize to 'ready' or 'none'`
+          : `Invalid uploadStatus "${String(data.uploadStatus)}"`
+        : undefined
+    );
+  }
+
+  // 6. Google Drive URL format
+  if ('googleDriveUrl' in data) {
+    const ok =
+      typeof data.googleDriveUrl === 'string' &&
+      data.googleDriveUrl.length <= 2048 &&
+      (data.googleDriveUrl === '' || /^https:\/\/(drive|docs)\.google\.com\/.*/.test(data.googleDriveUrl));
+    push(
+      'googleDriveUrl',
+      "string <= 2048, empty or matches ^https://(drive|docs)\\.google\\.com/.*",
+      ok,
+      !ok
+        ? `googleDriveUrl must be empty or start with https://drive.google.com/ or https://docs.google.com/ (len=${String(data.googleDriveUrl ?? '').length})`
+        : undefined
+    );
+  }
+
+  // 7. Prices
+  const origOk =
+    typeof data.originalPrice === 'number' && Number.isFinite(data.originalPrice) && data.originalPrice >= 0;
+  push(
+    'originalPrice',
+    'finite number >= 0',
+    origOk,
+    !origOk ? `originalPrice must be a finite number >= 0 (got ${typeof data.originalPrice}: ${String(data.originalPrice)})` : undefined
+  );
+
+  const sellTypeOk =
+    typeof data.sellingPrice === 'number' && Number.isFinite(data.sellingPrice) && data.sellingPrice >= 0;
+  push(
+    'sellingPrice',
+    'finite number >= 0',
+    sellTypeOk,
+    !sellTypeOk ? `sellingPrice must be a finite number >= 0 (got ${typeof data.sellingPrice}: ${String(data.sellingPrice)})` : undefined
+  );
+
+  const priceOrderOk = origOk && sellTypeOk && data.sellingPrice <= data.originalPrice;
+  push(
+    'sellingPrice<=originalPrice',
+    'sellingPrice <= originalPrice',
+    priceOrderOk,
+    !priceOrderOk
+      ? `sellingPrice (${String(data.sellingPrice)}) must be <= originalPrice (${String(data.originalPrice)})`
+      : undefined
+  );
+
+  // 8. Required & optional booleans
+  push(
+    'isActive',
+    'required bool',
+    typeof data.isActive === 'boolean',
+    typeof data.isActive !== 'boolean' ? `isActive must be boolean (got ${typeof data.isActive})` : undefined
+  );
+  push(
+    'isVisible',
+    'required bool',
+    typeof data.isVisible === 'boolean',
+    typeof data.isVisible !== 'boolean' ? `isVisible must be boolean (got ${typeof data.isVisible})` : undefined
+  );
+
+  const optionalBoolKeys = [
+    'hasGoogleDriveDelivery',
+    'active',
+    'visibleToStudents',
+    'published',
+    'isFeatured',
+    'isBestSeller',
+    'isNewArrival',
+    'isPopular',
+    'isRecommended',
+    'limitedTimeOffer',
+    'isDeleted',
+  ];
+  for (const key of optionalBoolKeys) {
+    if (key in data) {
+      const ok = typeof data[key] === 'boolean';
+      push(key, 'bool', ok, !ok ? `${key} must be boolean (got ${typeof data[key]})` : undefined);
+    }
+  }
+
+  // 9. Optional bounded strings
+  const optionalStringMax: Record<string, number> = {
+    slug: 128,
+    subtitle: 240,
+    version: 24,
+    storageProvider: 64,
+    digitalFileSha256: 128,
+    googleDriveFileId: 128,
+    description: 1000,
+    fullDetails: 10000,
+    thumbnailUrl: 2048,
+    accessDuration: 100,
+    currency: 12,
+    previewSampleText: 12000,
+    previewFileUrl: 2048,
+    previewFileName: 255,
+    digitalFileId: 128,
+    digitalFileName: 255,
+    digitalFormat: 100,
+    badgeLabel: 64,
+    offerStartDate: 64,
+    offerExpiryDate: 64,
+    createdAt: 64,
+    updatedAt: 64,
+  };
+  for (const [key, maxLen] of Object.entries(optionalStringMax)) {
+    if (key in data) {
+      const val = data[key];
+      const ok = typeof val === 'string' && val.length <= maxLen;
+      push(
+        key,
+        `string <= ${maxLen} chars`,
+        ok,
+        !ok ? `${key} must be string <= ${maxLen} chars (got ${typeof val}, len=${String(val ?? '').length})` : undefined
+      );
+    }
+  }
+
+  // 10. Optional numeric ranges
+  const optionalNumericRanges: Array<[string, number, number | null]> = [
+    ['discountPercentage', 0, 100],
+    ['discountAmount', 0, null],
+    ['displayOrder', 0, null],
+    ['digitalFileSizeBytes', 0, null],
+    ['pageCount', 0, 50000],
+    ['ratingAverage', 0, 5],
+    ['reviewCount', 0, null],
+  ];
+  for (const [key, minVal, maxVal] of optionalNumericRanges) {
+    if (key in data) {
+      const val = data[key];
+      const finite = typeof val === 'number' && Number.isFinite(val);
+      const inRange = finite && val >= minVal && (maxVal === null || val <= maxVal);
+      const rangeLabel = maxVal === null ? `>= ${minVal}` : `${minVal}..${maxVal}`;
+      push(
+        key,
+        `finite number ${rangeLabel}`,
+        inRange,
+        !inRange ? `${key} must be finite number ${rangeLabel} (got ${typeof val}: ${String(val)})` : undefined
+      );
+    }
+  }
+
+  // 11. String arrays
+  const stringArrayBounds: Array<[string, number]> = [
+    ['features', 40],
+    ['whatYouWillLearn', 40],
+    ['chapters', 80],
+    ['whoShouldBuy', 40],
+  ];
+  for (const [key, maxItems] of stringArrayBounds) {
+    if (key in data) {
+      const val = data[key];
+      const isArr = Array.isArray(val);
+      const sizeOk = isArr && val.length <= maxItems;
+      const nonStringIdx = isArr ? val.findIndex((item) => typeof item !== 'string') : -1;
+      const ok = isArr && sizeOk && nonStringIdx === -1;
+      push(
+        key,
+        `list<string> <= ${maxItems} items`,
+        ok,
+        !isArr
+          ? `${key} must be an array (got ${typeof val})`
+          : !sizeOk
+          ? `${key} has ${val.length} items (max ${maxItems})`
+          : nonStringIdx >= 0
+          ? `${key}[${nonStringIdx}] is ${typeof val[nonStringIdx]} instead of string`
+          : undefined
+      );
+    }
+  }
+
+  // 12. FAQ array
+  if ('faq' in data) {
+    const val = data.faq;
+    const isArr = Array.isArray(val);
+    const sizeOk = isArr && val.length <= 30;
+    const badIdx = isArr
+      ? val.findIndex(
+          (item) =>
+            !item ||
+            typeof item !== 'object' ||
+            Array.isArray(item) ||
+            typeof (item as any).question !== 'string' ||
+            typeof (item as any).answer !== 'string'
+        )
+      : -1;
+    const ok = isArr && sizeOk && badIdx === -1;
+    push(
+      'faq',
+      'list<{question: string, answer: string}> <= 30 items',
+      ok,
+      !isArr
+        ? `faq must be an array (got ${typeof val})`
+        : !sizeOk
+        ? `faq has ${val.length} items (max 30)`
+        : badIdx >= 0
+        ? `faq[${badIdx}] must be a plain object with string question and answer`
+        : undefined
+    );
+  }
+
+  // Null/undefined check across all present keys
+  const nullKeys = keys.filter((k) => data[k] === undefined || data[k] === null);
+  push(
+    'nonNullValues',
+    'no undefined or null values',
+    nullKeys.length === 0,
+    nullKeys.length > 0 ? `Keys with null/undefined values: ${nullKeys.join(', ')}` : undefined
+  );
+
+  const firstFailure = checks.find((c) => !c.passed) || null;
+  const passedCount = checks.filter((c) => c.passed).length;
+
+  return {
+    valid: firstFailure === null,
+    productId,
+    firstFailure,
+    summary: {
+      passed: passedCount,
+      failed: checks.length - passedCount,
+      total: checks.length,
+    },
+    checks,
+    note: 'Client-side diagnostic only; actual authorization and schema enforcement are performed by Firestore security rules.',
+  };
+}
+
 export function validateOfferDraft(offer: Partial<OfferCoupon>): string | null {
   if (!offer.title || !offer.title.trim()) return 'Offer title is required.';
   const code = (offer.couponCode || '').trim().toUpperCase();

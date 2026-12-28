@@ -1701,5 +1701,77 @@ service cloud.firestore {
     match /razorpayWebhookEvents/{eventId} {
       allow read, write: if false;
     }
+
+    // =========================================================================
+    // VTU EXAM PREPARATION STORE (Additive; preserves all existing rules)
+    // =========================================================================
+    match /vtu_schemes/{schemeId} {
+      allow get, list: if true;
+      allow create, update, delete: if isAdmin() && isValidId(schemeId);
+    }
+
+    match /vtu_branches/{branchId} {
+      allow get, list: if true;
+      allow create, update, delete: if isAdmin() && isValidId(branchId);
+    }
+
+    match /vtu_semesters/{semesterId} {
+      allow get, list: if true;
+      allow create, update, delete: if isAdmin() && isValidId(semesterId);
+    }
+
+    match /vtu_subjects/{subjectId} {
+      allow get, list: if true;
+      allow create, update, delete: if isAdmin() && isValidId(subjectId);
+    }
+
+    match /vtu_products/{productId} {
+      // Public listings never expose private Google Drive delivery URLs (stored in vtu_product_secrets)
+      allow get: if isValidId(productId) && (
+        isAdmin() ||
+        (resource != null && resource.data.isActive == true && resource.data.isVisible == true && resource.data.status == 'published' && (!('isArchived' in resource.data) || resource.data.isArchived == false))
+      );
+      allow list: if isAdmin() || (
+        resource.data.isActive == true &&
+        resource.data.isVisible == true &&
+        resource.data.status == 'published'
+      );
+      allow create, update: if isAdmin() &&
+        isValidId(productId) &&
+        incoming().id == productId &&
+        incoming().title is string && incoming().title.size() >= 1 && incoming().title.size() <= 240 &&
+        incoming().category in ['important_questions', 'passing_package', 'backlog_preparation'] &&
+        incoming().originalPrice is number && incoming().originalPrice >= 0 &&
+        incoming().sellingPrice is number && incoming().sellingPrice >= 0 && incoming().sellingPrice <= incoming().originalPrice &&
+        incoming().isActive is bool &&
+        incoming().isVisible is bool &&
+        !('deliveryUrl' in incoming());
+      allow delete: if isAdmin() && isValidId(productId);
+    }
+
+    match /vtu_product_secrets/{productId} {
+      // Private PDF / Google Drive delivery links: admin & server service account only
+      allow get, list, create, update, delete: if isAdmin() && isValidId(productId);
+    }
+
+    match /vtu_orders/{orderId} {
+      allow get: if isAuthenticated() && isValidId(orderId) && (
+        isAdmin() || (resource != null && resource.data.userId == request.auth.uid)
+      );
+      allow list: if isAuthenticated() && (
+        isAdmin() || resource.data.userId == request.auth.uid
+      );
+      allow create, update, delete: if isAdmin() && isValidId(orderId);
+    }
+
+    match /vtu_purchases/{purchaseId} {
+      allow get: if isAuthenticated() && isValidId(purchaseId) && (
+        isAdmin() || (resource != null && resource.data.userId == request.auth.uid)
+      );
+      allow list: if isAuthenticated() && (
+        isAdmin() || resource.data.userId == request.auth.uid
+      );
+      allow create, update, delete: if isAdmin() && isValidId(purchaseId);
+    }
   }
 }

@@ -24,6 +24,7 @@ import {
   stripPrivateShortlistFields,
 } from './src/utils/urlValidation.ts';
 import { defaultVeieFirestoreAdapter } from './src/veie/firestoreAdapter.ts';
+import { registerVtuStoreRoutes } from './src/server/vtuStoreRoutes.ts';
 import {
   buildServerTaskSchedule,
   computeTaskDueDateIso,
@@ -8319,6 +8320,17 @@ const veieInstance = createVeieRouter({
   rateLimiter: veieRateLimiter,
 });
 app.use('/api/veie', veieInstance.router);
+
+// VTU Exam Preparation Store API (reuses VirIntern Razorpay & Firebase Auth)
+registerVtuStoreRoutes(app, {
+  loadJsonFile,
+  saveJsonFile,
+  verifyFirebaseAuthRequest,
+  isServerAuthorizedAdminForRequest,
+  paymentRateLimiter,
+  lookupRateLimiter,
+  firestoreAdapter: defaultVeieFirestoreAdapter,
+});
 
 // Healthcheck endpoint for fast startup probes
 app.get('/api/health', (_req, res) => {

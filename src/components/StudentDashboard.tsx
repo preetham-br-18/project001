@@ -55,6 +55,7 @@ import { YOUTUBE_CONFIG } from '../firebase/config';
 import { DynamicIcon } from './IconHelper';
 import { CertificateModal, OfferLetterModal, TasksGuideModal } from './OfferLetterAndGuideModals';
 import { CareerKitUnlockModal } from './CareerKitUnlockModal';
+import { MyStudyMaterialsSection } from './MyStudyMaterialsSection';
 import { validateTaskSubmissionInput } from '../utils/submissionValidation';
 import { downloadVirInternDocumentPdf } from '../utils/documentPdfGenerator';
 import { getDocumentTypeLabel } from '../utils/documentSecurity';
@@ -85,6 +86,7 @@ type DashboardTab =
   | 'tasks'
   | 'performance'
   | 'career_kit'
+  | 'study_materials'
   | 'opportunities'
   | 'notifications';
 
@@ -111,6 +113,7 @@ const DASHBOARD_NAV: Array<{ id: DashboardTab; label: string; icon: React.Compon
   { id: 'tasks', label: 'Tasks', icon: CheckSquare },
   { id: 'performance', label: 'Performance', icon: BarChart3 },
   { id: 'career_kit', label: 'Career Kit', icon: Package },
+  { id: 'study_materials', label: 'My Study Materials', icon: BookOpen },
   { id: 'opportunities', label: 'Opportunities', icon: Briefcase },
   { id: 'notifications', label: 'Notifications', icon: Bell },
 ];
@@ -2829,6 +2832,19 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                     )}
                   </section>
                 </>
+              )}
+
+              {/* ================= MY STUDY MATERIALS (VTU) ================= */}
+              {activeTab === 'study_materials' && (
+                <MyStudyMaterialsSection
+                  onBrowseVtuStore={() => {
+                    if (typeof window !== 'undefined') {
+                      const nextUrl = `${window.location.pathname}?view=vtu`;
+                      window.history.pushState({}, '', nextUrl);
+                    }
+                    onNavigateStore?.();
+                  }}
+                />
               )}
 
               {/* ================= NOTIFICATIONS ================= */}

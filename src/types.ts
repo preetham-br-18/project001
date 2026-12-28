@@ -1187,3 +1187,207 @@ export interface PublicVerificationRecord extends PublicVerifiedDocument {
   updatedAt: string;
 }
 
+// ============================================================================
+// VTU EXAM PREPARATION STORE TYPES
+// ============================================================================
+
+export type VtuProductCategory =
+  | 'important_questions'
+  | 'passing_package'
+  | 'backlog_preparation';
+
+export type VtuSemesterParity = 'odd' | 'even';
+
+export type VtuProductStatus = 'draft' | 'published' | 'unpublished';
+
+export type VtuProductScope = 'subject' | 'semester';
+
+export interface VtuScheme {
+  id: string;
+  name: string;
+  code: string;
+  description?: string;
+  isEnabled: boolean;
+  displayOrder: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface VtuBranch {
+  id: string;
+  name: string;
+  code: string;
+  description?: string;
+  isEnabled: boolean;
+  displayOrder: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface VtuSemester {
+  id: string;
+  number: number; // 1..8
+  label: string;
+  parity: VtuSemesterParity;
+  isEnabled: boolean;
+  displayOrder: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface VtuSubject {
+  id: string;
+  name: string;
+  code: string;
+  schemeId: string;
+  branchId: string;
+  semesterNumber: number;
+  parity: VtuSemesterParity;
+  description?: string;
+  isEnabled: boolean;
+  isArchived?: boolean;
+  displayOrder: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface VtuModuleContent {
+  moduleNumber: number;
+  title: string;
+  importantQuestions: string[];
+  repeatedQuestions?: string[];
+  diagramsOrNumericals?: string[];
+  examTips?: string;
+}
+
+export interface VtuProduct {
+  id: string;
+  slug?: string;
+  title: string;
+  description: string;
+  category: VtuProductCategory;
+  productType: VtuProductCategory;
+  scope: VtuProductScope;
+  schemeId: string;
+  schemeCode: string;
+  branchId: string;
+  branchCode: string;
+  branchName: string;
+  semesterNumber: number;
+  subjectId?: string;
+  subjectName: string;
+  subjectCode: string;
+  thumbnailUrl?: string;
+  previewPdfUrl?: string;
+  previewSampleText?: string;
+  // Admin-only field in save payloads; NEVER returned in public listings
+  deliveryUrl?: string;
+  hasDeliveryConfigured?: boolean;
+  originalPrice: number;
+  sellingPrice: number;
+  discountPercentage: number;
+  currency: string;
+  contents: string[];
+  modules?: VtuModuleContent[];
+  includesAnswers?: boolean;
+  includesDiagrams?: boolean;
+  includesNumericals?: boolean;
+  includesRepeatedAnalysis?: boolean;
+  includesPreparationStrategy?: boolean;
+  includesQuickRevision?: boolean;
+  examDisclaimer?: string;
+  displayOrder: number;
+  isActive: boolean;
+  isVisible: boolean;
+  status: VtuProductStatus;
+  isArchived?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface VtuOrder {
+  id: string;
+  purchaseId: string;
+  razorpayOrderId?: string;
+  userId: string;
+  userEmail: string;
+  userName: string;
+  productId: string;
+  productTitle: string;
+  subjectCode: string;
+  schemeCode: string;
+  branchCode: string;
+  semesterNumber: number;
+  category: VtuProductCategory;
+  originalPrice: number;
+  finalAmount: number;
+  currency: string;
+  status: 'created' | 'pending' | 'successful' | 'failed' | 'cancelled';
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface VtuPurchase {
+  id: string;
+  orderId: string;
+  razorpayOrderId?: string;
+  razorpayPaymentId?: string;
+  userId: string;
+  userEmail: string;
+  userName: string;
+  productId: string;
+  productTitle: string;
+  subjectName: string;
+  subjectCode: string;
+  schemeCode: string;
+  branchCode: string;
+  branchName: string;
+  semesterNumber: number;
+  category: VtuProductCategory;
+  originalPrice: number;
+  finalAmount: number;
+  currency: string;
+  paymentStatus: 'pending' | 'successful' | 'failed' | 'refunded';
+  accessStatus: 'locked' | 'granted' | 'revoked';
+  failureReason?: string;
+  purchasedAt: string;
+  updatedAt: string;
+}
+
+export interface VtuSalesAnalytics {
+  totalProductsSold: number;
+  totalRevenue: number;
+  totalSuccessfulOrders: number;
+  pendingPayments: number;
+  failedPayments: number;
+  bestSellingProducts: Array<{
+    productId: string;
+    productTitle: string;
+    subjectCode: string;
+    category: VtuProductCategory;
+    soldCount: number;
+    revenue: number;
+  }>;
+  subjectWiseSales: Array<{
+    subjectCode: string;
+    subjectName: string;
+    soldCount: number;
+    revenue: number;
+  }>;
+  semesterWiseSales: Array<{
+    semesterNumber: number;
+    soldCount: number;
+    revenue: number;
+  }>;
+  recentPurchases: VtuPurchase[];
+}
+
+export interface VtuCatalogPayload {
+  schemes: VtuScheme[];
+  branches: VtuBranch[];
+  semesters: VtuSemester[];
+  subjects: VtuSubject[];
+  products: VtuProduct[];
+}
+
+

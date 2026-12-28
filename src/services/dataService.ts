@@ -61,15 +61,18 @@ import {
   toPublicVerifiedDocument
 } from '../utils/documentSecurity';
 import {
+  PaidProductRulesDiagnostic,
   applyOfferToProduct,
   applyProductStatusFlags,
   computeDiscountPercentage,
   computeMonetizationAnalytics,
   deriveProductStatus,
+  diagnosePaidProductForFirestoreRules,
   isProductAvailableForPurchase,
   normalizeProductId,
   normalizeProductVisibilityFlags,
   parsePriceNumber,
+  redactPaidProductPayloadForLog,
   roundMoney,
   sanitizePaidProductForFirestore,
   validateOfferDraft,
@@ -132,7 +135,7 @@ export const DEFAULT_SETTINGS: SystemSettings = {
   crossStudentBalancing: true
 };
 import { db, auth, checkFirestoreServiceAvailability, canQueryFirestoreWithAuth } from '../firebase/firebase';
-import { ADMIN_UID, ADMIN_UIDS, firebaseConfig, isAuthorizedAdmin, isBootstrapAdminEmail } from '../firebase/config';
+import { ADMIN_UID, ADMIN_UIDS, firebaseConfig, firestoreDatabaseId, isAuthorizedAdmin, isBootstrapAdminEmail } from '../firebase/config';
 import {
   collection,
   doc,
@@ -150,6 +153,43 @@ import {
 } from 'firebase/firestore';
 import { handleFirestoreError, OperationType } from '../firebase/errorHandling';
 import { generateStudentTasks, getStudentTrackIndex } from './domainProjectsService';
+
+export interface FirestorePermissionDiagnosticReport {
+  timestamp: string;
+  status: 'success' | 'failed';
+  projectId: string;
+  databaseId: string;
+  operationType: OperationType;
+  path: string;
+  code: string;
+  error: string;
+  authInfo: {
+    userId: string | null;
+    email: string | null;
+    emailVerified: boolean | null;
+    isAnonymous: boolean | null;
+    tenantId: string | null;
+    signInProvider: string | null;
+    allowlistedInSession: boolean;
+    matchesHardcodedAdminUid: boolean;
+    matchesBootstrapAdminEmail: boolean;
+    providerInfo: Array<{ providerId: string; email: string | null }>;
+    tokenClaims: {
+      admin: unknown;
+      super_admin: unknown;
+      role: unknown;
+      email_verified: unknown;
+    };
+  };
+  payloadKeys?: string[];
+  redactedPayload?: Record<string, any>;
+  validationDiagnostic?: PaidProductRulesDiagnostic;
+  endpointProbe?: {
+    databaseId: string;
+    httpStatus: number | null;
+    outcome: string;
+  };
+}
 
 export type ClassifiedDbErrorCode =
   | 'permission-denied'
@@ -1663,41 +1703,136 @@ class DataService {
     return Boolean(uid && this.verifiedAdminUids.has(uid));
   }
 
+  private lastFirestoreDiagnostic: FirestorePermissionDiagnosticReport | null = null;
+
+  public getLastFirestoreDiagnostic(): FirestorePermissionDiagnosticReport | null {
+    return this.lastFirestoreDiagnostic;
+  }
+
+  private async collectAuthTokenDiagnostic(): Promise<{
+    signInProvider: string | null;
+    tokenClaims: {
+      admin: unknown;
+      super_admin: unknown;
+      role: unknown;
+      email_verified: unknown;
+    };
+  }> {
+    const current = auth?.currentUser;
+    if (!current) {
+      return {
+        signInProvider: null,
+        tokenClaims: {
+          admin: null,
+          super_admin: null,
+          role: null,
+          email_verified: null,
+        },
+      };
+    }
+    try {
+      const tokenResult = await withTimeout(current.getIdTokenResult(false), 4000);
+      const claims = tokenResult?.claims || {};
+      return {
+        signInProvider: tokenResult?.signInProvider || current.providerData?.[0]?.providerId || null,
+        tokenClaims: {
+          admin: claims.admin ?? null,
+          super_admin: claims.super_admin ?? null,
+          role: claims.role ?? null,
+          email_verified: claims.email_verified ?? null,
+        },
+      };
+    } catch {
+      return {
+        signInProvider: current.providerData?.[0]?.providerId || null,
+        tokenClaims: {
+          admin: 'unavailable',
+          super_admin: 'unavailable',
+          role: 'unavailable',
+          email_verified: 'unavailable',
+        },
+      };
+    }
+  }
+
   private logFirestorePermissionDiagnostic(
     operationType: OperationType,
     path: string,
     err: unknown,
-    extraContext?: { payloadKeys?: string[] }
+    extraContext?: {
+      payloadKeys?: string[];
+      redactedPayload?: Record<string, any>;
+      validationDiagnostic?: PaidProductRulesDiagnostic;
+      signInProvider?: string | null;
+      tokenClaims?: {
+        admin: unknown;
+        super_admin: unknown;
+        role: unknown;
+        email_verified: unknown;
+      };
+      endpointProbe?: {
+        databaseId: string;
+        httpStatus: number | null;
+        outcome: string;
+      };
+    }
   ): string {
     const current = auth?.currentUser;
     const uid = current?.uid || null;
     const email = current?.email || null;
     const emailVerified = current?.emailVerified ?? null;
+    const databaseId = firestoreDatabaseId || '(default)';
     const errorCode = String((err as any)?.code || 'unknown');
     const errorMessage = err instanceof Error ? err.message : String(err);
-    const errInfo = {
+    const providerIds = current?.providerData?.map((p) => p.providerId).filter(Boolean) || [];
+    const signInProvider = extraContext?.signInProvider ?? providerIds[0] ?? null;
+    const tokenClaims = extraContext?.tokenClaims ?? {
+      admin: null,
+      super_admin: null,
+      role: null,
+      email_verified: null,
+    };
+
+    const report: FirestorePermissionDiagnosticReport = {
+      timestamp: new Date().toISOString(),
+      status: errorCode === 'none' ? 'success' : 'failed',
       projectId: firebaseConfig.projectId,
-      code: errorCode,
-      error: errorMessage,
+      databaseId,
       operationType,
       path,
-      ...(extraContext?.payloadKeys ? { payloadKeys: extraContext.payloadKeys } : {}),
+      code: errorCode,
+      error: errorMessage,
       authInfo: {
         userId: uid,
         email,
         emailVerified,
         isAnonymous: current?.isAnonymous ?? null,
         tenantId: current?.tenantId ?? null,
+        signInProvider,
         allowlistedInSession: Boolean(uid && this.verifiedAdminUids.has(uid)),
+        matchesHardcodedAdminUid: Boolean(uid && ADMIN_UIDS.includes(uid as (typeof ADMIN_UIDS)[number])),
+        matchesBootstrapAdminEmail: Boolean(email && isBootstrapAdminEmail(email)),
         providerInfo:
           current?.providerData?.map((provider) => ({
             providerId: provider.providerId,
             email: provider.email,
           })) || [],
+        tokenClaims,
       },
+      ...(extraContext?.payloadKeys ? { payloadKeys: extraContext.payloadKeys } : {}),
+      ...(extraContext?.redactedPayload ? { redactedPayload: extraContext.redactedPayload } : {}),
+      ...(extraContext?.validationDiagnostic ? { validationDiagnostic: extraContext.validationDiagnostic } : {}),
+      ...(extraContext?.endpointProbe ? { endpointProbe: extraContext.endpointProbe } : {}),
     };
-    console.error('Firestore Error: ', JSON.stringify(errInfo));
-    return `Firestore ${operationType} failed on ${path} [${errorCode}]: ${errorMessage} (project: ${firebaseConfig.projectId}, uid: ${uid || 'unauthenticated'}, emailVerified: ${String(emailVerified)}).`;
+
+    this.lastFirestoreDiagnostic = report;
+    console.error('[Firestore Permission Diagnostic]', JSON.stringify(report, null, 2));
+
+    const firstFail = extraContext?.validationDiagnostic?.firstFailure;
+    const failHint = firstFail
+      ? ` First failing client check: ${firstFail.field} (${firstFail.reason}).`
+      : '';
+    return `Firestore ${operationType} failed on ${path} [${errorCode}]: ${errorMessage} (project: ${firebaseConfig.projectId}, database: ${databaseId}, uid: ${uid || 'unauthenticated'}, provider: ${signInProvider || 'none'}, emailVerified: ${String(emailVerified)}, claims.admin: ${String(tokenClaims.admin)}, claims.super_admin: ${String(tokenClaims.super_admin)}, claims.role: ${String(tokenClaims.role)}).${failHint}`;
   }
 
   private async refreshAdminAuthAndBackfillBootstrap(): Promise<void> {
@@ -9958,7 +10093,11 @@ class DataService {
     const errMsg = validateProductDraft(product);
     if (errMsg) throw new Error(errMsg);
 
-    const now = new Date().toISOString();
+    const cleanIdPreview = normalizeProductId(product.id, product.slug);
+    const localBeforeSave = this.getLocal<PaidProduct[]>('paid_products', [this.getDefaultSeedProduct()]);
+    const prevProduct = localBeforeSave.find((p) => p.id === cleanIdPreview);
+    const prevUpdatedMs = prevProduct ? Date.parse(prevProduct.updatedAt || '') || 0 : 0;
+    const now = new Date(Math.max(Date.now(), prevUpdatedMs + 1)).toISOString();
     const parsedOrig = parsePriceNumber(product.originalPrice);
     const parsedSell = parsePriceNumber(product.sellingPrice);
     if (!Number.isFinite(parsedOrig) || parsedOrig < 0) {
@@ -10035,16 +10174,31 @@ class DataService {
 
     const firestorePayload = sanitizePaidProductForFirestore(draftForSanitize, cleanId);
     const docId = String(firestorePayload.id);
-    if (
-      docId !== cleanId ||
-      typeof firestorePayload.originalPrice !== 'number' ||
-      typeof firestorePayload.sellingPrice !== 'number' ||
-      firestorePayload.sellingPrice > firestorePayload.originalPrice ||
-      typeof firestorePayload.isActive !== 'boolean' ||
-      typeof firestorePayload.isVisible !== 'boolean'
-    ) {
-      throw new Error('Normalized product payload failed client-side Firestore rule checks.');
+    const validationDiagnostic = diagnosePaidProductForFirestoreRules(firestorePayload, docId);
+    const redactedPayload = redactPaidProductPayloadForLog(firestorePayload);
+
+    if (!validationDiagnostic.valid) {
+      const tokenDiag = await this.collectAuthTokenDiagnostic();
+      const first = validationDiagnostic.firstFailure;
+      const err = new Error(
+        `Client-side paidProducts validation failed on "${first?.field || 'unknown'}": ${first?.reason || 'Unknown rule mismatch'}`
+      );
+      (err as any).code = 'client-validation-failed';
+      const msg = this.logFirestorePermissionDiagnostic(
+        existingIdx >= 0 ? OperationType.UPDATE : OperationType.CREATE,
+        `paidProducts/${docId}`,
+        err,
+        {
+          payloadKeys: Object.keys(firestorePayload),
+          redactedPayload,
+          validationDiagnostic,
+          signInProvider: tokenDiag.signInProvider,
+          tokenClaims: tokenDiag.tokenClaims,
+        }
+      );
+      throw new Error(msg);
     }
+
     const normalized: PaidProduct = {
       ...draftForSanitize,
       ...(firestorePayload as Partial<PaidProduct>),
@@ -10083,11 +10237,18 @@ class DataService {
 
         if (!firestoreSaved) {
           if (classified.code === 'permission-denied') {
+            const tokenDiag = await this.collectAuthTokenDiagnostic();
             const msg = this.logFirestorePermissionDiagnostic(
               existingIdx >= 0 ? OperationType.UPDATE : OperationType.CREATE,
-              `paidProducts/${normalized.id}`,
+              `paidProducts/${docId}`,
               finalErr,
-              { payloadKeys: Object.keys(firestorePayload) }
+              {
+                payloadKeys: Object.keys(firestorePayload),
+                redactedPayload,
+                validationDiagnostic,
+                signInProvider: tokenDiag.signInProvider,
+                tokenClaims: tokenDiag.tokenClaims,
+              }
             );
             throw new Error(msg);
           }
@@ -10170,6 +10331,178 @@ class DataService {
     this.emit('paid_products', updatedList);
 
     return normalized;
+  }
+
+  /**
+   * Temporary admin-only live diagnostic write test.
+   * Creates a uniquely-ID'd draft product using the exact same sanitizer and savePaidProduct()
+   * pipeline as the real Add Store Digital Product form. Never overwrites or deletes existing products.
+   */
+  public async runAdminProductWriteDiagnostic(): Promise<FirestorePermissionDiagnosticReport> {
+    const databaseId = firestoreDatabaseId || '(default)';
+    const nonce = Math.random().toString(36).slice(2, 8);
+    const diagId = normalizeProductId(`diag-prod-${Date.now()}-${nonce}`);
+    const now = new Date().toISOString();
+
+    const candidate: PaidProduct = {
+      id: diagId,
+      slug: diagId,
+      name: `[DIAGNOSTIC TEST] Draft Product ${nonce.toUpperCase()}`,
+      subtitle: 'Temporary admin-only Firestore write diagnostic',
+      description: 'Safe draft created by VirIntern admin diagnostics to verify paidProducts write rules.',
+      fullDetails: 'This draft is inactive and hidden from students. You may soft-delete it after inspection.',
+      category: 'Interview Preparation',
+      catalogScope: 'store',
+      productType: 'guide',
+      ...applyProductStatusFlags('draft'),
+      version: '1.0',
+      uploadStatus: 'none',
+      hasGoogleDriveDelivery: false,
+      thumbnailUrl: '',
+      originalPrice: 100,
+      sellingPrice: 50,
+      discountPercentage: 50,
+      discountAmount: 50,
+      features: ['Diagnostic verification draft'],
+      accessDuration: 'Lifetime',
+      currency: 'INR',
+      isFeatured: false,
+      isBestSeller: false,
+      isNewArrival: false,
+      isPopular: false,
+      isRecommended: false,
+      limitedTimeOffer: false,
+      displayOrder: 9999,
+      isDeleted: false,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const sanitizedPayload = sanitizePaidProductForFirestore(candidate, diagId);
+    const validationDiagnostic = diagnosePaidProductForFirestoreRules(sanitizedPayload, String(sanitizedPayload.id));
+    const redactedPayload = redactPaidProductPayloadForLog(sanitizedPayload);
+    const tokenDiag = await this.collectAuthTokenDiagnostic();
+
+    // Probe the Firestore REST endpoint for the exact active projectId + databaseId (unauthenticated read-only check)
+    let endpointProbe: { databaseId: string; httpStatus: number | null; outcome: string } = {
+      databaseId,
+      httpStatus: null,
+      outcome: 'not-checked',
+    };
+    try {
+      const dbSegment = encodeURIComponent(databaseId);
+      const probeUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+        firebaseConfig.projectId
+      )}/databases/${dbSegment}/documents/paidProducts/${encodeURIComponent(diagId)}?key=${encodeURIComponent(
+        firebaseConfig.apiKey
+      )}`;
+      const res = await withTimeout(fetch(probeUrl, { method: 'GET', cache: 'no-store' }), 4500);
+      const bodyText = await res.text().catch(() => '');
+      endpointProbe = {
+        databaseId,
+        httpStatus: res.status,
+        outcome:
+          res.status === 403 && bodyText.includes('Missing or insufficient permissions')
+            ? 'Database reachable & rules active (403 to unauthenticated GET)'
+            : res.status === 404
+            ? 'Database reachable (404 document does not exist)'
+            : res.status === 403 && bodyText.includes('SERVICE_DISABLED')
+            ? 'Cloud Firestore API disabled on this project'
+            : bodyText.slice(0, 180) || `HTTP ${res.status}`,
+      };
+    } catch (probeErr: any) {
+      endpointProbe = {
+        databaseId,
+        httpStatus: null,
+        outcome: probeErr?.message || 'REST probe failed',
+      };
+    }
+
+    const current = auth?.currentUser;
+    if (!current || current.isAnonymous) {
+      const err = new Error('No authenticated non-anonymous Firebase user session is active.');
+      (err as any).code = 'unauthenticated';
+      this.logFirestorePermissionDiagnostic(OperationType.CREATE, `paidProducts/${diagId}`, err, {
+        payloadKeys: Object.keys(sanitizedPayload),
+        redactedPayload,
+        validationDiagnostic,
+        signInProvider: tokenDiag.signInProvider,
+        tokenClaims: tokenDiag.tokenClaims,
+        endpointProbe,
+      });
+      return this.lastFirestoreDiagnostic!;
+    }
+
+    if (!this.isCallerAdmin(current.uid, current.email, current.emailVerified)) {
+      const err = new Error(
+        `Current user (${current.uid}) is not in the client admin allowlist or active adminUsers session cache.`
+      );
+      (err as any).code = 'client-not-admin';
+      this.logFirestorePermissionDiagnostic(OperationType.CREATE, `paidProducts/${diagId}`, err, {
+        payloadKeys: Object.keys(sanitizedPayload),
+        redactedPayload,
+        validationDiagnostic,
+        signInProvider: tokenDiag.signInProvider,
+        tokenClaims: tokenDiag.tokenClaims,
+        endpointProbe,
+      });
+      return this.lastFirestoreDiagnostic!;
+    }
+
+    try {
+      await this.savePaidProduct(candidate);
+      const report: FirestorePermissionDiagnosticReport = {
+        timestamp: new Date().toISOString(),
+        status: 'success',
+        projectId: firebaseConfig.projectId,
+        databaseId,
+        operationType: OperationType.CREATE,
+        path: `paidProducts/${diagId}`,
+        code: 'ok',
+        error: 'Live draft write succeeded through savePaidProduct().',
+        authInfo: {
+          userId: current.uid,
+          email: current.email,
+          emailVerified: current.emailVerified,
+          isAnonymous: current.isAnonymous,
+          tenantId: current.tenantId,
+          signInProvider: tokenDiag.signInProvider,
+          allowlistedInSession: this.verifiedAdminUids.has(current.uid),
+          matchesHardcodedAdminUid: ADMIN_UIDS.includes(current.uid as (typeof ADMIN_UIDS)[number]),
+          matchesBootstrapAdminEmail: Boolean(current.email && isBootstrapAdminEmail(current.email)),
+          providerInfo:
+            current.providerData?.map((provider) => ({
+              providerId: provider.providerId,
+              email: provider.email,
+            })) || [],
+          tokenClaims: tokenDiag.tokenClaims,
+        },
+        payloadKeys: Object.keys(sanitizedPayload),
+        redactedPayload,
+        validationDiagnostic,
+        endpointProbe,
+      };
+      this.lastFirestoreDiagnostic = report;
+      console.info('[Firestore Write Diagnostic PASSED]', JSON.stringify(report, null, 2));
+      return report;
+    } catch (err: any) {
+      if (this.lastFirestoreDiagnostic && this.lastFirestoreDiagnostic.path === `paidProducts/${diagId}`) {
+        this.lastFirestoreDiagnostic = {
+          ...this.lastFirestoreDiagnostic,
+          endpointProbe,
+        };
+        return this.lastFirestoreDiagnostic;
+      }
+      this.logFirestorePermissionDiagnostic(OperationType.CREATE, `paidProducts/${diagId}`, err, {
+        payloadKeys: Object.keys(sanitizedPayload),
+        redactedPayload,
+        validationDiagnostic,
+        signInProvider: tokenDiag.signInProvider,
+        tokenClaims: tokenDiag.tokenClaims,
+        endpointProbe,
+      });
+      return this.lastFirestoreDiagnostic!;
+    }
   }
 
   public async deletePaidProduct(id: string): Promise<void> {

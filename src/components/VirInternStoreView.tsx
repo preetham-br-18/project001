@@ -11,6 +11,7 @@ import {
   Download,
   ExternalLink,
   FileText,
+  GraduationCap,
   HelpCircle,
   KeyRound,
   Lock,
@@ -73,6 +74,8 @@ function resolvePurchaseDriveUrl(purchase: PurchaseRecord): string | null {
   );
 }
 import { StoreProductCover } from './StoreProductCover';
+import { VtuExamStoreSection } from './VtuExamStoreSection';
+import { MyStudyMaterialsSection } from './MyStudyMaterialsSection';
 import { RevealSection, StaggerGrid, StaggerItem, TiltCard3D } from './MotionPrimitives';
 import {
   clearPendingRazorpayVerification,
@@ -121,6 +124,12 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
   const [storeSection, setStoreSection] = useState<'catalog' | 'my-purchases' | 'retrieve-order'>(
     initialSection
   );
+  const [storeCatalogMode, setStoreCatalogMode] = useState<'career' | 'vtu'>(() => {
+    if (typeof window === 'undefined') return 'career';
+    const params = new URLSearchParams(window.location.search);
+    const viewParam = (params.get('view') || params.get('section') || params.get('category') || '').toLowerCase();
+    return viewParam === 'vtu' || viewParam === 'vtu-exam' ? 'vtu' : 'career';
+  });
   const [selectedProductId, setSelectedProductId] = useState<string | null>(null);
   const [directResolvedProduct, setDirectResolvedProduct] = useState<PaidProduct | null>(null);
   const [resolvingDeepLink, setResolvingDeepLink] = useState<boolean>(Boolean(requestedProductSlug));
@@ -888,7 +897,7 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
       {/* =================================================================== */}
       {/* HERO BANNER (Catalog root view only) */}
       {/* =================================================================== */}
-      {storeSection === 'catalog' && !selectedProduct && (
+      {storeSection === 'catalog' && !selectedProduct && storeCatalogMode === 'career' && (
         <section className="relative overflow-hidden bg-gradient-to-br from-[#040915] via-[#0A1B3F] to-[#1A1650] text-white border-b border-white/10">
           <div className="pointer-events-none absolute -top-28 -left-24 w-96 h-96 rounded-full bg-sky-500/20 blur-3xl" />
           <div className="pointer-events-none absolute -bottom-32 right-0 w-[28rem] h-[28rem] rounded-full bg-indigo-500/25 blur-3xl" />
@@ -1027,15 +1036,34 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={switchToCatalogRoot}
+              onClick={() => {
+                setStoreCatalogMode('career');
+                switchToCatalogRoot();
+              }}
               className={`min-h-[40px] px-4 py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer inline-flex items-center gap-2 ${
-                storeSection === 'catalog'
+                storeSection === 'catalog' && storeCatalogMode === 'career'
                   ? 'bg-[#0A66C2] text-white shadow-xs'
                   : 'text-slate-600 hover:bg-slate-100'
               }`}
             >
               <BookOpen className="w-4 h-4" />
               <span>Store Catalog</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setStoreCatalogMode('vtu');
+                switchToCatalogRoot();
+              }}
+              className={`min-h-[40px] px-4 py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer inline-flex items-center gap-2 ${
+                storeSection === 'catalog' && storeCatalogMode === 'vtu'
+                  ? 'bg-[#0A66C2] text-white shadow-xs'
+                  : 'text-slate-600 hover:bg-slate-100'
+              }`}
+            >
+              <GraduationCap className="w-4 h-4" />
+              <span>VTU Exam Preparation</span>
             </button>
 
             <button
@@ -1073,7 +1101,7 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
             </button>
           </div>
 
-          {storeSection === 'catalog' && !selectedProduct && (
+          {storeSection === 'catalog' && !selectedProduct && storeCatalogMode === 'career' && (
             <div className="relative w-full sm:w-80">
               <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
               <input
@@ -1739,9 +1767,19 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
         )}
 
         {/* ================================================================= */}
+        {/* VIEW 2A: VTU EXAM PREPARATION STORE */}
+        {/* ================================================================= */}
+        {storeSection === 'catalog' && !selectedProduct && !requestedProductSlug && storeCatalogMode === 'vtu' && (
+          <VtuExamStoreSection
+            onOpenAuth={onOpenAuth}
+            onOpenMyMaterials={() => switchStoreSection('my-purchases')}
+          />
+        )}
+
+        {/* ================================================================= */}
         {/* VIEW 2: STORE CATALOG SECTIONS */}
         {/* ================================================================= */}
-        {storeSection === 'catalog' && !selectedProduct && !requestedProductSlug && (
+        {storeSection === 'catalog' && !selectedProduct && !requestedProductSlug && storeCatalogMode === 'career' && (
           <div className="space-y-8">
             {/* Active Coupons Banner (only if real active offers exist) */}
             {activeOffers.length > 0 && (
@@ -2154,6 +2192,14 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
                 </div>
               )}
             </div>
+
+            <MyStudyMaterialsSection
+              onOpenAuth={onOpenAuth}
+              onBrowseVtuStore={() => {
+                setStoreCatalogMode('vtu');
+                switchToCatalogRoot();
+              }}
+            />
           </div>
         )}
       </div>

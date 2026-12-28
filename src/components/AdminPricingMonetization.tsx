@@ -37,7 +37,7 @@ import {
   PurchaseRecord,
   UserProfile,
 } from '../types';
-import { dataService } from '../services/dataService';
+import { FirestorePermissionDiagnosticReport, dataService } from '../services/dataService';
 import {
   STORE_CATEGORY_SECTIONS,
   applyProductStatusFlags,
@@ -181,7 +181,7 @@ const emptyOfferDraft = (): OfferCoupon => {
 };
 
 export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> = ({ users }) => {
-  const { user: adminUser } = useAuth();
+  const { user: adminUser, isAdmin } = useAuth();
   const [section, setSection] = useState<MonetizationSection>('analytics');
   const [products, setProducts] = useState<PaidProduct[]>([]);
   const [offers, setOffers] = useState<OfferCoupon[]>([]);
@@ -206,6 +206,9 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
 
   const [toast, setToast] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [diagRunning, setDiagRunning] = useState(false);
+  const [diagReport, setDiagReport] = useState<FirestorePermissionDiagnosticReport | null>(null);
+  const [showDiagChecks, setShowDiagChecks] = useState(false);
 
   // Product filters & editor
   const [productSearch, setProductSearch] = useState('');
@@ -523,9 +526,50 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
       );
       setEditingProduct(null);
     } catch (err: any) {
+      const lastDiag = dataService.getLastFirestoreDiagnostic();
+      if (lastDiag && isAdmin) {
+        setDiagReport(lastDiag);
+      }
       showNotice('error', err?.message || 'Failed to save paid product.');
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const handleRunDiagnosticWriteTest = async () => {
+    if (!isAdmin) {
+      showNotice('error', 'Only administrators can run the Firestore write diagnostic.');
+      return;
+    }
+    setDiagRunning(true);
+    try {
+      const report = await dataService.runAdminProductWriteDiagnostic();
+      setDiagReport(report);
+      if (report.status === 'success') {
+        showNotice(
+          'success',
+          `Diagnostic draft created at ${report.path} on project "${report.projectId}" / database "${report.databaseId}".`
+        );
+      } else {
+        showNotice(
+          'error',
+          `Diagnostic write failed [${report.code}] on ${report.path}. Review details below.`
+        );
+      }
+    } catch (err: any) {
+      showNotice('error', err?.message || 'Diagnostic write test failed unexpectedly.');
+    } finally {
+      setDiagRunning(false);
+    }
+  };
+
+  const handleCopyDiagJson = async () => {
+    if (!diagReport) return;
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(diagReport, null, 2));
+      showNotice('success', 'Diagnostic JSON copied to clipboard.');
+    } catch {
+      showNotice('error', 'Could not copy automatically. Please select and copy from the console or box.');
     }
   };
 
@@ -1164,6 +1208,22 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
+                  {isAdmin && (
+                    <button
+                      type="button"
+                      disabled={diagRunning || busyId !== null}
+                      onClick={handleRunDiagnosticWriteTest}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-semibold cursor-pointer disabled:opacity-60"
+                      title="Creates a unique hidden draft product via savePaidProduct() to diagnose Firestore rules"
+                    >
+                      {diagRunning ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <ShieldCheck className="w-4 h-4" />
+                      )}
+                      {diagRunning ? 'Testing Write...' : 'Run Write Diagnostic'}
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => openNewProduct('store')}
@@ -1182,6 +1242,120 @@ export const AdminPricingMonetization: React.FC<AdminPricingMonetizationProps> =
                   </button>
                 </div>
               </div>
+
+              {isAdmin && diagReport && (
+                <div
+                  className={`rounded-xl border p-4 space-y-3 text-xs ${
+                    diagReport.status === 'success'
+                      ? 'border-emerald-300 bg-emerald-50/60'
+                      : 'border-red-300 bg-red-50/60'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      {diagReport.status === 'success' ? (
+                        <CheckCircle2 className="w-4 h-4 text-[#057642]" />
+                      ) : (
+                        <AlertTriangle className="w-4 h-4 text-red-700" />
+                      )}
+                      <span className="font-bold text-[#191919]">
+                        Firestore Write Diagnostic: {diagReport.status === 'success' ? 'PASSED' : `FAILED [${diagReport.code}]`}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleCopyDiagJson}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-[11px] font-semibold text-slate-700 cursor-pointer"
+                      >
+                        <Copy className="w-3 h-3" />
+                        Copy Diagnostic JSON
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDiagReport(null)}
+                        className="px-2.5 py-1 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-[11px] font-semibold text-slate-700 cursor-pointer"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2 font-mono text-[11px] bg-white border border-slate-200 rounded-lg p-3">
+                    <div><span className="text-slate-500">projectId:</span> {diagReport.projectId}</div>
+                    <div><span className="text-slate-500">databaseId:</span> {diagReport.databaseId}</div>
+                    <div><span className="text-slate-500">path:</span> {diagReport.path}</div>
+                    <div><span className="text-slate-500">uid:</span> {diagReport.authInfo.userId || 'null'}</div>
+                    <div><span className="text-slate-500">email:</span> {diagReport.authInfo.email || 'null'}</div>
+                    <div><span className="text-slate-500">emailVerified:</span> {String(diagReport.authInfo.emailVerified)}</div>
+                    <div><span className="text-slate-500">isAnonymous:</span> {String(diagReport.authInfo.isAnonymous)}</div>
+                    <div><span className="text-slate-500">provider:</span> {diagReport.authInfo.signInProvider || 'null'}</div>
+                    <div><span className="text-slate-500">inAdminAllowlist:</span> {String(diagReport.authInfo.matchesHardcodedAdminUid)}</div>
+                    <div><span className="text-slate-500">claim.admin:</span> {String(diagReport.authInfo.tokenClaims.admin)}</div>
+                    <div><span className="text-slate-500">claim.super_admin:</span> {String(diagReport.authInfo.tokenClaims.super_admin)}</div>
+                    <div><span className="text-slate-500">claim.role:</span> {String(diagReport.authInfo.tokenClaims.role)}</div>
+                    <div><span className="text-slate-500">claim.email_verified:</span> {String(diagReport.authInfo.tokenClaims.email_verified)}</div>
+                    {diagReport.endpointProbe && (
+                      <div className="md:col-span-2">
+                        <span className="text-slate-500">endpointProbe:</span> HTTP {diagReport.endpointProbe.httpStatus ?? 'err'} — {diagReport.endpointProbe.outcome}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="text-[11px] text-slate-800">
+                    <span className="font-semibold">Error / Result:</span> {diagReport.error}
+                  </div>
+
+                  {diagReport.validationDiagnostic && (
+                    <div className="space-y-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                        <span>
+                          <span className="font-semibold">Client-side isValidPaidProduct() checks:</span>{' '}
+                          {diagReport.validationDiagnostic.summary.passed}/{diagReport.validationDiagnostic.summary.total} passed
+                          {diagReport.validationDiagnostic.firstFailure && (
+                            <span className="text-red-700 font-semibold">
+                              {' '}• First failure: {diagReport.validationDiagnostic.firstFailure.field} — {diagReport.validationDiagnostic.firstFailure.reason}
+                            </span>
+                          )}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setShowDiagChecks((v) => !v)}
+                          className="text-[#0A66C2] font-semibold hover:underline cursor-pointer"
+                        >
+                          {showDiagChecks ? 'Hide All Checks' : 'Show All Checks'}
+                        </button>
+                      </div>
+                      {showDiagChecks && (
+                        <div className="max-h-52 overflow-y-auto bg-white border border-slate-200 rounded-lg p-2 space-y-1 font-mono text-[10px]">
+                          {diagReport.validationDiagnostic.checks.map((check) => (
+                            <div
+                              key={check.field}
+                              className={check.passed ? 'text-emerald-700' : 'text-red-700 font-semibold'}
+                            >
+                              [{check.passed ? 'PASS' : 'FAIL'}] {check.field} — {check.passed ? check.rule : check.reason}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      <p className="text-[10px] text-slate-500">
+                        {diagReport.validationDiagnostic.note}
+                      </p>
+                    </div>
+                  )}
+
+                  {diagReport.redactedPayload && (
+                    <details className="text-[11px]">
+                      <summary className="cursor-pointer font-semibold text-slate-700">
+                        Redacted Payload ({diagReport.payloadKeys?.length || 0} fields)
+                      </summary>
+                      <pre className="mt-1.5 max-h-48 overflow-auto bg-white border border-slate-200 rounded-lg p-2 font-mono text-[10px] text-slate-700">
+                        {JSON.stringify(diagReport.redactedPayload, null, 2)}
+                      </pre>
+                    </details>
+                  )}
+                </div>
+              )}
 
               <div className="flex flex-wrap items-center justify-between gap-2.5">
                 <div className="flex items-center gap-1.5">
