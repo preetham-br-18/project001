@@ -1773,5 +1773,115 @@ service cloud.firestore {
       );
       allow create, update, delete: if isAdmin() && isValidId(purchaseId);
     }
+
+    // =========================================================================
+    // STUDENT AMBASSADOR PROGRAM (Additive; preserves all existing rules)
+    // =========================================================================
+    match /ambassador_applications/{applicationId} {
+      // Applicants can submit only pending applications linked to their own UID (public applies go via rate-limited server API)
+      allow create: if isAuthenticated() &&
+        isValidId(applicationId) &&
+        incoming().applicantUid == request.auth.uid &&
+        incoming().status == 'pending' &&
+        incoming().fullName is string && incoming().fullName.size() >= 2 && incoming().fullName.size() <= 140 &&
+        incoming().email is string && incoming().email.size() >= 5 && incoming().email.size() <= 180 &&
+        incoming().college is string && incoming().college.size() >= 2 && incoming().college.size() <= 200 &&
+        !('assignedAmbassadorId' in incoming()) &&
+        !('assignedReferralCode' in incoming());
+      allow get: if isAuthenticated() && isValidId(applicationId) && (
+        isAdmin() || (resource != null && resource.data.applicantUid == request.auth.uid)
+      );
+      allow list: if isAuthenticated() && (
+        isAdmin() || resource.data.applicantUid == request.auth.uid
+      );
+      allow update, delete: if isAdmin() && isValidId(applicationId);
+    }
+
+    match /ambassadors/{ambassadorDocId} {
+      // Only admins/server can create or mutate ambassador records, referral counts, rankings, or rewards
+      allow get: if isAuthenticated() && isValidId(ambassadorDocId) && (
+        isAdmin() || (resource != null && resource.data.userId == request.auth.uid)
+      );
+      allow list: if isAuthenticated() && (
+        isAdmin() || resource.data.userId == request.auth.uid
+      );
+      allow create, update, delete: if isAdmin() && isValidId(ambassadorDocId);
+    }
+
+    match /ambassador_referrals/{referralId} {
+      // Referrals & conversions are strictly server/admin-authoritative (no student writes allowed)
+      allow get: if isAuthenticated() && isValidId(referralId) && (
+        isAdmin() || (resource != null && resource.data.ambassadorUid == request.auth.uid)
+      );
+      allow list: if isAuthenticated() && (
+        isAdmin() || resource.data.ambassadorUid == request.auth.uid
+      );
+      allow create, update, delete: if isAdmin() && isValidId(referralId);
+    }
+
+    match /ambassador_leaderboard_public/{entryId} {
+      // Privacy-safe sanitized projection only (name, college, rank, verified count, level)
+      allow get, list: if true;
+      allow create, update, delete: if isAdmin() && isValidId(entryId);
+    }
+
+    match /ambassador_settings/{settingId} {
+      allow get, list: if true;
+      allow create, update, delete: if isAdmin() && isValidId(settingId);
+    }
+
+    match /ambassador_certificates/{certificateId} {
+      allow get: if isValidId(certificateId);
+      allow list: if isAdmin() || (isAuthenticated() && resource.data.userId == request.auth.uid);
+      allow create, update, delete: if isAdmin() && isValidId(certificateId);
+    }
+
+    match /ambassador_commissions/{commissionId} {
+      // Strictly server/admin-authoritative; ambassadors can only read their own commission records
+      allow get: if isAuthenticated() && isValidId(commissionId) && (
+        isAdmin() || (resource != null && resource.data.ambassadorUid == request.auth.uid)
+      );
+      allow list: if isAuthenticated() && (
+        isAdmin() || resource.data.ambassadorUid == request.auth.uid
+      );
+      allow create, update, delete: if isAdmin() && isValidId(commissionId);
+    }
+
+    match /ambassador_withdrawals/{withdrawalId} {
+      // Sensitive bank/UPI details: strictly owner or admin can read; only server/admin can create/mutate status or balances
+      allow get: if isAuthenticated() && isValidId(withdrawalId) && (
+        isAdmin() || (resource != null && resource.data.ambassadorUid == request.auth.uid)
+      );
+      allow list: if isAuthenticated() && (
+        isAdmin() || resource.data.ambassadorUid == request.auth.uid
+      );
+      allow create, update, delete: if isAdmin() && isValidId(withdrawalId);
+    }
+
+    match /ambassador_ledger/{ledgerId} {
+      // Immutable auditable transaction ledger: owner or admin read only; server/admin write only
+      allow get: if isAuthenticated() && isValidId(ledgerId) && (
+        isAdmin() || (resource != null && resource.data.ambassadorUid == request.auth.uid)
+      );
+      allow list: if isAuthenticated() && (
+        isAdmin() || resource.data.ambassadorUid == request.auth.uid
+      );
+      allow create, update, delete: if isAdmin() && isValidId(ledgerId);
+    }
+
+    match /ambassador_competitions/{competitionId} {
+      allow get, list: if true;
+      allow create, update, delete: if isAdmin() && isValidId(competitionId);
+    }
+
+    match /ambassador_rewards/{rewardId} {
+      allow get: if isAuthenticated() && isValidId(rewardId) && (
+        isAdmin() || (resource != null && resource.data.ambassadorUid == request.auth.uid)
+      );
+      allow list: if isAuthenticated() && (
+        isAdmin() || resource.data.ambassadorUid == request.auth.uid
+      );
+      allow create, update, delete: if isAdmin() && isValidId(rewardId);
+    }
   }
 }

@@ -79,8 +79,7 @@ import { MyStudyMaterialsSection } from './MyStudyMaterialsSection';
 import { RevealSection, StaggerGrid, StaggerItem, TiltCard3D } from './MotionPrimitives';
 import {
   clearPendingRazorpayVerification,
-  getPublicRazorpayKeyId,
-  loadRazorpaySdk,
+  openRazorpayStandardCheckout,
   readPendingRazorpayVerification,
   savePendingRazorpayVerification,
   StoredRazorpayVerificationPayload,
@@ -562,26 +561,14 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
         customerEmail: cleanEmail,
       });
 
-      const loaded = await loadRazorpaySdk();
-      if (!loaded || !window.Razorpay) {
-        await dataService.recordRazorpayFailure(
-          orderRes.purchaseId,
-          'Razorpay Standard Checkout SDK could not be loaded.',
-          { orderId: orderRes.orderId }
-        );
-        setCheckoutError('Unable to load Razorpay Checkout SDK. Please check your connection and try again.');
-        return;
-      }
-
-      let settled = false;
       const targetProductName = checkoutProduct.name;
-      const rzp = new window.Razorpay({
-        key: getPublicRazorpayKeyId(orderRes.keyId),
+      const launch = await openRazorpayStandardCheckout({
+        keyId: orderRes.keyId,
         amount: orderRes.amount,
         currency: orderRes.currency || 'INR',
         name: 'VirIntern Store',
         description: targetProductName,
-        order_id: orderRes.orderId,
+        orderId: orderRes.orderId,
         prefill: {
           name: cleanName,
           email: cleanEmail,
@@ -591,9 +578,7 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
           purchaseId: orderRes.purchaseId,
           productId: checkoutProduct.id,
         },
-        theme: { color: '#0A66C2' },
-        handler: async (response) => {
-          settled = true;
+        onSuccess: async (response) => {
           await runRazorpayStoreVerification({
             purchaseId: orderRes.purchaseId,
             razorpay_order_id: response.razorpay_order_id,
@@ -603,55 +588,58 @@ export const VirInternStoreView: React.FC<VirInternStoreViewProps> = ({
             customerEmail: cleanEmail,
           });
         },
-        modal: {
-          ondismiss: async () => {
-            if (settled) return;
-            settled = true;
-            await dataService.recordRazorpayFailure(
-              orderRes.purchaseId,
-              'Checkout closed before completing Razorpay payment.',
-              { orderId: orderRes.orderId }
-            );
-            setPaymentBanner({
-              gateway: 'razorpay',
-              status: 'failed',
-              title: 'Payment Cancelled',
-              message:
-                'Razorpay checkout was dismissed before payment completion. Access remains locked.',
-              orderId: orderRes.orderId,
-              purchaseId: orderRes.purchaseId,
-              customerEmail: cleanEmail,
-              amountLabel: formatCurrency(orderRes.amountInr, orderRes.currency),
-            });
-          },
+        onDismiss: async () => {
+          await dataService.recordRazorpayFailure(
+            orderRes.purchaseId,
+            'Checkout closed before completing Razorpay payment.',
+            { orderId: orderRes.orderId }
+          );
+          setPaymentBanner({
+            gateway: 'razorpay',
+            status: 'failed',
+            title: 'Payment Cancelled',
+            message:
+              'Razorpay checkout was dismissed before payment completion. Access remains locked.',
+            orderId: orderRes.orderId,
+            purchaseId: orderRes.purchaseId,
+            customerEmail: cleanEmail,
+            amountLabel: formatCurrency(orderRes.amountInr, orderRes.currency),
+          });
+        },
+        onPaymentFailed: async (failEvent) => {
+          const reason =
+            failEvent?.error?.description ||
+            failEvent?.error?.reason ||
+            'Razorpay payment was declined or failed.';
+          await dataService.recordRazorpayFailure(orderRes.purchaseId, reason, {
+            orderId: orderRes.orderId,
+          });
+          setCheckoutError(reason);
+          setPaymentBanner({
+            gateway: 'razorpay',
+            status: 'failed',
+            title: 'Razorpay Payment Failed',
+            message: reason,
+            orderId: orderRes.orderId,
+            purchaseId: orderRes.purchaseId,
+            customerEmail: cleanEmail,
+            transactionId: failEvent?.error?.metadata?.payment_id,
+            amountLabel: formatCurrency(orderRes.amountInr, orderRes.currency),
+          });
         },
       });
 
-      rzp.on('payment.failed', async (failEvent) => {
-        if (settled) return;
-        settled = true;
-        const reason =
-          failEvent?.error?.description ||
-          failEvent?.error?.reason ||
-          'Razorpay payment was declined or failed.';
-        await dataService.recordRazorpayFailure(orderRes.purchaseId, reason, {
-          orderId: orderRes.orderId,
-        });
-        setCheckoutError(reason);
-        setPaymentBanner({
-          gateway: 'razorpay',
-          status: 'failed',
-          title: 'Razorpay Payment Failed',
-          message: reason,
-          orderId: orderRes.orderId,
-          purchaseId: orderRes.purchaseId,
-          customerEmail: cleanEmail,
-          transactionId: failEvent?.error?.metadata?.payment_id,
-          amountLabel: formatCurrency(orderRes.amountInr, orderRes.currency),
-        });
-      });
-
-      rzp.open();
+      if (!launch.opened) {
+        await dataService.recordRazorpayFailure(
+          orderRes.purchaseId,
+          launch.reason || 'Razorpay Standard Checkout SDK could not be loaded.',
+          { orderId: orderRes.orderId }
+        );
+        setCheckoutError(
+          'Unable to load Razorpay Checkout SDK. Please check your connection and try again.'
+        );
+        return;
+      }
     } catch (err: any) {
       setCheckoutError(err?.message || 'Could not initiate Razorpay payment order.');
     } finally {

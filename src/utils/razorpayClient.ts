@@ -177,3 +177,79 @@ export function clearPendingRazorpayVerification(): void {
     sessionStorage.removeItem(PENDING_RAZORPAY_VERIFY_KEY);
   } catch {}
 }
+
+export interface StandardRazorpayCheckoutParams {
+  keyId: string;
+  amount: number;
+  currency?: string;
+  name: string;
+  description: string;
+  orderId: string;
+  prefill?: {
+    name?: string;
+    email?: string;
+    contact?: string;
+  };
+  notes?: Record<string, string>;
+  onSuccess: (response: RazorpaySuccessResponse) => Promise<void> | void;
+  onDismiss?: () => Promise<void> | void;
+  onPaymentFailed?: (response: RazorpayFailedResponse) => Promise<void> | void;
+}
+
+/**
+ * Shared Razorpay Standard Checkout launcher reused by both the VirIntern Store
+ * and the VTU Exam Preparation Store so there is only one checkout implementation.
+ */
+export async function openRazorpayStandardCheckout(
+  params: StandardRazorpayCheckoutParams
+): Promise<{ opened: boolean; reason?: string }> {
+  const loaded = await loadRazorpaySdk();
+  if (!loaded || !window.Razorpay) {
+    return {
+      opened: false,
+      reason: 'Razorpay Standard Checkout SDK could not be loaded.',
+    };
+  }
+  const key = getPublicRazorpayKeyId(params.keyId);
+  if (!key) {
+    return {
+      opened: false,
+      reason: 'Razorpay public key is not configured.',
+    };
+  }
+
+  let settled = false;
+  const rzp = new window.Razorpay({
+    key,
+    amount: params.amount,
+    currency: params.currency || 'INR',
+    name: params.name,
+    description: params.description,
+    order_id: params.orderId,
+    prefill: params.prefill,
+    notes: params.notes,
+    theme: { color: '#0A66C2' },
+    handler: async (response) => {
+      if (settled) return;
+      settled = true;
+      await params.onSuccess(response);
+    },
+    modal: {
+      ondismiss: async () => {
+        if (settled) return;
+        settled = true;
+        await params.onDismiss?.();
+      },
+    },
+  });
+
+  rzp.on('payment.failed', async (failEvent) => {
+    if (settled) return;
+    settled = true;
+    await params.onPaymentFailed?.(failEvent);
+  });
+
+  rzp.open();
+  return { opened: true };
+}
+

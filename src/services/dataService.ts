@@ -11042,8 +11042,10 @@ class DataService {
     couponCode?: string;
     userName?: string;
     customerEmail?: string;
+    productType?: 'store' | 'vtu';
   }): Promise<{
     success: boolean;
+    productType?: 'store' | 'vtu';
     gateway: 'razorpay';
     gatewayConfigured: boolean;
     env: 'TEST' | 'LIVE';
@@ -11054,7 +11056,8 @@ class DataService {
     currency: string;
     receipt: string;
     purchaseId: string;
-    purchase: PurchaseRecord;
+    productTitle?: string;
+    purchase: any;
   }> {
     if (!auth?.currentUser) {
       throw new Error('Please sign in to initiate Razorpay checkout.');
@@ -11072,7 +11075,11 @@ class DataService {
     } catch {
       data = {};
     }
-    if (data?.purchase) {
+    const isVtuOrder =
+      params.productType === 'vtu' ||
+      data?.productType === 'vtu' ||
+      String(data?.purchaseId || '').startsWith('vtu_pur_');
+    if (data?.purchase && !isVtuOrder) {
       try {
         if (
           !String(data.purchase.userId || '').startsWith('guest_') &&
@@ -11137,6 +11144,18 @@ class DataService {
           data?.message ||
           `Razorpay payment verification failed (HTTP ${res.status}).`
       );
+    }
+
+    const isVtuPurchase =
+      data?.productType === 'vtu' ||
+      params.purchaseId.startsWith('vtu_pur_') ||
+      String(data.purchase.id || '').startsWith('vtu_pur_');
+
+    if (isVtuPurchase) {
+      if (!res.ok && data.status !== 'failed') {
+        throw new Error(data?.error || data?.message || 'Razorpay payment verification failed.');
+      }
+      return data;
     }
 
     const isGuest = String(data.purchase.userId || '').startsWith('guest_');
@@ -11207,6 +11226,9 @@ class DataService {
         }),
       });
     } catch {}
+    if (purchaseId.startsWith('vtu_pur_')) {
+      return;
+    }
     try {
       if (!purchaseId.startsWith('pur_guest_') && (await canQueryFirestoreWithAuth())) {
         await withTimeout(

@@ -24,7 +24,12 @@ import {
   stripPrivateShortlistFields,
 } from './src/utils/urlValidation.ts';
 import { defaultVeieFirestoreAdapter } from './src/veie/firestoreAdapter.ts';
-import { registerVtuStoreRoutes } from './src/server/vtuStoreRoutes.ts';
+import { registerVtuStoreRoutes, type VtuPaymentHooks } from './src/server/vtuStoreRoutes.ts';
+import {
+  registerAmbassadorRoutes,
+  type AmbassadorPaymentHooks,
+} from './src/server/ambassadorRoutes.ts';
+import { isVtuProductVisibleToStudents } from './src/utils/vtuStoreUtils.ts';
 import {
   buildServerTaskSchedule,
   computeTaskDueDateIso,
@@ -7219,6 +7224,9 @@ app.get('/api/purchases', async (req, res) => {
   }
 });
 
+let vtuPaymentHooks: VtuPaymentHooks | null = null;
+let ambassadorPaymentHooks: AmbassadorPaymentHooks | null = null;
+
 // =========================================================================
 // RAZORPAY STANDARD CHECKOUT ENDPOINTS
 // =========================================================================
@@ -7232,10 +7240,125 @@ app.post('/api/razorpay/create-order', paymentRateLimiter, async (req, res) => {
       });
     }
 
-    const { productId, couponCode, userName, customerEmail } = req.body || {};
+    const { productId, couponCode, userName, customerEmail, productType } = req.body || {};
     const requestedProductKey = String(productId || '').trim();
     if (!requestedProductKey) {
       return res.status(400).json({ error: 'productId is required.' });
+    }
+
+    // Reuse this exact Razorpay order creation flow for VTU Exam Preparation Store
+    if (productType === 'vtu') {
+      if (!vtuPaymentHooks) {
+        return res.status(503).json({ error: 'VTU store payment service is not initialized.' });
+      }
+      const vtuProduct = await vtuPaymentHooks.resolveProduct(requestedProductKey);
+      if (!vtuProduct) {
+        return res.status(404).json({ error: 'Selected VTU product was not found.' });
+      }
+      if (!isVtuProductVisibleToStudents(vtuProduct)) {
+        return res.status(400).json({ error: 'This VTU study material is currently unavailable.' });
+      }
+      const vtuEmail = String(customerEmail || authUser.email || '').trim().toLowerCase();
+      if (!isValidCustomerEmail(vtuEmail)) {
+        return res.status(400).json({
+          error: 'A valid customer email address is required for order confirmation.',
+        });
+      }
+      const existingVtuPurchase = vtuPaymentHooks.findActivePurchase(authUser.uid, vtuProduct.id);
+      if (existingVtuPurchase) {
+        return res.status(409).json({
+          error: `You already own "${vtuProduct.title}". Open it from My Study Materials.`,
+          productType: 'vtu',
+          purchase: existingVtuPurchase,
+        });
+      }
+      const vtuAmountPaise = convertInrToPaise(vtuProduct.sellingPrice);
+      if (vtuAmountPaise < 100) {
+        return res.status(400).json({
+          error: 'Payable total is below the Razorpay minimum (100 paise / INR 1.00).',
+        });
+      }
+      const rzp = getRazorpayConfig();
+      if (!rzp.configured) {
+        return res.status(503).json({
+          gateway: 'razorpay',
+          gatewayConfigured: false,
+          error:
+            'Razorpay Payment Gateway is not configured yet. Set RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET, and RAZORPAY_ENV on the server.',
+        });
+      }
+      if (hasSplitRazorpayCredentialSource) {
+        return res.status(401).json({
+          gateway: 'razorpay',
+          gatewayConfigured: false,
+          gatewayErrorCode: 'CREDENTIAL_SOURCE_MISMATCH',
+          error: `RAZORPAY_KEY_ID (${maskRazorpayKeyId(rzp.keyId)}) is set in ${razorpayKeySource}, but RAZORPAY_KEY_SECRET is missing from ${razorpayKeySource}.`,
+        });
+      }
+      const vtuPurchaseId = `vtu_pur_${authUser.uid}_${Date.now()}`;
+      const vtuReceipt = buildRazorpayReceipt(vtuPurchaseId);
+      const vtuEffectiveName = String(
+        userName || authUser.displayName || vtuEmail.split('@')[0] || 'VirIntern Student'
+      )
+        .trim()
+        .slice(0, 100);
+      let vtuRazorpayOrder: any;
+      try {
+        const razorpayClient = new Razorpay({ key_id: rzp.keyId, key_secret: rzp.keySecret });
+        vtuRazorpayOrder = await razorpayClient.orders.create({
+          amount: vtuAmountPaise,
+          currency: 'INR',
+          receipt: vtuReceipt,
+          notes: {
+            source: 'vtu_store',
+            purchaseId: vtuPurchaseId,
+            productId: vtuProduct.id,
+            subjectCode: vtuProduct.subjectCode || '',
+            userId: authUser.uid,
+            customerEmail: vtuEmail,
+          },
+        });
+      } catch (apiErr: any) {
+        const errInfo = extractRazorpayApiErrorDetails(apiErr);
+        return res.status(errInfo.httpStatus === 401 ? 401 : 502).json({
+          gateway: 'razorpay',
+          gatewayConfigured: errInfo.httpStatus !== 401,
+          gatewayErrorCode: errInfo.code,
+          error: errInfo.clientMessage,
+        });
+      }
+      if (!vtuRazorpayOrder?.id) {
+        return res.status(502).json({
+          gateway: 'razorpay',
+          gatewayConfigured: true,
+          error: 'Razorpay returned an unexpected empty order response.',
+        });
+      }
+      const { purchase: vtuPurchase } = await vtuPaymentHooks.createPendingOrderAndPurchase({
+        authUser,
+        product: vtuProduct,
+        userName: vtuEffectiveName,
+        customerEmail: vtuEmail,
+        razorpayOrderId: String(vtuRazorpayOrder.id),
+        purchaseId: vtuPurchaseId,
+      });
+      return res.json({
+        success: true,
+        productType: 'vtu',
+        gateway: 'razorpay',
+        gatewayConfigured: true,
+        env: rzp.env,
+        keyId: rzp.keyId,
+        orderId: String(vtuRazorpayOrder.id),
+        order_id: String(vtuRazorpayOrder.id),
+        amount: vtuAmountPaise,
+        amountInr: vtuProduct.sellingPrice,
+        currency: 'INR',
+        receipt: vtuReceipt,
+        purchaseId: vtuPurchaseId,
+        productTitle: vtuProduct.title,
+        purchase: vtuPurchase,
+      });
     }
 
     const fsAuth = await resolveFirestoreRestAuth(req);
@@ -7595,6 +7718,118 @@ app.post('/api/razorpay/verify-payment', paymentRateLimiter, async (req, res) =>
 
     const isAdminCaller = await isServerAuthorizedAdminForRequest(req, authUser);
     const fsAuth = await resolveFirestoreRestAuth(req);
+
+    // Handle VTU Store verification using the exact same Razorpay signature & API verification
+    if (cleanPurchaseId.startsWith('vtu_pur_') && vtuPaymentHooks) {
+      const vtuPurchase = await vtuPaymentHooks.findPurchase({
+        purchaseId: cleanPurchaseId,
+        razorpayOrderId: cleanOrderId,
+      });
+      if (!vtuPurchase) {
+        return res.status(404).json({ error: 'Matching VTU purchase record was not found.' });
+      }
+      if (vtuPurchase.userId !== authUser.uid && !isAdminCaller) {
+        return res.status(403).json({
+          error: 'You are not authorized to verify a purchase belonging to another account.',
+        });
+      }
+      if (!vtuPurchase.razorpayOrderId || vtuPurchase.razorpayOrderId !== cleanOrderId) {
+        return res.status(400).json({
+          error: 'Razorpay order ID does not match the recorded VTU purchase order.',
+        });
+      }
+      const vtuSigValid = verifyRazorpayPaymentSignature({
+        orderId: cleanOrderId,
+        paymentId: cleanPaymentId,
+        signature: cleanSignature,
+        keySecret: rzp.keySecret,
+      });
+      if (!vtuSigValid) {
+        return res.status(400).json({ error: 'Invalid Razorpay payment signature.' });
+      }
+      if (vtuPurchase.paymentStatus === 'successful' && vtuPurchase.accessStatus === 'granted') {
+        if (vtuPurchase.razorpayPaymentId && vtuPurchase.razorpayPaymentId !== cleanPaymentId) {
+          return res.status(409).json({
+            error: 'This purchase has already been completed with a different payment transaction.',
+          });
+        }
+        return res.json({
+          success: true,
+          productType: 'vtu',
+          alreadyVerified: true,
+          status: 'successful',
+          message: 'Razorpay payment already verified and VTU study material unlocked.',
+          purchase: vtuPurchase,
+        });
+      }
+      const expectedPaise = convertInrToPaise(vtuPurchase.finalAmount);
+      const razorpayClient = new Razorpay({ key_id: rzp.keyId, key_secret: rzp.keySecret });
+      let paymentDetails: any;
+      try {
+        paymentDetails = await razorpayClient.payments.fetch(cleanPaymentId);
+      } catch (apiErr: any) {
+        const errInfo = extractRazorpayApiErrorDetails(
+          apiErr,
+          'Could not verify payment status with Razorpay API. Please retry.'
+        );
+        return res.status(errInfo.httpStatus === 401 ? 401 : 502).json({ error: errInfo.clientMessage });
+      }
+      let outcome = determineRazorpayPaymentOutcome(paymentDetails, cleanOrderId, expectedPaise);
+      if (outcome.outcome === 'paid' && outcome.needsCapture) {
+        const captured = await razorpayClient.payments.capture(cleanPaymentId, expectedPaise, 'INR');
+        outcome = determineRazorpayPaymentOutcome(captured, cleanOrderId, expectedPaise);
+      }
+      if (outcome.outcome === 'paid' && !outcome.needsCapture) {
+        const { purchase: unlocked, newlyFinalized } = await vtuPaymentHooks.finalizePaidPurchase({
+          purchase: vtuPurchase,
+          razorpayOrderId: cleanOrderId,
+          razorpayPaymentId: cleanPaymentId,
+        });
+        if (ambassadorPaymentHooks && unlocked.userId) {
+          void ambassadorPaymentHooks
+            .recordPaidConversion({
+              userId: unlocked.userId,
+              purchaseId: unlocked.id,
+              source: 'vtu',
+              amountInr: Number(unlocked.finalAmount || 0),
+              razorpayOrderId: cleanOrderId,
+              razorpayPaymentId: cleanPaymentId,
+            })
+            .catch(() => {});
+        }
+        return res.json({
+          success: true,
+          productType: 'vtu',
+          alreadyVerified: !newlyFinalized,
+          status: 'successful',
+          message: `Razorpay payment verified for "${unlocked.productTitle}". Available now in My Study Materials!`,
+          purchase: unlocked,
+        });
+      }
+      if (outcome.outcome === 'pending') {
+        return res.json({
+          success: false,
+          productType: 'vtu',
+          status: 'pending',
+          message: outcome.reason || 'Razorpay payment is still pending confirmation.',
+          purchase: vtuPurchase,
+        });
+      }
+      const failed = await vtuPaymentHooks.markFailedPurchase({
+        purchase: vtuPurchase,
+        razorpayPaymentId: cleanPaymentId,
+        reason: outcome.reason || 'Razorpay payment verification failed.',
+      });
+      return res.status(400).json({
+        success: false,
+        productType: 'vtu',
+        status: 'failed',
+        error: failed.failureReason,
+        message: failed.failureReason,
+        purchase: failed,
+      });
+    }
+
     let purchase = purchasesStore.get(cleanPurchaseId);
     if (!purchase && fsAuth) {
       purchase =
@@ -7736,6 +7971,18 @@ app.post('/api/razorpay/verify-payment', paymentRateLimiter, async (req, res) =>
         razorpayPaymentId: cleanPaymentId,
         razorpaySignature: cleanSignature,
       });
+      if (ambassadorPaymentHooks && purchase.userId) {
+        void ambassadorPaymentHooks
+          .recordPaidConversion({
+            userId: purchase.userId,
+            purchaseId: purchase.id,
+            source: 'store',
+            amountInr: Number(purchase.finalAmount || 0),
+            razorpayOrderId: cleanOrderId,
+            razorpayPaymentId: cleanPaymentId,
+          })
+          .catch(() => {});
+      }
       if (fsAuth?.token && (fsAuth.isServiceAccount || isAdminCaller)) {
         await upsertFirestoreDocRest('purchases', purchase.id, purchase, fsAuth.token).catch(
           () => {}
@@ -7802,6 +8049,25 @@ app.post('/api/razorpay/fail', paymentRateLimiter, async (req, res) => {
     const { purchaseId, orderId, failureReason } = req.body || {};
     const cleanPurchaseId = String(purchaseId || '').trim();
     const cleanOrderId = String(orderId || '').trim();
+
+    if ((cleanPurchaseId.startsWith('vtu_pur_') || !purchasesStore.has(cleanPurchaseId)) && vtuPaymentHooks) {
+      const vtuPurchase = await vtuPaymentHooks.findPurchase({
+        purchaseId: cleanPurchaseId || undefined,
+        razorpayOrderId: cleanOrderId || undefined,
+      });
+      if (vtuPurchase) {
+        if (vtuPurchase.userId !== authUser.uid) {
+          return res.status(403).json({ error: 'Unauthorized order update.' });
+        }
+        const updated = await vtuPaymentHooks.markFailedPurchase({
+          purchase: vtuPurchase,
+          reason: String(
+            failureReason || 'Checkout cancelled or payment failed at Razorpay.'
+          ).slice(0, 500),
+        });
+        return res.json({ success: true, productType: 'vtu', purchase: updated });
+      }
+    }
 
     let purchase = cleanPurchaseId ? purchasesStore.get(cleanPurchaseId) : undefined;
     if (!purchase && cleanOrderId) {
@@ -7874,10 +8140,13 @@ app.post('/api/razorpay/webhook', webhookRateLimiter, async (req, res) => {
     const paymentEntity = req.body?.payload?.payment?.entity || {};
     const orderEntity = req.body?.payload?.order?.entity || {};
     const refundEntity = req.body?.payload?.refund?.entity || {};
+    const disputeEntity = req.body?.payload?.dispute?.entity || {};
 
     const razorpayOrderId = String(paymentEntity.order_id || orderEntity.id || '').trim();
-    const razorpayPaymentId = String(paymentEntity.id || refundEntity.payment_id || '').trim();
-    const refundId = String(refundEntity.id || '').trim();
+    const razorpayPaymentId = String(
+      paymentEntity.id || refundEntity.payment_id || disputeEntity.payment_id || ''
+    ).trim();
+    const refundId = String(refundEntity.id || disputeEntity.id || '').trim();
     const eventIdHeader = String(req.headers['x-razorpay-event-id'] || '').trim();
     const idempotencyKey =
       eventIdHeader || `${eventType}:${razorpayOrderId}:${razorpayPaymentId || refundId}`;
@@ -7930,6 +8199,18 @@ app.post('/api/razorpay/webhook', webhookRateLimiter, async (req, res) => {
               razorpayPaymentId: razorpayPaymentId || target.razorpayPaymentId,
               gatewaySignature: signature,
             });
+            if (ambassadorPaymentHooks && target.userId) {
+              void ambassadorPaymentHooks
+                .recordPaidConversion({
+                  userId: target.userId,
+                  purchaseId: target.id,
+                  source: 'store',
+                  amountInr: Number(target.finalAmount || 0),
+                  razorpayOrderId: razorpayOrderId || target.razorpayOrderId,
+                  razorpayPaymentId: razorpayPaymentId || target.razorpayPaymentId,
+                })
+                .catch(() => {});
+            }
           } else if (target.status !== 'successful') {
             target.status = 'failed';
             target.accessStatus = 'none';
@@ -7983,6 +8264,116 @@ app.post('/api/razorpay/webhook', webhookRateLimiter, async (req, res) => {
           broadcastEvent('user_updated', u);
         }
         broadcastEvent('purchases_updated', { purchase: sanitizePurchaseForClient(target, false) });
+        if (ambassadorPaymentHooks) {
+          void ambassadorPaymentHooks
+            .revokePaidConversion({
+              purchaseId: target.id,
+              reason: target.revokedReason || 'Refund processed by Razorpay',
+            })
+            .catch(() => {});
+        }
+      } else if (
+        eventType === 'payment.dispute.created' ||
+        eventType === 'payment.dispute.lost' ||
+        eventType === 'payment.dispute.under_review'
+      ) {
+        const disputeReason = String(
+          disputeEntity?.reason_code || disputeEntity?.reason_description || eventType
+        ).slice(0, 260);
+        if (ambassadorPaymentHooks) {
+          void ambassadorPaymentHooks
+            .revokePaidConversion({
+              purchaseId: target.id,
+              reason: `Disputed order (${disputeReason})`,
+            })
+            .catch(() => {});
+        }
+      }
+    } else if (vtuPaymentHooks) {
+      // Reuse this exact verified & deduplicated Razorpay webhook for VTU purchases
+      const vtuTarget = await vtuPaymentHooks.findPurchase({
+        purchaseId: paymentEntity?.notes?.purchaseId || orderEntity?.notes?.purchaseId || undefined,
+        razorpayOrderId: razorpayOrderId || undefined,
+        razorpayPaymentId: razorpayPaymentId || undefined,
+      });
+      if (vtuTarget) {
+        if (eventType === 'payment.captured' || eventType === 'order.paid') {
+          if (vtuTarget.paymentStatus !== 'refunded') {
+            const expectedPaise = convertInrToPaise(vtuTarget.finalAmount);
+            const webhookAmountPaise = Number(
+              paymentEntity.amount ?? orderEntity.amount_paid ?? orderEntity.amount
+            );
+            const webhookCurrency = String(
+              paymentEntity.currency || orderEntity.currency || 'INR'
+            ).toUpperCase();
+            if (
+              webhookCurrency === 'INR' &&
+              Number.isFinite(webhookAmountPaise) &&
+              webhookAmountPaise === expectedPaise
+            ) {
+              await vtuPaymentHooks.finalizePaidPurchase({
+                purchase: vtuTarget,
+                razorpayOrderId: razorpayOrderId || vtuTarget.razorpayOrderId,
+                razorpayPaymentId: razorpayPaymentId || vtuTarget.razorpayPaymentId,
+              });
+              if (ambassadorPaymentHooks && vtuTarget.userId) {
+                void ambassadorPaymentHooks
+                  .recordPaidConversion({
+                    userId: vtuTarget.userId,
+                    purchaseId: vtuTarget.id,
+                    source: 'vtu',
+                    amountInr: Number(vtuTarget.finalAmount || 0),
+                    razorpayOrderId: razorpayOrderId || vtuTarget.razorpayOrderId,
+                    razorpayPaymentId: razorpayPaymentId || vtuTarget.razorpayPaymentId,
+                  })
+                  .catch(() => {});
+              }
+            } else if (vtuTarget.paymentStatus !== 'successful') {
+              await vtuPaymentHooks.markFailedPurchase({
+                purchase: vtuTarget,
+                razorpayPaymentId: razorpayPaymentId || undefined,
+                reason: `Razorpay webhook amount/currency mismatch (${webhookAmountPaise} ${webhookCurrency} vs ${expectedPaise} INR).`,
+              });
+            }
+          }
+        } else if (eventType === 'payment.failed') {
+          if (vtuTarget.paymentStatus === 'pending') {
+            await vtuPaymentHooks.markFailedPurchase({
+              purchase: vtuTarget,
+              razorpayPaymentId: razorpayPaymentId || undefined,
+              reason: String(paymentEntity.error_description || 'Razorpay payment failed.').slice(0, 500),
+            });
+          }
+        } else if (eventType === 'refund.processed') {
+          await vtuPaymentHooks.markRefundedPurchase({
+            purchase: vtuTarget,
+            reason: String(refundEntity?.notes?.reason || 'Refund processed by Razorpay').slice(0, 300),
+          });
+          if (ambassadorPaymentHooks) {
+            void ambassadorPaymentHooks
+              .revokePaidConversion({
+                purchaseId: vtuTarget.id,
+                reason: String(refundEntity?.notes?.reason || 'Refund processed by Razorpay').slice(0, 300),
+              })
+              .catch(() => {});
+          }
+        } else if (
+          eventType === 'payment.dispute.created' ||
+          eventType === 'payment.dispute.lost' ||
+          eventType === 'payment.dispute.under_review'
+        ) {
+          const disputeReason = String(
+            disputeEntity?.reason_code || disputeEntity?.reason_description || eventType
+          ).slice(0, 260);
+          if (ambassadorPaymentHooks) {
+            void ambassadorPaymentHooks
+              .revokePaidConversion({
+                purchaseId: vtuTarget.id,
+                reason: `Disputed order (${disputeReason})`,
+              })
+              .catch(() => {});
+          }
+        }
       }
     }
 
@@ -8049,6 +8440,11 @@ app.post('/api/admin/purchases/:id/access', async (req, res) => {
       purchase.updatedAt = now;
       purchasesStore.set(id, purchase);
       saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
+      if (ambassadorPaymentHooks) {
+        void ambassadorPaymentHooks
+          .revokePaidConversion({ purchaseId: purchase.id, reason: purchase.revokedReason })
+          .catch(() => {});
+      }
     } else if (action === 'refund') {
       purchase.status = 'refunded';
       purchase.accessStatus = 'revoked';
@@ -8056,6 +8452,11 @@ app.post('/api/admin/purchases/:id/access', async (req, res) => {
       purchase.updatedAt = now;
       purchasesStore.set(id, purchase);
       saveJsonFile('purchases.json', Object.fromEntries(purchasesStore));
+      if (ambassadorPaymentHooks) {
+        void ambassadorPaymentHooks
+          .revokePaidConversion({ purchaseId: purchase.id, reason: purchase.revokedReason })
+          .catch(() => {});
+      }
     } else {
       return res.status(400).json({ error: 'Invalid access action. Expected grant, revoke, or refund.' });
     }
@@ -8321,14 +8722,25 @@ const veieInstance = createVeieRouter({
 });
 app.use('/api/veie', veieInstance.router);
 
-// VTU Exam Preparation Store API (reuses VirIntern Razorpay & Firebase Auth)
-registerVtuStoreRoutes(app, {
+// VTU Exam Preparation Store API (reuses VirIntern Razorpay endpoints, webhook & Firebase Auth)
+vtuPaymentHooks = registerVtuStoreRoutes(app, {
   loadJsonFile,
   saveJsonFile,
   verifyFirebaseAuthRequest,
   isServerAuthorizedAdminForRequest,
   paymentRateLimiter,
   lookupRateLimiter,
+  firestoreAdapter: defaultVeieFirestoreAdapter,
+});
+
+// VirIntern Student Ambassador Program API (reuses Firebase Auth, Firestore & Razorpay conversion hooks)
+ambassadorPaymentHooks = registerAmbassadorRoutes(app, {
+  loadJsonFile,
+  saveJsonFile,
+  verifyFirebaseAuthRequest,
+  isServerAuthorizedAdminForRequest,
+  lookupRateLimiter,
+  paymentRateLimiter,
   firestoreAdapter: defaultVeieFirestoreAdapter,
 });
 

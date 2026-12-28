@@ -18,6 +18,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { firebaseConfig } from '../firebase/config';
 import { UserProfile, UserRole } from '../types';
 import { VirInternLogo } from './VirInternLogo';
+import { readPendingReferralCode } from '../utils/ambassadorUtils';
 
 interface AuthModalProps {
   isOpen: boolean;
@@ -66,6 +67,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       setError('');
       setInfoMessage(initialNotice || '');
       clearAuthError();
+      const pendingRef = readPendingReferralCode();
+      if (pendingRef) {
+        setReferralCode((prev) => prev || pendingRef);
+      }
     }
   }, [isOpen, initialMode, initialNotice, clearAuthError]);
 

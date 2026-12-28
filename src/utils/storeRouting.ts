@@ -10,6 +10,7 @@ export type OfficialAppTab =
   | 'store'
   | 'verify'
   | 'opportunities'
+  | 'ambassador'
   | 'admin'
   | 'company'
   | 'profile'
@@ -59,6 +60,7 @@ const VALID_QUERY_TABS: OfficialAppTab[] = [
   'store',
   'verify',
   'opportunities',
+  'ambassador',
   'admin',
   'company',
   'profile',
@@ -263,6 +265,16 @@ export function parseOfficialRoute(
   if (/^\/leaderboard$/i.test(pathname)) {
     return {
       tab: 'leaderboard',
+      storeSection: 'catalog',
+      productSlug: null,
+      hasPaymentReturn,
+      verifyCredentialId,
+    };
+  }
+
+  if (/^\/ambassador(?:\/.*)?$/i.test(pathname)) {
+    return {
+      tab: 'ambassador',
       storeSection: 'catalog',
       productSlug: null,
       hasPaymentReturn,

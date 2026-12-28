@@ -10,6 +10,7 @@ import { CompanyPortal } from './components/CompanyPortal';
 import { LeaderboardView } from './components/LeaderboardView';
 import { CareerKitAndCerts } from './components/CareerKitAndCerts';
 import { VirInternStoreView } from './components/VirInternStoreView';
+import { AmbassadorPage } from './components/AmbassadorPage';
 import { DashboardSkeleton } from './components/SkeletonLoaders';
 import {
   CertificateVerifyView,
@@ -36,6 +37,7 @@ import {
   StoreSectionMode,
 } from './utils/storeRouting';
 import { applyRouteSeo } from './utils/seo';
+import { storePendingReferralCode } from './utils/ambassadorUtils';
 
 export default function App() {
   const {
@@ -97,6 +99,8 @@ export default function App() {
       targetPath = '/domains';
     } else if (tab === 'leaderboard') {
       targetPath = '/leaderboard';
+    } else if (tab === 'ambassador') {
+      targetPath = '/ambassador';
     } else if (tab === 'verify') {
       const verifyId = currentParams.get('verify');
       targetPath = verifyId ? `/verify?verify=${encodeURIComponent(verifyId)}` : '/verify';
@@ -119,6 +123,15 @@ export default function App() {
       }
     } catch {}
   };
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const refParam = params.get('ref');
+    if (refParam) {
+      storePendingReferralCode(refParam);
+    }
+  }, []);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -199,7 +212,12 @@ export default function App() {
         requestedProtectedRouteRef.current = false;
         setAuthModalOpen(false);
         setAuthNotice(null);
-        if (activeTab !== 'verify' && activeTab !== 'store' && !isLegalAppTab(activeTab)) {
+        if (
+          activeTab !== 'verify' &&
+          activeTab !== 'store' &&
+          activeTab !== 'ambassador' &&
+          !isLegalAppTab(activeTab)
+        ) {
           navigateToDashboardForUser(user, isAdmin);
         }
       } else if (activeTab === 'home') {
@@ -342,6 +360,9 @@ export default function App() {
                 <DomainsCatalogView onStartTrack={handleStartTrack} />
               )}
               {activeTab === 'leaderboard' && <LeaderboardView />}
+              {activeTab === 'ambassador' && (
+                <AmbassadorPage onOpenAuth={openAuth} />
+              )}
               {activeTab === 'verify' && <CertificateVerifyView />}
               {activeTab === 'dashboard' && isAuthenticatedSession && user && (
                 <StudentDashboard

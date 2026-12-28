@@ -16,6 +16,7 @@ import {
   Menu,
   X,
   ShoppingBag,
+  Megaphone,
 } from 'lucide-react';
 import { AppNotification } from '../types';
 import { useAuth } from '../contexts/AuthContext';
@@ -32,6 +33,7 @@ export type ActiveTab =
   | 'store'
   | 'verify'
   | 'opportunities'
+  | 'ambassador'
   | 'admin'
   | 'company'
   | 'profile'
@@ -147,6 +149,12 @@ export const Navbar: React.FC<NavbarProps> = ({
       show: Boolean(user),
     },
     {
+      id: 'ambassador',
+      label: 'Ambassador',
+      icon: <Megaphone className="w-4 h-4 shrink-0" />,
+      show: !user || user.role !== 'company',
+    },
+    {
       id: 'verify',
       label: 'Verify ID',
       icon: <Award className="w-4 h-4 shrink-0" />,
@@ -175,6 +183,7 @@ export const Navbar: React.FC<NavbarProps> = ({
       'store',
       'verify',
       'opportunities',
+      'ambassador',
       'admin',
       'company',
       'profile',

@@ -17,6 +17,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
+import { dataService } from '../services/dataService';
 import { vtuStoreService } from '../services/vtuStoreService';
 import type {
   VtuBranch,
@@ -34,7 +35,7 @@ import {
   filterAndSortVtuProducts,
 } from '../utils/vtuStoreUtils';
 import { formatCurrency } from '../utils/pricingUtils';
-import { getPublicRazorpayKeyId, loadRazorpaySdk } from '../utils/razorpayClient';
+import { openRazorpayStandardCheckout } from '../utils/razorpayClient';
 
 interface VtuExamStoreSectionProps {
   onOpenAuth: (mode?: 'login' | 'register') => void;
@@ -189,48 +190,47 @@ export const VtuExamStoreSection: React.FC<VtuExamStoreSectionProps> = ({
     setNotice(null);
 
     try {
-      const order = await vtuStoreService.createRazorpayOrder({
+      const order = await dataService.createRazorpayOrder({
         productId: product.id,
         userName: user.name || undefined,
         customerEmail: user.email || undefined,
+        productType: 'vtu',
       });
 
-      const sdkLoaded = await loadRazorpaySdk();
-      if (!sdkLoaded || !window.Razorpay) {
-        throw new Error('Could not load Razorpay checkout. Check your connection and try again.');
-      }
-
-      const keyId = getPublicRazorpayKeyId(order.keyId);
-      if (!keyId) {
-        throw new Error('Razorpay payment gateway is not configured yet.');
-      }
-
-      await new Promise<void>((resolve) => {
-        const instance = new window.Razorpay!({
-          key: keyId,
+      await new Promise<void>(async (resolve) => {
+        const launch = await openRazorpayStandardCheckout({
+          keyId: order.keyId,
           amount: order.amount,
           currency: order.currency || 'INR',
-          name: 'VirIntern VTU Store',
-          description: order.productTitle,
-          order_id: order.razorpayOrderId,
+          name: 'VirIntern Store',
+          description: order.productTitle || product.title,
+          orderId: order.orderId,
           prefill: {
             name: user.name || '',
             email: user.email || '',
           },
           notes: {
+            source: 'vtu_store',
             productId: product.id,
             purchaseId: order.purchaseId,
             subjectCode: product.subjectCode || '',
           },
-          theme: { color: '#0A66C2' },
-          modal: {
-            ondismiss: () => {
-              resolve();
-            },
+          onDismiss: async () => {
+            await dataService.recordRazorpayFailure(
+              order.purchaseId,
+              'Checkout closed before completing Razorpay payment.',
+              { orderId: order.orderId }
+            );
+            setNotice({
+              type: 'error',
+              title: 'Payment cancelled — Material remains locked',
+              message: 'Razorpay checkout was dismissed before payment completion.',
+            });
+            resolve();
           },
-          handler: async (response) => {
+          onSuccess: async (response) => {
             try {
-              const verification = await vtuStoreService.verifyRazorpayPayment({
+              const verification = await dataService.verifyRazorpayPayment({
                 razorpay_payment_id: response.razorpay_payment_id,
                 razorpay_order_id: response.razorpay_order_id,
                 razorpay_signature: response.razorpay_signature,
@@ -266,20 +266,36 @@ export const VtuExamStoreSection: React.FC<VtuExamStoreSectionProps> = ({
               resolve();
             }
           },
+          onPaymentFailed: async (failedResp) => {
+            const reason =
+              failedResp?.error?.description ||
+              failedResp?.error?.reason ||
+              'Payment failed in Razorpay checkout.';
+            await dataService.recordRazorpayFailure(order.purchaseId, reason, {
+              orderId: order.orderId,
+            });
+            setNotice({
+              type: 'error',
+              title: 'Payment failed — Material remains locked',
+              message: reason,
+            });
+            resolve();
+          },
         });
 
-        instance.on('payment.failed', async (failedResp) => {
-          const reason = failedResp?.error?.description || 'Payment failed in Razorpay checkout.';
-          await vtuStoreService.recordFailedCheckout(order.purchaseId, reason);
+        if (!launch.opened) {
+          await dataService.recordRazorpayFailure(
+            order.purchaseId,
+            launch.reason || 'Razorpay Standard Checkout SDK could not be loaded.',
+            { orderId: order.orderId }
+          );
           setNotice({
             type: 'error',
-            title: 'Payment failed — Material remains locked',
-            message: reason,
+            title: 'Unable to load Razorpay Checkout',
+            message: 'Check your connection and try again.',
           });
           resolve();
-        });
-
-        instance.open();
+        }
       });
     } catch (err) {
       setNotice({

@@ -29,6 +29,11 @@ import {
   FULL_ADMIN_PERMISSIONS,
   isActiveAdminRecord,
 } from '../services/dataService';
+import { ambassadorService } from '../services/ambassadorService';
+import {
+  clearPendingReferralCode,
+  readPendingReferralCode,
+} from '../utils/ambassadorUtils';
 
 interface AuthContextValue {
   user: UserProfile | null;
@@ -280,6 +285,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             adminDoc?.name ||
             (email ? email.split('@')[0] : 'Student');
 
+          const pendingAmbassadorRef = readPendingReferralCode();
+          const effectiveReferredBy = mergedOverrides?.referredBy || pendingAmbassadorRef || undefined;
+
           resolvedProfile = {
             uid,
             name: resolvedName,
@@ -287,7 +295,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             photoURL: fbUser.photoURL || undefined,
             role: resolvedRole,
             referralCode: `VIR${Math.floor(1000 + Math.random() * 9000)}`,
-            referredBy: mergedOverrides?.referredBy,
+            referredBy: effectiveReferredBy,
             internshipStatus: 'none',
             progress: 0,
             agreementAccepted: false,
@@ -316,9 +324,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             })
             .catch(() => {});
 
-          if (mergedOverrides?.referredBy) {
+          if (effectiveReferredBy) {
             void dataService
-              .trackReferralSignup(mergedOverrides.referredBy, resolvedProfile)
+              .trackReferralSignup(effectiveReferredBy, resolvedProfile)
+              .catch(() => {});
+            void ambassadorService
+              .attributeReferral(effectiveReferredBy)
+              .finally(() => {
+                if (pendingAmbassadorRef) clearPendingReferralCode();
+              })
               .catch(() => {});
           }
         }

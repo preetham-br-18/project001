@@ -41,6 +41,12 @@ export const ROUTE_SEO_META: Record<OfficialAppTab, RouteSeoMeta> = {
       'Explore VirIntern interview playbooks, ATS resume kits, and digital career resources delivered securely after verified checkout.',
     canonicalPath: '/store',
   },
+  ambassador: {
+    title: 'Student Ambassador Program | VirIntern',
+    description:
+      'Represent VirIntern on your campus, help fellow students discover verified internships and study kits, and earn rewards, leaderboard recognition, and official certificates.',
+    canonicalPath: '/ambassador',
+  },
   dashboard: {
     title: 'Student Dashboard | VirIntern',
     description: DEFAULT_SEO.description,

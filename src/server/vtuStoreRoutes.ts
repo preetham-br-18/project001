@@ -1,14 +1,5 @@
 import crypto from 'crypto';
 import type express from 'express';
-import Razorpay from 'razorpay';
-import {
-  buildRazorpayReceipt,
-  convertInrToPaise,
-  determineRazorpayPaymentOutcome,
-  extractRazorpayApiErrorDetails,
-  getRazorpayConfig,
-  verifyRazorpayPaymentSignature,
-} from '../utils/razorpayUtils.ts';
 import {
   buildDefaultVtuTaxonomy,
   computeVtuDiscountPercent,
@@ -60,11 +51,43 @@ interface VtuSecretRecord {
   updatedAt: string;
 }
 
+export interface VtuPaymentHooks {
+  resolveProduct: (productId: string) => Promise<VtuProduct | undefined>;
+  findActivePurchase: (userId: string, productId: string) => VtuPurchase | undefined;
+  createPendingOrderAndPurchase: (params: {
+    authUser: VtuAuthUser;
+    product: VtuProduct;
+    userName: string;
+    customerEmail: string;
+    razorpayOrderId: string;
+    purchaseId: string;
+  }) => Promise<{ order: VtuOrder; purchase: VtuPurchase }>;
+  findPurchase: (lookup: {
+    purchaseId?: string;
+    razorpayOrderId?: string;
+    razorpayPaymentId?: string;
+  }) => Promise<VtuPurchase | undefined>;
+  finalizePaidPurchase: (params: {
+    purchase: VtuPurchase;
+    razorpayOrderId?: string;
+    razorpayPaymentId?: string;
+  }) => Promise<{ purchase: VtuPurchase; newlyFinalized: boolean }>;
+  markFailedPurchase: (params: {
+    purchase: VtuPurchase;
+    razorpayPaymentId?: string;
+    reason?: string;
+  }) => Promise<VtuPurchase>;
+  markRefundedPurchase: (params: {
+    purchase: VtuPurchase;
+    reason?: string;
+  }) => Promise<VtuPurchase>;
+}
+
 const EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32).toString('hex');
 
 function getAccessTokenSecret(): string {
+  // Reuse existing server secret (zero additional env vars required)
   return (
-    process.env.VTU_ACCESS_TOKEN_SECRET ||
     process.env.RAZORPAY_KEY_SECRET ||
     process.env.SESSION_SECRET ||
     EPHEMERAL_FALLBACK_SECRET
@@ -147,7 +170,7 @@ function mapToArray<T extends { displayOrder?: number }>(m: Map<string, T>): T[]
   return Array.from(m.values()).sort((a, b) => (a.displayOrder ?? 999) - (b.displayOrder ?? 999));
 }
 
-export function registerVtuStoreRoutes(app: express.Express, deps: VtuRoutesDeps): void {
+export function registerVtuStoreRoutes(app: express.Express, deps: VtuRoutesDeps): VtuPaymentHooks {
   const defaultTax = buildDefaultVtuTaxonomy();
 
   const schemesStore = new Map<string, VtuScheme>(
@@ -693,309 +716,213 @@ export function registerVtuStoreRoutes(app: express.Express, deps: VtuRoutesDeps
   });
 
   // =========================================================================
-  // RAZORPAY CHECKOUT REUSE FOR VTU STORE
+  // INTERNAL PAYMENT HOOKS FOR EXISTING /api/razorpay/* & WEBHOOK ENDPOINTS
+  // (No duplicate Razorpay gateway, credentials, or checkout routes)
   // =========================================================================
-  app.post('/api/vtu/razorpay/create-order', deps.paymentRateLimiter, async (req, res) => {
-    try {
-      const authUser = await deps.verifyFirebaseAuthRequest(req);
-      if (!authUser) {
-        return res.status(401).json({ error: 'Please sign in to purchase VTU study materials.' });
+  const resolveProduct = async (productId: string): Promise<VtuProduct | undefined> => {
+    const cleanId = String(productId || '').trim();
+    if (!cleanId) return undefined;
+    let product = productsStore.get(cleanId);
+    if (!product && deps.firestoreAdapter.isConfigured()) {
+      const remote = await deps.firestoreAdapter.getDocument<VtuProduct>('vtu_products', cleanId);
+      if (remote) {
+        product = remote;
+        productsStore.set(remote.id, remote);
       }
-      const { productId, userName, customerEmail } = req.body || {};
-      const cleanProductId = String(productId || '').trim();
-      let product = productsStore.get(cleanProductId);
-      if (!product && deps.firestoreAdapter.isConfigured()) {
-        product = (await deps.firestoreAdapter.getDocument<VtuProduct>('vtu_products', cleanProductId)) || undefined;
-      }
-      if (!product) {
-        return res.status(404).json({ error: 'Selected VTU product was not found.' });
-      }
-      if (!isVtuProductVisibleToStudents(product)) {
-        return res.status(400).json({ error: 'This VTU study material is currently unavailable.' });
-      }
+    }
+    return product;
+  };
 
-      const email = String(customerEmail || authUser.email || '').trim().toLowerCase();
-      if (!email || !email.includes('@')) {
-        return res.status(400).json({ error: 'A valid email address is required.' });
-      }
+  const findActivePurchase = (userId: string, productId: string): VtuPurchase | undefined => {
+    return Array.from(purchasesStore.values()).find(
+      (p) =>
+        p.userId === userId &&
+        p.productId === productId &&
+        p.paymentStatus === 'successful' &&
+        p.accessStatus === 'granted'
+    );
+  };
 
-      // Duplicate purchase prevention
-      const existingOwned = Array.from(purchasesStore.values()).find(
-        (p) =>
-          p.userId === authUser.uid &&
-          p.productId === product!.id &&
-          p.paymentStatus === 'successful' &&
-          p.accessStatus === 'granted'
+  const createPendingOrderAndPurchase: VtuPaymentHooks['createPendingOrderAndPurchase'] = async ({
+    authUser,
+    product,
+    userName,
+    customerEmail,
+    razorpayOrderId,
+    purchaseId,
+  }) => {
+    const now = new Date().toISOString();
+    const orderRecId = `vtu_ord_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const order: VtuOrder = {
+      id: orderRecId,
+      purchaseId,
+      razorpayOrderId,
+      userId: authUser.uid,
+      userEmail: customerEmail,
+      userName,
+      productId: product.id,
+      productTitle: product.title,
+      subjectCode: product.subjectCode,
+      schemeCode: product.schemeCode,
+      branchCode: product.branchCode,
+      semesterNumber: product.semesterNumber,
+      category: product.category,
+      originalPrice: product.originalPrice,
+      finalAmount: product.sellingPrice,
+      currency: product.currency || 'INR',
+      status: 'pending',
+      createdAt: now,
+      updatedAt: now,
+    };
+    const purchase: VtuPurchase = {
+      id: purchaseId,
+      orderId: orderRecId,
+      razorpayOrderId,
+      userId: authUser.uid,
+      userEmail: customerEmail,
+      userName,
+      productId: product.id,
+      productTitle: product.title,
+      subjectName: product.subjectName,
+      subjectCode: product.subjectCode,
+      schemeCode: product.schemeCode,
+      branchCode: product.branchCode,
+      branchName: product.branchName,
+      semesterNumber: product.semesterNumber,
+      category: product.category,
+      originalPrice: product.originalPrice,
+      finalAmount: product.sellingPrice,
+      currency: product.currency || 'INR',
+      paymentStatus: 'pending',
+      accessStatus: 'locked',
+      purchasedAt: now,
+      updatedAt: now,
+    };
+    ordersStore.set(orderRecId, order);
+    purchasesStore.set(purchaseId, purchase);
+    deps.saveJsonFile('vtu_orders.json', Object.fromEntries(ordersStore));
+    deps.saveJsonFile('vtu_purchases.json', Object.fromEntries(purchasesStore));
+    await Promise.all([
+      mirrorToFirestore('vtu_orders', orderRecId, order),
+      mirrorToFirestore('vtu_purchases', purchaseId, purchase),
+    ]);
+    return { order, purchase };
+  };
+
+  const findPurchase: VtuPaymentHooks['findPurchase'] = async ({
+    purchaseId,
+    razorpayOrderId,
+    razorpayPaymentId,
+  }) => {
+    let found = purchaseId ? purchasesStore.get(purchaseId) : undefined;
+    if (!found && razorpayOrderId) {
+      found = Array.from(purchasesStore.values()).find(
+        (p) => p.razorpayOrderId === razorpayOrderId || p.orderId === razorpayOrderId
       );
-      if (existingOwned) {
-        return res.status(409).json({
-          error: `You already own "${product.title}". Open it from My Study Materials.`,
-          purchase: existingOwned,
-        });
+    }
+    if (!found && razorpayPaymentId) {
+      found = Array.from(purchasesStore.values()).find(
+        (p) => p.razorpayPaymentId === razorpayPaymentId
+      );
+    }
+    if (!found && purchaseId && deps.firestoreAdapter.isConfigured()) {
+      const remote = await deps.firestoreAdapter.getDocument<VtuPurchase>('vtu_purchases', purchaseId);
+      if (remote) {
+        found = remote;
+        purchasesStore.set(remote.id, remote);
       }
+    }
+    return found;
+  };
 
-      const amountPaise = convertInrToPaise(product.sellingPrice);
-      if (amountPaise < 100) {
-        return res.status(400).json({ error: 'Minimum payable amount for Razorpay checkout is ₹1.00.' });
-      }
-
-      const rzp = getRazorpayConfig();
-      if (!rzp.configured) {
-        return res.status(503).json({
-          gatewayConfigured: false,
-          error: 'Razorpay Payment Gateway is not configured on the server yet.',
-        });
-      }
-
-      const now = new Date().toISOString();
-      const purchaseId = `vtu_pur_${authUser.uid}_${Date.now()}`;
-      const orderRecId = `vtu_ord_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      const receipt = buildRazorpayReceipt(purchaseId);
-
-      const razorpayClient = new Razorpay({ key_id: rzp.keyId, key_secret: rzp.keySecret });
-      let razorpayOrder: any;
-      try {
-        razorpayOrder = await razorpayClient.orders.create({
-          amount: amountPaise,
-          currency: 'INR',
-          receipt,
-          notes: {
-            source: 'vtu_store',
-            purchaseId,
-            productId: product.id,
-            subjectCode: product.subjectCode,
-            userId: authUser.uid,
-            customerEmail: email,
-          },
-        });
-      } catch (apiErr: any) {
-        const info = extractRazorpayApiErrorDetails(apiErr);
-        return res.status(info.httpStatus === 401 ? 401 : 502).json({ error: info.clientMessage });
-      }
-
-      const effectiveName = String(userName || authUser.displayName || email.split('@')[0]).trim().slice(0, 100);
-      const orderRecord: VtuOrder = {
-        id: orderRecId,
-        purchaseId,
-        razorpayOrderId: razorpayOrder.id,
-        userId: authUser.uid,
-        userEmail: email,
-        userName: effectiveName,
-        productId: product.id,
-        productTitle: product.title,
-        subjectCode: product.subjectCode,
-        schemeCode: product.schemeCode,
-        branchCode: product.branchCode,
-        semesterNumber: product.semesterNumber,
-        category: product.category,
-        originalPrice: product.originalPrice,
-        finalAmount: product.sellingPrice,
-        currency: product.currency || 'INR',
-        status: 'pending',
-        createdAt: now,
-        updatedAt: now,
-      };
-      const purchaseRecord: VtuPurchase = {
-        id: purchaseId,
-        orderId: orderRecId,
-        razorpayOrderId: razorpayOrder.id,
-        userId: authUser.uid,
-        userEmail: email,
-        userName: effectiveName,
-        productId: product.id,
-        productTitle: product.title,
-        subjectName: product.subjectName,
-        subjectCode: product.subjectCode,
-        schemeCode: product.schemeCode,
-        branchCode: product.branchCode,
-        branchName: product.branchName,
-        semesterNumber: product.semesterNumber,
-        category: product.category,
-        originalPrice: product.originalPrice,
-        finalAmount: product.sellingPrice,
-        currency: product.currency || 'INR',
-        paymentStatus: 'pending',
-        accessStatus: 'locked',
-        purchasedAt: now,
-        updatedAt: now,
-      };
-
-      ordersStore.set(orderRecId, orderRecord);
-      purchasesStore.set(purchaseId, purchaseRecord);
+  const finalizePaidPurchase: VtuPaymentHooks['finalizePaidPurchase'] = async ({
+    purchase,
+    razorpayOrderId,
+    razorpayPaymentId,
+  }) => {
+    if (purchase.paymentStatus === 'successful' && purchase.accessStatus === 'granted') {
+      return { purchase, newlyFinalized: false };
+    }
+    if (purchase.paymentStatus === 'refunded') {
+      return { purchase, newlyFinalized: false };
+    }
+    const now = new Date().toISOString();
+    const updatedPurchase: VtuPurchase = {
+      ...purchase,
+      razorpayOrderId: razorpayOrderId || purchase.razorpayOrderId,
+      razorpayPaymentId: razorpayPaymentId || purchase.razorpayPaymentId,
+      paymentStatus: 'successful',
+      accessStatus: 'granted',
+      updatedAt: now,
+    };
+    purchasesStore.set(purchase.id, updatedPurchase);
+    deps.saveJsonFile('vtu_purchases.json', Object.fromEntries(purchasesStore));
+    const orderRec = ordersStore.get(purchase.orderId);
+    if (orderRec) {
+      const updatedOrder: VtuOrder = { ...orderRec, status: 'successful', updatedAt: now };
+      ordersStore.set(orderRec.id, updatedOrder);
       deps.saveJsonFile('vtu_orders.json', Object.fromEntries(ordersStore));
-      deps.saveJsonFile('vtu_purchases.json', Object.fromEntries(purchasesStore));
-      await Promise.all([
-        mirrorToFirestore('vtu_orders', orderRecId, orderRecord),
-        mirrorToFirestore('vtu_purchases', purchaseId, purchaseRecord),
-      ]);
-
-      return res.json({
-        keyId: rzp.keyId,
-        razorpayOrderId: razorpayOrder.id,
-        amount: amountPaise,
-        currency: 'INR',
-        purchaseId,
-        orderId: orderRecId,
-        productTitle: product.title,
-      });
-    } catch (err: any) {
-      return res.status(500).json({ error: err?.message || 'Unable to start Razorpay checkout.' });
+      await mirrorToFirestore('vtu_orders', orderRec.id, updatedOrder);
     }
-  });
+    await mirrorToFirestore('vtu_purchases', purchase.id, updatedPurchase);
+    return { purchase: updatedPurchase, newlyFinalized: true };
+  };
 
-  app.post('/api/vtu/razorpay/verify-payment', deps.paymentRateLimiter, async (req, res) => {
-    try {
-      const authUser = await deps.verifyFirebaseAuthRequest(req);
-      if (!authUser) {
-        return res.status(401).json({ error: 'Authentication required to verify payment.' });
-      }
-      const { razorpay_payment_id, razorpay_order_id, razorpay_signature, purchaseId } = req.body || {};
-      const cleanPaymentId = String(razorpay_payment_id || '').trim();
-      const cleanOrderId = String(razorpay_order_id || '').trim();
-      const cleanSignature = String(razorpay_signature || '').trim();
-      const cleanPurchaseId = String(purchaseId || '').trim();
-      if (!cleanPaymentId || !cleanOrderId || !cleanSignature || !cleanPurchaseId) {
-        return res.status(400).json({ error: 'Missing required Razorpay verification fields.' });
-      }
-
-      const rzp = getRazorpayConfig();
-      if (!rzp.configured) {
-        return res.status(503).json({ error: 'Razorpay credentials are not configured on the server.' });
-      }
-
-      const isAdmin = await deps.isServerAuthorizedAdminForRequest(req, authUser);
-      const purchase = purchasesStore.get(cleanPurchaseId);
-      if (!purchase) return res.status(404).json({ error: 'VTU purchase record not found.' });
-      if (purchase.userId !== authUser.uid && !isAdmin) {
-        return res.status(403).json({ error: 'Not authorized to verify another student\'s payment.' });
-      }
-      if (purchase.razorpayOrderId !== cleanOrderId) {
-        return res.status(400).json({ error: 'Razorpay order ID mismatch.' });
-      }
-
-      const validSig = verifyRazorpayPaymentSignature({
-        orderId: cleanOrderId,
-        paymentId: cleanPaymentId,
-        signature: cleanSignature,
-        keySecret: rzp.keySecret,
-      });
-      if (!validSig) {
-        return res.status(400).json({ error: 'Invalid Razorpay payment signature.' });
-      }
-
-      if (purchase.paymentStatus === 'successful' && purchase.accessStatus === 'granted') {
-        return res.json({ success: true, alreadyVerified: true, status: 'successful', purchase });
-      }
-
-      const razorpayClient = new Razorpay({ key_id: rzp.keyId, key_secret: rzp.keySecret });
-      const expectedPaise = convertInrToPaise(purchase.finalAmount);
-      let paymentDetails = await razorpayClient.payments.fetch(cleanPaymentId);
-      let outcome = determineRazorpayPaymentOutcome(paymentDetails, cleanOrderId, expectedPaise);
-
-      if (outcome.outcome === 'paid' && outcome.needsCapture) {
-        const captured = await razorpayClient.payments.capture(cleanPaymentId, expectedPaise, 'INR');
-        outcome = determineRazorpayPaymentOutcome(captured, cleanOrderId, expectedPaise);
-      }
-
-      const now = new Date().toISOString();
-      const orderRec = ordersStore.get(purchase.orderId);
-
-      if (outcome.outcome === 'paid') {
-        const updatedPurchase: VtuPurchase = {
-          ...purchase,
-          razorpayPaymentId: cleanPaymentId,
-          paymentStatus: 'successful',
-          accessStatus: 'granted',
-          updatedAt: now,
-        };
-        purchasesStore.set(purchase.id, updatedPurchase);
-        if (orderRec) {
-          const updatedOrder: VtuOrder = { ...orderRec, status: 'successful', updatedAt: now };
-          ordersStore.set(orderRec.id, updatedOrder);
-          deps.saveJsonFile('vtu_orders.json', Object.fromEntries(ordersStore));
-          await mirrorToFirestore('vtu_orders', orderRec.id, updatedOrder);
-        }
-        deps.saveJsonFile('vtu_purchases.json', Object.fromEntries(purchasesStore));
-        await mirrorToFirestore('vtu_purchases', purchase.id, updatedPurchase);
-        return res.json({
-          success: true,
-          status: 'successful',
-          message: 'Payment verified! Material unlocked in My Study Materials.',
-          purchase: updatedPurchase,
-        });
-      }
-
-      if (outcome.outcome === 'pending') {
-        return res.json({
-          success: false,
-          status: 'pending',
-          message: 'Payment is still being confirmed by Razorpay. Please retry shortly.',
-          purchase,
-        });
-      }
-
-      // Failed: explicitly keep access locked
-      const failedPurchase: VtuPurchase = {
-        ...purchase,
-        razorpayPaymentId: cleanPaymentId,
-        paymentStatus: 'failed',
-        accessStatus: 'locked',
-        failureReason: outcome.reason || 'Payment failed verification.',
-        updatedAt: now,
-      };
-      purchasesStore.set(purchase.id, failedPurchase);
-      if (orderRec) {
-        const failedOrder: VtuOrder = { ...orderRec, status: 'failed', updatedAt: now };
-        ordersStore.set(orderRec.id, failedOrder);
-        deps.saveJsonFile('vtu_orders.json', Object.fromEntries(ordersStore));
-        await mirrorToFirestore('vtu_orders', orderRec.id, failedOrder);
-      }
-      deps.saveJsonFile('vtu_purchases.json', Object.fromEntries(purchasesStore));
-      await mirrorToFirestore('vtu_purchases', purchase.id, failedPurchase);
-      return res.json({
-        success: false,
-        status: 'failed',
-        message: outcome.reason || 'Payment failed. Material remains locked.',
-        purchase: failedPurchase,
-      });
-    } catch (err: any) {
-      return res.status(500).json({ error: err?.message || 'Unable to verify Razorpay payment.' });
+  const markFailedPurchase: VtuPaymentHooks['markFailedPurchase'] = async ({
+    purchase,
+    razorpayPaymentId,
+    reason,
+  }) => {
+    if (purchase.paymentStatus === 'successful' && purchase.accessStatus === 'granted') {
+      return purchase;
     }
-  });
-
-  app.post('/api/vtu/razorpay/fail', deps.paymentRateLimiter, async (req, res) => {
-    try {
-      const authUser = await deps.verifyFirebaseAuthRequest(req);
-      if (!authUser) return res.status(401).json({ error: 'Authentication required.' });
-      const { purchaseId, reason } = req.body || {};
-      const purchase = purchasesStore.get(String(purchaseId || '').trim());
-      if (!purchase || purchase.userId !== authUser.uid) {
-        return res.status(404).json({ error: 'Purchase record not found.' });
-      }
-      if (purchase.paymentStatus === 'successful' && purchase.accessStatus === 'granted') {
-        return res.json({ success: true, purchase });
-      }
-      const now = new Date().toISOString();
-      const updated: VtuPurchase = {
-        ...purchase,
-        paymentStatus: 'failed',
-        accessStatus: 'locked',
-        failureReason: String(reason || 'Payment cancelled or failed during checkout.').slice(0, 300),
-        updatedAt: now,
-      };
-      purchasesStore.set(purchase.id, updated);
-      const orderRec = ordersStore.get(purchase.orderId);
-      if (orderRec) {
-        const updatedOrder: VtuOrder = { ...orderRec, status: 'failed', updatedAt: now };
-        ordersStore.set(orderRec.id, updatedOrder);
-        deps.saveJsonFile('vtu_orders.json', Object.fromEntries(ordersStore));
-        await mirrorToFirestore('vtu_orders', orderRec.id, updatedOrder);
-      }
-      deps.saveJsonFile('vtu_purchases.json', Object.fromEntries(purchasesStore));
-      await mirrorToFirestore('vtu_purchases', purchase.id, updated);
-      return res.json({ success: true, purchase: updated });
-    } catch (err: any) {
-      return res.status(500).json({ error: err?.message || 'Failed to record payment status.' });
+    const now = new Date().toISOString();
+    const failedPurchase: VtuPurchase = {
+      ...purchase,
+      razorpayPaymentId: razorpayPaymentId || purchase.razorpayPaymentId,
+      paymentStatus: 'failed',
+      accessStatus: 'locked',
+      failureReason: String(reason || 'Payment failed or cancelled. Access remains locked.').slice(0, 500),
+      updatedAt: now,
+    };
+    purchasesStore.set(purchase.id, failedPurchase);
+    deps.saveJsonFile('vtu_purchases.json', Object.fromEntries(purchasesStore));
+    const orderRec = ordersStore.get(purchase.orderId);
+    if (orderRec) {
+      const failedOrder: VtuOrder = { ...orderRec, status: 'failed', updatedAt: now };
+      ordersStore.set(orderRec.id, failedOrder);
+      deps.saveJsonFile('vtu_orders.json', Object.fromEntries(ordersStore));
+      await mirrorToFirestore('vtu_orders', orderRec.id, failedOrder);
     }
-  });
+    await mirrorToFirestore('vtu_purchases', purchase.id, failedPurchase);
+    return failedPurchase;
+  };
+
+  const markRefundedPurchase: VtuPaymentHooks['markRefundedPurchase'] = async ({
+    purchase,
+    reason,
+  }) => {
+    const now = new Date().toISOString();
+    const refundedPurchase: VtuPurchase = {
+      ...purchase,
+      paymentStatus: 'refunded',
+      accessStatus: 'revoked',
+      failureReason: String(reason || 'Refund processed by Razorpay').slice(0, 300),
+      updatedAt: now,
+    };
+    purchasesStore.set(purchase.id, refundedPurchase);
+    deps.saveJsonFile('vtu_purchases.json', Object.fromEntries(purchasesStore));
+    await mirrorToFirestore('vtu_purchases', purchase.id, refundedPurchase);
+    return refundedPurchase;
+  };
+
+  return {
+    resolveProduct,
+    findActivePurchase,
+    createPendingOrderAndPurchase,
+    findPurchase,
+    finalizePaidPurchase,
+    markFailedPurchase,
+    markRefundedPurchase,
+  };
 }

@@ -148,6 +148,15 @@ export const Footer: React.FC<FooterProps> = ({
                   </a>
                 </li>
                 <li>
+                  <a
+                    href="/ambassador"
+                    onClick={(e) => handleLinkClick(e, 'ambassador')}
+                    className={linkClass}
+                  >
+                    Campus Ambassador
+                  </a>
+                </li>
+                <li>
                   <button
                     type="button"
                     onClick={() => setInfoModal('contact')}
@@ -284,6 +293,13 @@ export const Footer: React.FC<FooterProps> = ({
                 className="hover:text-[#0A66C2] transition-colors whitespace-nowrap"
               >
                 VirIntern Store
+              </a>
+              <a
+                href="/ambassador"
+                onClick={(e) => handleLinkClick(e, 'ambassador')}
+                className="hover:text-[#0A66C2] transition-colors whitespace-nowrap"
+              >
+                Ambassadors
               </a>
               <a
                 href="/verify"

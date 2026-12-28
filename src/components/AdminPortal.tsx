@@ -41,10 +41,11 @@ import { AdminDocumentTemplates } from './AdminDocumentTemplates';
 import { VeieAdminPanel } from './VeieAdminPanel';
 import { AdminUsersPanel } from './AdminUsersPanel';
 import { AdminVtuStorePanel } from './AdminVtuStorePanel';
+import { AdminAmbassadorPanel } from './AdminAmbassadorPanel';
 import { UserAvatar } from './UserAvatar';
 import { AnimatedCounter, VIRINTERN_EASE } from './MotionPrimitives';
 
-type AdminSubTab = 'queue' | 'roster' | 'domains' | 'templates' | 'companies' | 'monetization' | 'vtu_store' | 'veie' | 'admins' | 'audit';
+type AdminSubTab = 'queue' | 'roster' | 'domains' | 'templates' | 'companies' | 'monetization' | 'vtu_store' | 'ambassadors' | 'veie' | 'admins' | 'audit';
 
 export const AdminPortal: React.FC = () => {
   const { user, isAdmin, isSuperAdmin, loading, adminRecord } = useAuth();
@@ -494,6 +495,7 @@ export const AdminPortal: React.FC = () => {
               ],
               ['monetization', 'Pricing & Monetization'],
               ['vtu_store', 'VTU Store Management'],
+              ['ambassadors', 'Student Ambassadors'],
               ['veie', 'VEIE Integrity'],
               ...(isSuperAdmin ? ([['admins', 'Admins']] as [AdminSubTab, string][]) : []),
               ['audit', `Audit Logs (${auditLogs.length})`],
@@ -1707,6 +1709,9 @@ export const AdminPortal: React.FC = () => {
 
       {/* TAB 5b: VTU EXAM PREPARATION STORE MANAGEMENT */}
       {subTab === 'vtu_store' && <AdminVtuStorePanel />}
+
+      {/* TAB 5c: STUDENT AMBASSADORS MANAGEMENT */}
+      {subTab === 'ambassadors' && <AdminAmbassadorPanel />}
 
       {/* TAB 6: VEIE CRYPTOGRAPHIC EVIDENCE & BENCHMARKS */}
       {subTab === 'veie' && <VeieAdminPanel />}

@@ -1390,4 +1390,293 @@ export interface VtuCatalogPayload {
   products: VtuProduct[];
 }
 
+// =========================================================================
+// VIRINTERN STUDENT AMBASSADOR PROGRAM TYPES
+// =========================================================================
+export type AmbassadorApplicationStatus = 'pending' | 'approved' | 'rejected';
+export type AmbassadorStatus = 'active' | 'suspended';
+export type AmbassadorAchievementLevel = 'starter' | 'bronze' | 'silver' | 'gold' | 'platinum';
+export type AmbassadorReferralStatus = 'pending_verification' | 'verified' | 'converted' | 'flagged_fraud';
+
+export interface AmbassadorBadge {
+  id: string;
+  label: string;
+  description: string;
+  earnedAt?: string;
+}
+
+export interface AmbassadorApplication {
+  id: string;
+  applicantUid?: string;
+  fullName: string;
+  email: string;
+  phone: string;
+  college: string;
+  university: string;
+  department: string;
+  yearSemester: string;
+  linkedinUrl: string;
+  motivation: string;
+  status: AmbassadorApplicationStatus;
+  assignedAmbassadorId?: string;
+  assignedReferralCode?: string;
+  adminNote?: string;
+  reviewedBy?: string;
+  reviewedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AmbassadorWalletSummary {
+  totalLifetimeEarnings: number;
+  pendingCommission: number;
+  availableBalance: number;
+  totalWithdrawn: number;
+  cashPrizesEarned: number;
+  commissionEarnings: number;
+  hasActiveWithdrawalRequest: boolean;
+}
+
+export type AmbassadorCommissionStatus = 'pending' | 'available' | 'reversed';
+
+export interface AmbassadorCommissionRecord {
+  id: string;
+  ambassadorDocId: string;
+  ambassadorId: string;
+  ambassadorUid?: string;
+  referralId?: string;
+  referralCode: string;
+  referredUserId: string;
+  referredEmailMasked: string;
+  purchaseId: string;
+  purchaseSource: 'store' | 'vtu';
+  purchaseAmountInr: number;
+  commissionPercent: number;
+  commissionAmountInr: number;
+  status: AmbassadorCommissionStatus;
+  monthKey: string;
+  razorpayOrderId?: string;
+  razorpayPaymentId?: string;
+  releaseAt?: string;
+  reversalReason?: string;
+  reversedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type AmbassadorWithdrawalStatus = 'pending' | 'approved' | 'paid' | 'rejected';
+export type AmbassadorPayoutMethod = 'upi' | 'bank_transfer';
+
+export interface AmbassadorWithdrawalRecord {
+  id: string;
+  ambassadorDocId: string;
+  ambassadorId: string;
+  ambassadorUid?: string;
+  ambassadorName: string;
+  ambassadorEmail: string;
+  amountInr: number;
+  payoutMethod: AmbassadorPayoutMethod;
+  payoutDetailsMasked: string;
+  upiId?: string;
+  bankAccountHolder?: string;
+  bankAccountNumber?: string;
+  bankIfsc?: string;
+  bankName?: string;
+  status: AmbassadorWithdrawalStatus;
+  transactionReference?: string;
+  adminNote?: string;
+  reviewedBy?: string;
+  reviewedAt?: string;
+  paidAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type AmbassadorLedgerEntryType =
+  | 'commission_earned'
+  | 'commission_pending'
+  | 'commission_released'
+  | 'commission_reversed'
+  | 'prize_awarded'
+  | 'withdrawal_paid'
+  | 'withdrawal_rejected'
+  | 'adjustment';
+
+export interface AmbassadorLedgerEntry {
+  id: string;
+  ambassadorDocId: string;
+  ambassadorId: string;
+  ambassadorUid?: string;
+  type: AmbassadorLedgerEntryType;
+  amountInr: number;
+  balanceAfterInr: number;
+  referenceId?: string;
+  description: string;
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface AmbassadorCompetition {
+  id: string;
+  title: string;
+  monthKey: string;
+  targetRevenueInr: number;
+  targetSalesCount: number;
+  prizePoolInr: number;
+  eligibilityNote: string;
+  status: 'draft' | 'active' | 'completed';
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type AmbassadorRewardType =
+  | 'cash_prize'
+  | 'free_ebook'
+  | 'digital_reward'
+  | 'certificate_bonus';
+
+export interface AmbassadorRewardAward {
+  id: string;
+  ambassadorDocId: string;
+  ambassadorId: string;
+  ambassadorUid?: string;
+  ambassadorName: string;
+  competitionId?: string;
+  type: AmbassadorRewardType;
+  title: string;
+  description: string;
+  amountInr: number;
+  resourceUrl?: string;
+  awardedBy: string;
+  awardedAt: string;
+}
+
+export interface AmbassadorMonthlySaleRow {
+  monthKey: string;
+  ambassadorDocId: string;
+  ambassadorId: string;
+  ambassadorName: string;
+  college: string;
+  salesCount: number;
+  revenueInr: number;
+  commissionInr: number;
+}
+
+export interface AmbassadorRecord {
+  id: string;
+  ambassadorId: string;
+  userId?: string;
+  applicationId?: string;
+  name: string;
+  email: string;
+  phone: string;
+  college: string;
+  university: string;
+  department: string;
+  yearSemester: string;
+  linkedinUrl: string;
+  referralCode: string;
+  status: AmbassadorStatus;
+  totalReferrals: number;
+  verifiedRegistrations: number;
+  successfulPaidConversions: number;
+  totalConversionRevenue: number;
+  /** Purchase-based commissions + cash prizes (zero registration rewards) */
+  rewardsEarned: number;
+  wallet?: AmbassadorWalletSummary;
+  achievementLevel: AmbassadorAchievementLevel;
+  badges: AmbassadorBadge[];
+  certificateId?: string;
+  certificateIssuedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AmbassadorReferralRecord {
+  id: string;
+  ambassadorId: string;
+  ambassadorDocId: string;
+  ambassadorUid?: string;
+  referralCode: string;
+  referredUserId: string;
+  referredEmailMasked?: string;
+  referredEmail?: string;
+  status: AmbassadorReferralStatus;
+  purchaseId?: string;
+  purchaseSource?: 'store' | 'vtu';
+  conversionAmount?: number;
+  rewardAmount?: number;
+  razorpayOrderId?: string;
+  razorpayPaymentId?: string;
+  fraudReason?: string;
+  verifiedAt?: string;
+  convertedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AmbassadorLeaderboardEntry {
+  rank: number;
+  ambassadorId: string;
+  name: string;
+  college: string;
+  verifiedRegistrations: number;
+  successfulPaidConversions: number;
+  totalConversionRevenue: number;
+  achievementLevel: AmbassadorAchievementLevel;
+  badgesCount: number;
+}
+
+export interface AmbassadorCertificate {
+  id: string;
+  certificateId: string;
+  ambassadorId: string;
+  ambassadorDocId: string;
+  userId?: string;
+  name: string;
+  college: string;
+  university: string;
+  achievementLevel: AmbassadorAchievementLevel;
+  verifiedRegistrations: number;
+  status: 'active' | 'revoked';
+  revokedReason?: string;
+  issuedBy: string;
+  issuedAt: string;
+  updatedAt: string;
+}
+
+export interface AmbassadorProgramSettings {
+  id: string;
+  programOpen: boolean;
+  leaderboardPublic: boolean;
+  minVerifiedBronze: number;
+  minVerifiedSilver: number;
+  minVerifiedGold: number;
+  minVerifiedPlatinum: number;
+  /** Purchase-based commission percentage (default 10%) */
+  commissionPercent: number;
+  /** Minimum withdrawal threshold in INR (default 500) */
+  minWithdrawalInr: number;
+  /** Days to keep verified purchase commission pending before releasing to available (default 0) */
+  commissionHoldDays: number;
+  certificateThreshold: number;
+  updatedAt: string;
+}
+
+export interface AmbassadorDashboardPayload {
+  application: AmbassadorApplication | null;
+  ambassador: AmbassadorRecord | null;
+  referrals: AmbassadorReferralRecord[];
+  commissions: AmbassadorCommissionRecord[];
+  wallet: AmbassadorWalletSummary | null;
+  withdrawals: AmbassadorWithdrawalRecord[];
+  ledger: AmbassadorLedgerEntry[];
+  rewards: AmbassadorRewardAward[];
+  competitions: AmbassadorCompetition[];
+  leaderboardRank: number | null;
+  totalActiveAmbassadors: number;
+  certificate: AmbassadorCertificate | null;
+  settings: AmbassadorProgramSettings;
+}
+
 
