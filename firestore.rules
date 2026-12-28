@@ -1212,7 +1212,8 @@ service cloud.firestore {
     }
 
     match /settings/{settingId} {
-      allow get, list: if isAuthenticated();
+      allow get: if settingId == 'global' || isAuthenticated();
+      allow list: if isAuthenticated();
       allow create, update, delete: if isAdmin() && isValidId(settingId);
     }
 

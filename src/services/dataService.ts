@@ -132,7 +132,10 @@ export const DEFAULT_SETTINGS: SystemSettings = {
     Advanced: 5
   },
   passingScore: 70,
-  crossStudentBalancing: true
+  crossStudentBalancing: true,
+  msmeEnabled: true,
+  msmeRegistrationNumber: 'UDYAM-KR-02-0138268',
+  msmeEnterpriseType: 'Micro'
 };
 import { db, auth, checkFirestoreServiceAvailability, canQueryFirestoreWithAuth } from '../firebase/firebase';
 import { ADMIN_UID, ADMIN_UIDS, firebaseConfig, firestoreDatabaseId, isAuthorizedAdmin, isBootstrapAdminEmail } from '../firebase/config';
@@ -4164,42 +4167,45 @@ class DataService {
 
   // SYSTEM SETTINGS
   public async getSettings(): Promise<SystemSettings> {
-    const local = this.getLocal<SystemSettings>('system_settings', DEFAULT_SETTINGS);
+    const local = {
+      ...DEFAULT_SETTINGS,
+      ...this.getLocal<Partial<SystemSettings>>('system_settings', DEFAULT_SETTINGS),
+    };
     try {
-      if (await canQueryFirestoreWithAuth()) {
-        const snap = await getDoc(doc(db, 'settings', 'global'));
-        if (snap.exists()) {
-          const data = snap.data() as SystemSettings;
-          this.setLocal('system_settings', data);
-          return data;
-        }
+      const snap = await getDoc(doc(db, 'settings', 'global'));
+      if (snap.exists()) {
+        const data = { ...DEFAULT_SETTINGS, ...(snap.data() as Partial<SystemSettings>) };
+        this.setLocal('system_settings', data);
+        return data;
       }
     } catch {}
     return local;
   }
 
   public async saveSettings(settings: SystemSettings): Promise<void> {
-    this.setLocal('system_settings', settings);
-    this.emit('system_settings', settings);
-    try {
-      await setDoc(doc(db, 'settings', 'global'), cleanFirestoreData(settings));
-    } catch {}
+    const merged: SystemSettings = { ...DEFAULT_SETTINGS, ...settings };
+    this.setLocal('system_settings', merged);
+    this.emit('system_settings', merged);
+    await setDoc(doc(db, 'settings', 'global'), cleanFirestoreData(merged));
   }
 
   public subscribeSettings(callback: (settings: SystemSettings) => void): () => void {
     let disposed = false;
     const unsubEvent = this.on('system_settings', (val) => {
-      if (!disposed) callback(val);
+      if (!disposed) callback({ ...DEFAULT_SETTINGS, ...val });
     });
     this.getSettings().then((val) => {
-      if (!disposed) callback(val);
+      if (!disposed) callback({ ...DEFAULT_SETTINGS, ...val });
     });
     const unsubFirestore = this.subscribeSharedFirestore(
       'settings_global',
       () => doc(db, 'settings', 'global'),
       (snap) => {
         if (!disposed && snap.exists()) {
-          const remote = snap.data() as SystemSettings;
+          const remote: SystemSettings = {
+            ...DEFAULT_SETTINGS,
+            ...(snap.data() as Partial<SystemSettings>),
+          };
           this.setLocal('system_settings', remote);
           callback(remote);
         }

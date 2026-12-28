@@ -323,6 +323,9 @@ export interface SystemSettings {
   };
   passingScore: number;
   crossStudentBalancing: boolean;
+  msmeEnabled?: boolean;
+  msmeRegistrationNumber?: string;
+  msmeEnterpriseType?: string;
 }
 
 export interface AuditLog {

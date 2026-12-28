@@ -1,17 +1,22 @@
 import React, { useEffect, useState } from 'react';
 import {
   ArrowRight,
+  BadgeCheck,
   Check,
   Copy,
+  ExternalLink,
   Mail,
   ShieldCheck,
   X,
 } from 'lucide-react';
 import type { ActiveTab } from './Navbar';
 import { VirInternLogo } from './VirInternLogo';
+import { DEFAULT_SETTINGS, dataService } from '../services/dataService';
+import type { SystemSettings } from '../types';
 
 export const VIRINTERN_SUPPORT_EMAIL = 'VirIntern.in@gmail.com';
 export const VIRINTERN_WEBSITE_URL = 'https://virintern.in';
+export const VIRINTERN_MSME_VERIFY_URL = 'https://udyamregistration.gov.in/Udyam_Verify.aspx';
 
 interface FooterProps {
   activeTab: ActiveTab;
@@ -26,8 +31,19 @@ export const Footer: React.FC<FooterProps> = ({
 }) => {
   const [infoModal, setInfoModal] = useState<'about' | 'contact' | null>(null);
   const [copiedEmail, setCopiedEmail] = useState(false);
+  const [siteSettings, setSiteSettings] = useState<SystemSettings>(DEFAULT_SETTINGS);
 
   const currentYear = new Date().getFullYear();
+
+  useEffect(() => {
+    const unsub = dataService.subscribeSettings((settings) => {
+      setSiteSettings(settings);
+    });
+    return () => unsub();
+  }, []);
+
+  const msmeRegistrationNumber = String(siteSettings.msmeRegistrationNumber ?? '').trim();
+  const showMsmeBadge = siteSettings.msmeEnabled !== false && msmeRegistrationNumber.length > 0;
 
   useEffect(() => {
     if (!infoModal) return;
@@ -121,6 +137,42 @@ export const Footer: React.FC<FooterProps> = ({
                   https://virintern.in
                 </a>
               </p>
+
+              {showMsmeBadge && (
+                <div className="pt-1">
+                  <div className="inline-flex max-w-full items-center gap-3 rounded-xl bg-white border border-sky-200/90 shadow-xs px-3 py-2.5">
+                    <div className="shrink-0 rounded-lg bg-sky-50/90 border border-sky-100 px-2 py-1.5 flex items-center justify-center">
+                      <img
+                        src="/assets/msme-logo.png"
+                        alt="Official MSME logo — Ministry of Micro, Small and Medium Enterprises"
+                        className="h-9 w-auto object-contain select-none"
+                        loading="lazy"
+                      />
+                    </div>
+                    <div className="min-w-0 space-y-0.5 leading-tight">
+                      <p className="text-[11px] font-bold text-slate-900 flex items-center gap-1">
+                        <BadgeCheck className="w-3.5 h-3.5 text-[#0A66C2] shrink-0" />
+                        <span>MSME Registered Enterprise</span>
+                      </p>
+                      <p className="text-[11px] text-slate-600 flex flex-wrap items-baseline gap-x-1">
+                        <span>Udyam Registration Number:</span>
+                        <span className="font-mono font-semibold text-slate-800 whitespace-nowrap">
+                          {msmeRegistrationNumber}
+                        </span>
+                      </p>
+                      <a
+                        href={VIRINTERN_MSME_VERIFY_URL}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0A66C2] hover:text-blue-800 hover:underline pt-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0A66C2]/40 rounded-sm"
+                      >
+                        <span>Verify Registration</span>
+                        <ExternalLink className="w-3 h-3 shrink-0" />
+                      </a>
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Company */}

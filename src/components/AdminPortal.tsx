@@ -20,6 +20,7 @@ import {
   Ban,
   Trash2,
   Search,
+  Settings,
 } from 'lucide-react';
 import {
   AuditLogRecord,
@@ -28,11 +29,12 @@ import {
   DomainItem,
   JobApplication,
   RecruitmentOpportunity,
+  SystemSettings,
   TaskSubmission,
   UserProfile,
 } from '../types';
 import { useAuth } from '../contexts/AuthContext';
-import { dataService } from '../services/dataService';
+import { DEFAULT_SETTINGS, dataService } from '../services/dataService';
 import { VirInternLogo } from './VirInternLogo';
 import { exportToCsv } from '../utils/adminUtils';
 import { getSafeExternalHref } from '../utils/urlValidation';
@@ -45,7 +47,7 @@ import { AdminAmbassadorPanel } from './AdminAmbassadorPanel';
 import { UserAvatar } from './UserAvatar';
 import { AnimatedCounter, VIRINTERN_EASE } from './MotionPrimitives';
 
-type AdminSubTab = 'queue' | 'roster' | 'domains' | 'templates' | 'companies' | 'monetization' | 'vtu_store' | 'ambassadors' | 'veie' | 'admins' | 'audit';
+type AdminSubTab = 'queue' | 'roster' | 'domains' | 'templates' | 'companies' | 'monetization' | 'vtu_store' | 'ambassadors' | 'veie' | 'admins' | 'settings' | 'audit';
 
 export const AdminPortal: React.FC = () => {
   const { user, isAdmin, isSuperAdmin, loading, adminRecord } = useAuth();
@@ -94,6 +96,11 @@ export const AdminPortal: React.FC = () => {
   const [syncingOpps, setSyncingOpps] = useState(false);
   const [deleteTargetOpp, setDeleteTargetOpp] = useState<RecruitmentOpportunity | null>(null);
   const [deleteReasonInput, setDeleteReasonInput] = useState('');
+
+  // Website settings (MSME registration config)
+  const [websiteSettings, setWebsiteSettings] = useState<SystemSettings>(DEFAULT_SETTINGS);
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [settingsMsg, setSettingsMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   useEffect(() => {
     if (loading || !user || !isAdmin) return;
@@ -159,6 +166,9 @@ export const AdminPortal: React.FC = () => {
     const unsubAudit = dataService.subscribeAuditLogs((list) => {
       if (active) setAuditLogs(list);
     });
+    const unsubSettings = dataService.subscribeSettings((val) => {
+      if (active) setWebsiteSettings(val);
+    });
     const unsubApps = dataService.subscribeApplications(
       (list) => {
         if (active) setApplications(list);
@@ -176,6 +186,7 @@ export const AdminPortal: React.FC = () => {
       unsubComps();
       unsubOpps();
       unsubAudit();
+      unsubSettings();
       unsubApps();
     };
   }, [loading, user?.uid, isAdmin]);
@@ -498,6 +509,7 @@ export const AdminPortal: React.FC = () => {
               ['ambassadors', 'Student Ambassadors'],
               ['veie', 'VEIE Integrity'],
               ...(isSuperAdmin ? ([['admins', 'Admins']] as [AdminSubTab, string][]) : []),
+              ['settings', 'Website Settings'],
               ['audit', `Audit Logs (${auditLogs.length})`],
             ] as [AdminSubTab, string][]
           ).map(([id, label]) => {
@@ -1718,6 +1730,134 @@ export const AdminPortal: React.FC = () => {
 
       {/* TAB 6b: SUPER ADMIN MANAGEMENT */}
       {subTab === 'admins' && <AdminUsersPanel />}
+
+      {/* TAB 6c: WEBSITE SETTINGS */}
+      {subTab === 'settings' && (
+        <div className="bg-white rounded-2xl border border-[#E0DFDC] p-5 sm:p-6 space-y-5 max-w-2xl">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2 font-bold text-[#191919]">
+              <Settings className="w-5 h-5 text-[#0A66C2]" />
+              Website Settings — MSME Registration
+            </div>
+            <p className="text-xs text-slate-500">
+              Configure the MSME / Udyam Registration badge displayed in the VirIntern website footer.
+              Leave the registration number blank or toggle display off to hide the section.
+            </p>
+          </div>
+
+          <form
+            className="space-y-4"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setSavingSettings(true);
+              setSettingsMsg(null);
+              try {
+                await dataService.saveSettings({
+                  ...websiteSettings,
+                  msmeEnabled: websiteSettings.msmeEnabled !== false,
+                  msmeRegistrationNumber: String(websiteSettings.msmeRegistrationNumber ?? '').trim().toUpperCase(),
+                  msmeEnterpriseType: String(websiteSettings.msmeEnterpriseType ?? '').trim(),
+                });
+                setSettingsMsg({ type: 'success', text: 'Website settings saved successfully.' });
+              } catch (err: any) {
+                setSettingsMsg({
+                  type: 'error',
+                  text: err?.message || 'Unable to save website settings. Confirm admin permissions in Firestore rules.',
+                });
+              } finally {
+                setSavingSettings(false);
+              }
+            }}
+          >
+            <label className="flex items-center gap-2.5 text-sm font-medium text-slate-800 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={websiteSettings.msmeEnabled !== false}
+                onChange={(e) =>
+                  setWebsiteSettings((prev) => ({ ...prev, msmeEnabled: e.target.checked }))
+                }
+                className="rounded border-slate-300 text-[#0A66C2] focus:ring-[#0A66C2]"
+              />
+              <span>Show MSME Registration badge in website footer</span>
+            </label>
+
+            <div className="space-y-1.5">
+              <label
+                htmlFor="msme-udyam-number"
+                className="block text-xs font-semibold text-slate-700"
+              >
+                Udyam Registration Number
+              </label>
+              <input
+                id="msme-udyam-number"
+                type="text"
+                value={websiteSettings.msmeRegistrationNumber ?? ''}
+                onChange={(e) =>
+                  setWebsiteSettings((prev) => ({
+                    ...prev,
+                    msmeRegistrationNumber: e.target.value,
+                  }))
+                }
+                placeholder="Enter official Udyam Registration Number"
+                className="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-sm font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0A66C2]/30 focus:border-[#0A66C2]"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label
+                htmlFor="msme-enterprise-type"
+                className="block text-xs font-semibold text-slate-700"
+              >
+                Enterprise Type (optional)
+              </label>
+              <input
+                id="msme-enterprise-type"
+                type="text"
+                value={websiteSettings.msmeEnterpriseType ?? ''}
+                onChange={(e) =>
+                  setWebsiteSettings((prev) => ({
+                    ...prev,
+                    msmeEnterpriseType: e.target.value,
+                  }))
+                }
+                placeholder="e.g. Micro, Small, or Medium"
+                className="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0A66C2]/30 focus:border-[#0A66C2]"
+              />
+            </div>
+
+            {settingsMsg && (
+              <div
+                className={`rounded-xl px-3.5 py-2.5 text-xs font-medium border ${
+                  settingsMsg.type === 'success'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    : 'bg-rose-50 border-rose-200 text-rose-800'
+                }`}
+              >
+                {settingsMsg.text}
+              </div>
+            )}
+
+            <div className="flex items-center gap-3 pt-1">
+              <button
+                type="submit"
+                disabled={savingSettings}
+                className="px-4 py-2 rounded-xl bg-[#0A66C2] hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-semibold transition-colors cursor-pointer"
+              >
+                {savingSettings ? 'Saving...' : 'Save Website Settings'}
+              </button>
+              <a
+                href="https://udyamregistration.gov.in/Udyam_Verify.aspx"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 text-xs font-semibold text-[#0A66C2] hover:underline"
+              >
+                <span>Open Udyam Verification Portal</span>
+                <ExternalLink className="w-3.5 h-3.5" />
+              </a>
+            </div>
+          </form>
+        </div>
+      )}
 
       {/* TAB 7: AUDIT LOGS */}
       {subTab === 'audit' && (

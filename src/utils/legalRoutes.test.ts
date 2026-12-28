@@ -93,6 +93,24 @@ describe('Legal routes, SEO metadata, and Footer invariants', () => {
     assert.ok(footerCode.includes('https://virintern.in'));
     assert.ok(!/virintern\.vercel\.app/i.test(footerCode + legalCode));
     assert.ok(legalCode.includes('VirIntern.in'));
+    assert.ok(footerCode.includes('MSME Registered Enterprise'));
+    assert.ok(footerCode.includes('Udyam Registration Number:'));
+    assert.ok(footerCode.includes('Verify Registration'));
+    assert.ok(footerCode.includes('https://udyamregistration.gov.in/Udyam_Verify.aspx'));
+    assert.ok(footerCode.includes('/assets/msme-logo.png'));
+    assert.ok(!footerCode.includes('INSERT ACTUAL NUMBER'));
+    assert.ok(fs.existsSync(path.join(repoRoot, 'public', 'assets', 'msme-logo.png')));
+
+    const rulesCode = fs.readFileSync(path.join(repoRoot, 'firestore.rules'), 'utf8');
+    assert.ok(rulesCode.includes("allow get: if settingId == 'global' || isAuthenticated();"));
+    let depth = 0;
+    for (const ch of rulesCode) {
+      if (ch === '{') depth++;
+      if (ch === '}') depth--;
+      assert.ok(depth >= 0, 'Unmatched closing brace in firestore.rules');
+    }
+    assert.equal(depth, 0, 'Unbalanced braces in firestore.rules');
+
     assert.ok(!/rzp_(?:test|live)_/i.test(footerCode + legalCode));
     assert.ok(!/AIzaSy/i.test(footerCode + legalCode));
   });
