@@ -1,0 +1,14 @@
+User-agent: *
+Allow: /
+Disallow: /api/
+Disallow: /admin
+Disallow: /dashboard
+Disallow: /student
+Disallow: /company
+Disallow: /career
+Disallow: /opportunities
+Disallow: /profile
+Disallow: /store/purchases
+Disallow: /store/retrieve
+
+Sitemap: https://virintern.in/sitemap.xml

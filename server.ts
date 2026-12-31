@@ -8768,6 +8768,46 @@ app.use('/api', (err: any, _req: express.Request, res: express.Response, next: e
 // Recalculate leaderboard cleanly on startup from verified real evaluations
 recalculateLeaderboard();
 
+// Serve SEO crawl files directly with strict Content-Type headers (never fall back to SPA index.html)
+const readPublicSeoFile = (filename: 'sitemap.xml' | 'robots.txt'): string | null => {
+  const candidates = [
+    path.resolve(process.cwd(), 'dist', filename),
+    path.resolve(process.cwd(), 'public', filename),
+  ];
+  for (const filePath of candidates) {
+    if (fs.existsSync(filePath)) {
+      return fs.readFileSync(filePath, 'utf8');
+    }
+  }
+  return null;
+};
+
+app.get('/sitemap.xml', (_req, res) => {
+  const xml = readPublicSeoFile('sitemap.xml');
+  if (!xml) {
+    res.status(404).type('text/plain; charset=utf-8').send('Sitemap not found');
+    return;
+  }
+  res
+    .status(200)
+    .setHeader('Content-Type', 'application/xml; charset=utf-8')
+    .setHeader('Cache-Control', 'public, max-age=3600')
+    .send(xml);
+});
+
+app.get('/robots.txt', (_req, res) => {
+  const txt = readPublicSeoFile('robots.txt');
+  if (!txt) {
+    res.status(404).type('text/plain; charset=utf-8').send('robots.txt not found');
+    return;
+  }
+  res
+    .status(200)
+    .setHeader('Content-Type', 'text/plain; charset=utf-8')
+    .setHeader('Cache-Control', 'public, max-age=3600')
+    .send(txt);
+});
+
 // Mount Vite or serve static assets in production
 function startServer() {
   if (!isProduction && !isServerlessRuntime) {

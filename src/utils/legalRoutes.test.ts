@@ -115,3 +115,92 @@ describe('Legal routes, SEO metadata, and Footer invariants', () => {
     assert.ok(!/AIzaSy/i.test(footerCode + legalCode));
   });
 });
+
+describe('SEO sitemap.xml, robots.txt, and Vercel routing invariants', () => {
+  it('provides a valid public/sitemap.xml with only canonical indexable https://virintern.in URLs', () => {
+    const sitemapPath = path.join(repoRoot, 'public', 'sitemap.xml');
+    assert.ok(fs.existsSync(sitemapPath), 'public/sitemap.xml must exist');
+    const xml = fs.readFileSync(sitemapPath, 'utf8');
+
+    assert.ok(xml.startsWith('<?xml version="1.0" encoding="UTF-8"?>'));
+    assert.ok(xml.includes('<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'));
+    assert.ok(xml.trim().endsWith('</urlset>'));
+
+    const locs = [...xml.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => m[1]);
+    assert.ok(locs.length >= 9);
+    assert.equal(new Set(locs).size, locs.length, 'sitemap URLs must be unique');
+
+    for (const loc of locs) {
+      assert.ok(loc.startsWith('https://virintern.in/'), `Unexpected domain in ${loc}`);
+      assert.doesNotMatch(
+        loc,
+        /\/(?:admin|dashboard|student|company|career|opportunities|profile|api|store\/purchases|store\/retrieve)(?:\/|$)/i,
+        `Private route must not appear in sitemap: ${loc}`
+      );
+    }
+
+    for (const required of [
+      'https://virintern.in/',
+      'https://virintern.in/domains',
+      'https://virintern.in/store',
+      'https://virintern.in/ambassador',
+      'https://virintern.in/leaderboard',
+      'https://virintern.in/verify',
+      'https://virintern.in/privacy-policy',
+      'https://virintern.in/terms-and-conditions',
+      'https://virintern.in/refund-policy',
+    ]) {
+      assert.ok(locs.includes(required), `Missing required route ${required}`);
+    }
+
+    const lastmods = [...xml.matchAll(/<lastmod>([^<]+)<\/lastmod>/g)].map((m) => m[1]);
+    for (const d of lastmods) {
+      assert.match(d, /^\d{4}-\d{2}-\d{2}$/, `Invalid lastmod date format: ${d}`);
+    }
+  });
+
+  it('provides public/robots.txt referencing https://virintern.in/sitemap.xml', () => {
+    const robotsPath = path.join(repoRoot, 'public', 'robots.txt');
+    assert.ok(fs.existsSync(robotsPath), 'public/robots.txt must exist');
+    const robots = fs.readFileSync(robotsPath, 'utf8');
+    assert.ok(robots.includes('Sitemap: https://virintern.in/sitemap.xml'));
+    assert.ok(robots.includes('Disallow: /admin'));
+    assert.ok(robots.includes('Disallow: /api/'));
+  });
+
+  it('configures vercel.json to serve sitemap.xml and robots.txt without SPA rewrite to index.html', () => {
+    const vercelConfig = JSON.parse(fs.readFileSync(path.join(repoRoot, 'vercel.json'), 'utf8'));
+    const spaRewrite = (vercelConfig.rewrites || []).find(
+      (r: { destination?: string }) => r.destination === '/index.html'
+    );
+    assert.ok(spaRewrite, 'SPA rewrite must exist');
+    const regex = new RegExp(`^${spaRewrite.source}$`);
+    assert.equal(regex.test('/sitemap.xml'), false, 'SPA rewrite must not capture /sitemap.xml');
+    assert.equal(regex.test('/robots.txt'), false, 'SPA rewrite must not capture /robots.txt');
+    assert.equal(regex.test('/api/health'), false, 'SPA rewrite must not capture /api/*');
+    assert.equal(regex.test('/domains'), true, 'SPA rewrite must still capture app routes');
+    assert.equal(regex.test('/store/product/test-kit'), true, 'SPA rewrite must still capture store product routes');
+
+    const sitemapHeader = (vercelConfig.headers || []).find(
+      (h: { source?: string }) => h.source === '/sitemap.xml'
+    );
+    assert.ok(
+      sitemapHeader?.headers?.some(
+        (kv: { key: string; value: string }) =>
+          kv.key.toLowerCase() === 'content-type' && kv.value.includes('application/xml')
+      ),
+      'vercel.json must set application/xml Content-Type for /sitemap.xml'
+    );
+
+    const robotsHeader = (vercelConfig.headers || []).find(
+      (h: { source?: string }) => h.source === '/robots.txt'
+    );
+    assert.ok(
+      robotsHeader?.headers?.some(
+        (kv: { key: string; value: string }) =>
+          kv.key.toLowerCase() === 'content-type' && kv.value.includes('text/plain')
+      ),
+      'vercel.json must set text/plain Content-Type for /robots.txt'
+    );
+  });
+});
