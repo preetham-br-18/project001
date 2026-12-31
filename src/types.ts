@@ -53,16 +53,22 @@ export interface DomainItem {
   createdAt: string;
 }
 
-export type TaskDifficulty = 'Beginner' | 'Intermediate' | 'Advanced' | 'Easy' | 'Hard';
-export type DifficultyLevel = 'Easy' | 'Intermediate' | 'Hard' | 'Advanced';
+export type TaskDifficulty = 'Beginner' | 'Intermediate' | 'Advanced' | 'Easy' | 'Hard' | 'Expert';
+export type DifficultyLevel = 'Easy' | 'Intermediate' | 'Hard' | 'Advanced' | 'Expert';
 export type ProgressionLevel = 'Level 1 - Easy' | 'Level 2 - Intermediate' | 'Level 3 - Hard' | 'Level 4 - Capstone';
 export type AllowedSubmissionType = 'text' | 'github' | 'project_url' | 'pdf' | 'image' | 'file';
 
 export interface RubricCriterion {
+  criterionId?: string;
   criterion: string;
   maxMarks: number;
   awardedMarks?: number;
   feedback?: string;
+  description?: string;
+  expectedEvidence?: string;
+  scoringGuidelines?: string;
+  evidenceStatus?: 'verified' | 'partial' | 'missing' | 'unable_to_verify';
+  requiresManualReview?: boolean;
 }
 
 export interface ProjectTask {

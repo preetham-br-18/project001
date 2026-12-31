@@ -75,6 +75,7 @@ import {
   savePendingRazorpayVerification,
 } from '../utils/razorpayClient';
 import { UserAvatar } from './UserAvatar';
+import { RubricEvaluationBreakdown } from './RubricEvaluationBreakdown';
 import { VirInternLogo } from './VirInternLogo';
 import { AnimatedCounter, VIRINTERN_EASE } from './MotionPrimitives';
 import { LazyBoundary, lazyWithRetry } from './ResilientLazy';
@@ -2144,6 +2145,15 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                                 </p>
                               )}
                             </div>
+                          )}
+
+                          {activeSub && (
+                            <RubricEvaluationBreakdown
+                              submissionId={activeSub.submissionId || activeSub.id}
+                              fallbackCriteria={activeSub.rubricEvaluations}
+                              fallbackFeedback={activeSub.rubricFeedback}
+                              fallbackScore={activeSub.rubricScore}
+                            />
                           )}
                         </div>
 

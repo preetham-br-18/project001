@@ -1884,5 +1884,67 @@ service cloud.firestore {
       );
       allow create, update, delete: if isAdmin() && isValidId(rewardId);
     }
+
+    // =========================================================================
+    // Multi-Provider AI Evaluation Infrastructure (additive, zero secrets)
+    // All AI provider secrets live strictly in server env / Secret Manager.
+    // Client SDK writes are denied except explicit authenticated admin actions.
+    // =========================================================================
+    match /ai_system_settings/{settingId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if isAdmin() && isValidId(settingId);
+    }
+
+    match /ai_provider_configs/{providerId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if isAdmin() && isValidId(providerId);
+    }
+
+    match /ai_provider_health/{providerId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false; // Server/Functions backend only
+    }
+
+    match /ai_quota_counters/{counterId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false; // Server/Functions backend only
+    }
+
+    match /ai_evaluation_jobs/{jobId} {
+      allow get: if isAuthenticated() && isValidId(jobId) && (
+        isAdmin() || (resource != null && resource.data.userId == request.auth.uid)
+      );
+      allow list: if isAdmin();
+      allow create, update, delete: if false; // Server/Functions queue worker only
+    }
+
+    match /ai_evaluation_results/{evaluationId} {
+      allow get: if isAuthenticated() && isValidId(evaluationId) && (
+        isAdmin() || (resource != null && resource.data.userId == request.auth.uid)
+      );
+      allow list: if isAdmin();
+      allow create, update, delete: if false; // Server/Functions backend only
+    }
+
+    match /ai_evaluation_audit/{eventId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false; // Immutable append-only backend audit trail
+    }
+
+    match /ai_provider_errors/{errorId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false; // Server/Functions sanitized error logs only
+    }
+
+    match /ai_rubrics/{rubricId} {
+      allow get, list: if isAuthenticated();
+      allow create, update, delete: if isAdmin() && isValidId(rubricId);
+    }
+
+    match /ai_evaluation_revisions/{revisionId} {
+      allow get: if isAuthenticated() && isValidId(revisionId) && isAdmin();
+      allow list: if isAdmin();
+      allow create, update, delete: if false; // Immutable append-only backend audit history
+    }
   }
 }

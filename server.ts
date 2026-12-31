@@ -29,6 +29,10 @@ import {
   registerAmbassadorRoutes,
   type AmbassadorPaymentHooks,
 } from './src/server/ambassadorRoutes.ts';
+import {
+  registerAiEvaluationRoutes,
+  type AiEvalHooks,
+} from './src/server/ai/routes.ts';
 import { isVtuProductVisibleToStudents } from './src/utils/vtuStoreUtils.ts';
 import {
   buildServerTaskSchedule,
@@ -2900,6 +2904,51 @@ app.post('/api/evaluations/submit-and-evaluate', requireAuth, async (req, res) =
     broadcastEvent('submission_created', subItem);
     broadcastEvent('submission_updated', subItem);
     broadcastEvent('internship_updated', existingInt);
+
+    // Non-blocking idempotent enqueue for Multi-Provider AI advisory evaluation
+    // (Never alters manual admin 'submitted' status or fails student submission.)
+    if (aiEvalHooks) {
+      try {
+        await aiEvalHooks.enqueueSubmission({
+          task: {
+            taskId,
+            taskNumber,
+            title: projectTitle,
+            objective: typeof task.objective === 'string' ? task.objective : undefined,
+            description: typeof task.description === 'string' ? task.description : undefined,
+            domainId,
+            domainName,
+            difficulty: String(task.difficulty || submission.level || 'Intermediate'),
+            passingScore: Number(task.passingScore || 70),
+            requirements: Array.isArray(task.requirements)
+              ? task.requirements.map((r: unknown) => String(r))
+              : [],
+            evaluationRubric: task.evaluationRubric,
+            submissionMode: task.submissionMode,
+          },
+          submission: {
+            submissionId,
+            userId,
+            userName,
+            userEmail,
+            attemptNumber: Number(subItem.attemptNumber || 1),
+            content: String(subItem.content || ''),
+            githubUrl: String(subItem.githubUrl || ''),
+            projectUrl: String(subItem.projectUrl || ''),
+            driveUrl: String(submission.driveURL || submission.driveUrl || ''),
+            fileUrls: Array.isArray(subItem.fileUrls) ? subItem.fileUrls : [],
+            notes: String(submission.notes || ''),
+            codeSnippet: typeof submission.codeSnippet === 'string' ? submission.codeSnippet : undefined,
+            offerLetterFileName: String(subItem.offerLetterFileName || ''),
+            youtubeProofText: String(subItem.youtubeProofText || ''),
+            socialProofUrl: String(subItem.socialProofUrl || ''),
+            submittedAt: String(subItem.submittedAt || new Date().toISOString()),
+          },
+        });
+      } catch (enqueueErr) {
+        console.warn('[ai-eval] Non-blocking enqueue skipped:', enqueueErr);
+      }
+    }
 
     return res.json({
       success: true,
@@ -7226,6 +7275,7 @@ app.get('/api/purchases', async (req, res) => {
 
 let vtuPaymentHooks: VtuPaymentHooks | null = null;
 let ambassadorPaymentHooks: AmbassadorPaymentHooks | null = null;
+let aiEvalHooks: AiEvalHooks | null = null;
 
 // =========================================================================
 // RAZORPAY STANDARD CHECKOUT ENDPOINTS
@@ -8742,6 +8792,43 @@ ambassadorPaymentHooks = registerAmbassadorRoutes(app, {
   lookupRateLimiter,
   paymentRateLimiter,
   firestoreAdapter: defaultVeieFirestoreAdapter,
+});
+
+// Multi-Provider Free-First AI Evaluation Infrastructure API
+aiEvalHooks = registerAiEvaluationRoutes(app, {
+  requireAuth,
+  requireAdmin,
+  onAdminRevisionPublished: (result, reason, adminEmail) => {
+    const sub = submissionsStore.get(result.submissionId);
+    if (!sub) return;
+    const normalized100 =
+      result.maxTotalMarks > 0
+        ? Math.round((result.totalScore / result.maxTotalMarks) * 100)
+        : result.totalScore;
+    sub.status = result.status === 'passed' ? 'approved' : 'revision_required';
+    sub.rubricScore = normalized100;
+    sub.adminFeedback = reason || result.detailedFeedback;
+    const subRecord = sub as Record<string, any>;
+    subRecord.rubricFeedback = result.detailedFeedback;
+    subRecord.rubricEvaluations = result.criterionScores.map((c) => ({
+      criterionId: c.criterionId,
+      criterion: c.name,
+      maxMarks: c.maxMarks,
+      awardedMarks: c.awardedMarks,
+      feedback: c.explanation,
+      description: c.description,
+      expectedEvidence: c.expectedEvidence,
+      scoringGuidelines: c.scoringGuidelines,
+      evidenceStatus: c.evidenceStatus,
+      requiresManualReview: c.requiresManualReview,
+    }));
+    sub.isManuallyVerified = true;
+    sub.reviewedBy = adminEmail;
+    sub.reviewedAt = result.lastRevisedAt || new Date().toISOString();
+    submissionsStore.set(sub.submissionId, sub);
+    saveJsonFile('submissions.json', Object.fromEntries(submissionsStore));
+    recalculateLeaderboard();
+  },
 });
 
 // Healthcheck endpoint for fast startup probes

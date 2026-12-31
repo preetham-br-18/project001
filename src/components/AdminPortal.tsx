@@ -44,10 +44,12 @@ import { VeieAdminPanel } from './VeieAdminPanel';
 import { AdminUsersPanel } from './AdminUsersPanel';
 import { AdminVtuStorePanel } from './AdminVtuStorePanel';
 import { AdminAmbassadorPanel } from './AdminAmbassadorPanel';
+import { AdminAiControlCenter } from './AdminAiControlCenter';
+import { AdminRubricManager } from './AdminRubricManager';
 import { UserAvatar } from './UserAvatar';
 import { AnimatedCounter, VIRINTERN_EASE } from './MotionPrimitives';
 
-type AdminSubTab = 'queue' | 'roster' | 'domains' | 'templates' | 'companies' | 'monetization' | 'vtu_store' | 'ambassadors' | 'veie' | 'admins' | 'settings' | 'audit';
+type AdminSubTab = 'queue' | 'roster' | 'domains' | 'templates' | 'companies' | 'monetization' | 'vtu_store' | 'ambassadors' | 'veie' | 'ai_control' | 'rubrics' | 'admins' | 'settings' | 'audit';
 
 export const AdminPortal: React.FC = () => {
   const { user, isAdmin, isSuperAdmin, loading, adminRecord } = useAuth();
@@ -508,6 +510,8 @@ export const AdminPortal: React.FC = () => {
               ['vtu_store', 'VTU Store Management'],
               ['ambassadors', 'Student Ambassadors'],
               ['veie', 'VEIE Integrity'],
+              ['ai_control', 'AI Control Center'],
+              ['rubrics', 'Rubrics & Marking'],
               ...(isSuperAdmin ? ([['admins', 'Admins']] as [AdminSubTab, string][]) : []),
               ['settings', 'Website Settings'],
               ['audit', `Audit Logs (${auditLogs.length})`],
@@ -1727,6 +1731,12 @@ export const AdminPortal: React.FC = () => {
 
       {/* TAB 6: VEIE CRYPTOGRAPHIC EVIDENCE & BENCHMARKS */}
       {subTab === 'veie' && <VeieAdminPanel />}
+
+      {/* TAB 6a: MULTI-PROVIDER AI EVALUATION CONTROL CENTER */}
+      {subTab === 'ai_control' && <AdminAiControlCenter />}
+
+      {/* TAB 6a2: CONFIGURABLE RUBRIC MARKING ENGINE */}
+      {subTab === 'rubrics' && <AdminRubricManager />}
 
       {/* TAB 6b: SUPER ADMIN MANAGEMENT */}
       {subTab === 'admins' && <AdminUsersPanel />}
