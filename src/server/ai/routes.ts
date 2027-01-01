@@ -9,6 +9,8 @@ import type {
   AiProviderId,
   ConfigurableRubric,
   CriterionScoreResult,
+  FirestoreHealthCheckResult,
+  ProviderHealthCheckResult,
   StandardEvaluationResult,
 } from '../../types/aiEvaluation.ts';
 import { AI_PROVIDER_IDS } from '../../types/aiEvaluation.ts';
@@ -130,7 +132,7 @@ export function registerAiEvaluationRoutes(
     }
   }
 
-  async function buildOverview(): Promise<AiControlCenterOverview> {
+  async function buildOverview(firestoreHealthOverride?: FirestoreHealthCheckResult | null): Promise<AiControlCenterOverview> {
     const settings = await store.getSettings();
     const configs = await store.getProviderConfigs();
     const dateKey = getUtcDateKey();
@@ -160,6 +162,15 @@ export function registerAiEvaluationRoutes(
       store.listAudit(50),
     ]);
 
+    const geminiKeyConfigured = adapters.gemini.isSecretConfigured();
+    const groqKeyConfigured = adapters.groq.isSecretConfigured();
+    const openrouterKeyConfigured = adapters.openrouter.isSecretConfigured();
+    const missingEnvVars: string[] = [];
+    if (!store.serviceAccountConfigured) missingEnvVars.push('FIREBASE_SERVICE_ACCOUNT_JSON');
+    if (!geminiKeyConfigured) missingEnvVars.push('GEMINI_API_KEY');
+    if (!groqKeyConfigured) missingEnvVars.push('GROQ_API_KEY');
+    if (!openrouterKeyConfigured) missingEnvVars.push('OPENROUTER_API_KEY');
+
     return {
       settings,
       providers,
@@ -168,15 +179,23 @@ export function registerAiEvaluationRoutes(
       recentErrors,
       recentAudit,
       storageBackend: store.mode,
+      storageError: store.serviceAccountError,
       sandboxAdapterStatus: getSandboxAdapterStatus(settings),
       diagnostics: {
         storageBackend: store.mode,
         serviceAccountConfigured: store.serviceAccountConfigured,
+        serviceAccountError: store.serviceAccountError,
+        productionPersistenceRequired: store.productionPersistenceRequired,
+        productionPersistenceBlocked: store.productionPersistenceBlocked,
+        projectId: store.projectId,
+        databaseId: store.databaseId,
+        firestoreHealth: firestoreHealthOverride ?? store.getLastFirestoreHealth(),
         backgroundWorkerActive: Boolean(bgWorkerTimer),
         vercelServerless: isVercelServerless,
-        geminiKeyConfigured: adapters.gemini.isSecretConfigured(),
-        groqKeyConfigured: adapters.groq.isSecretConfigured(),
-        openrouterKeyConfigured: adapters.openrouter.isSecretConfigured(),
+        geminiKeyConfigured,
+        groqKeyConfigured,
+        openrouterKeyConfigured,
+        missingEnvVars,
       },
       generatedAt: new Date().toISOString(),
     };
@@ -189,6 +208,76 @@ export function registerAiEvaluationRoutes(
       return res.json(overview);
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Failed to load AI Control Center.' });
+    }
+  });
+
+  // ---- Live Firestore & AI Provider Health Checks (Admin Only) ----
+  app.post('/api/ai-eval/admin/health-check', deps.requireAdmin, async (req, res) => {
+    try {
+      const requestedId = String(req.body?.providerId || '').trim() as AiProviderId | '';
+      if (requestedId && !AI_PROVIDER_IDS.includes(requestedId)) {
+        return res.status(400).json({ error: 'Unknown providerId.' });
+      }
+      const actor = String((req as any).authUser?.email || (req as any).authUser?.uid || 'admin');
+      const settings = await store.getSettings();
+      const configs = await store.getProviderConfigs();
+      const targetConfigs = requestedId
+        ? configs.filter((c) => c.providerId === requestedId)
+        : configs.filter((c) => c.providerId === 'gemini' || c.providerId === 'groq' || c.providerId === 'openrouter');
+
+      const firestoreHealth = await store.checkFirestoreHealth();
+      const results: ProviderHealthCheckResult[] = [];
+
+      for (const config of targetConfigs) {
+        const adapter = adapters[config.providerId];
+        if (!adapter?.checkHealth) continue;
+        const probe = await adapter.checkHealth(config, settings.strictFreeOnlyMode, 10_000);
+        results.push(probe);
+
+        const prevHealth =
+          (await store.getProviderHealth(config.providerId)) ||
+          createInitialProviderHealth(config.providerId);
+        const nextHealth = {
+          ...prevHealth,
+          lastHealthCheckAt: probe.checkedAt,
+          lastHealthCheckOk: probe.ok,
+          lastHealthCheckStatus: probe.status,
+          lastHealthCheckHttpStatus: probe.httpStatus,
+          lastHealthCheckLatencyMs: probe.latencyMs,
+          lastHealthCheckMessage: probe.message,
+          ...(probe.ok
+            ? { lastSuccessAt: probe.checkedAt, lastErrorCategory: undefined, lastErrorMessage: undefined }
+            : probe.status !== 'missing_key' && probe.status !== 'disabled_policy' && probe.status !== 'unconfigured'
+            ? {
+                lastFailureAt: probe.checkedAt,
+                lastErrorCategory: probe.errorCategory,
+                lastErrorMessage: probe.message,
+              }
+            : {}),
+          updatedAt: probe.checkedAt,
+        };
+        await store.saveProviderHealth(nextHealth);
+        await store.appendAudit({
+          eventId: `audit_${crypto.randomUUID()}`,
+          action: 'PROVIDER_HEALTH_CHECK',
+          actorType: 'admin',
+          actorId: actor,
+          providerId: config.providerId,
+          modelId: probe.modelId,
+          details: `Health check ${probe.ok ? 'PASSED' : 'FAILED'} (${probe.status}${probe.httpStatus ? ` HTTP ${probe.httpStatus}` : ''}, ${probe.latencyMs}ms): ${probe.message}`,
+          timestamp: probe.checkedAt,
+        });
+      }
+
+      const overview = await buildOverview(firestoreHealth);
+      return res.json({
+        success: true,
+        firestoreHealth,
+        results,
+        overview,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Health check failed.' });
     }
   });
 

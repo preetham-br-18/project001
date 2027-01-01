@@ -349,6 +349,21 @@ export interface AiProviderHealth {
   cooldownUntil?: string;
   avgLatencyMs: number;
   sampleCount: number;
+  lastHealthCheckAt?: string;
+  lastHealthCheckOk?: boolean;
+  lastHealthCheckStatus?:
+    | 'healthy'
+    | 'missing_key'
+    | 'disabled_policy'
+    | 'unconfigured'
+    | 'quota_exhausted'
+    | 'rate_limited'
+    | 'auth_failed'
+    | 'timeout'
+    | 'error';
+  lastHealthCheckHttpStatus?: number;
+  lastHealthCheckLatencyMs?: number;
+  lastHealthCheckMessage?: string;
   updatedAt: string;
 }
 
@@ -554,7 +569,8 @@ export interface AiEvaluationAuditEvent {
     | 'RUBRIC_CREATED'
     | 'RUBRIC_UPDATED'
     | 'EVALUATION_REVISED'
-    | 'EVALUATION_PUBLISHED';
+    | 'EVALUATION_PUBLISHED'
+    | 'PROVIDER_HEALTH_CHECK';
   actorType: 'system' | 'worker' | 'admin';
   actorId?: string;
   providerId?: AiProviderId;
@@ -588,14 +604,53 @@ export interface AiQueueSummaryCounts {
   total: number;
 }
 
+export interface ProviderHealthCheckResult {
+  providerId: AiProviderId;
+  ok: boolean;
+  status:
+    | 'healthy'
+    | 'missing_key'
+    | 'disabled_policy'
+    | 'unconfigured'
+    | 'quota_exhausted'
+    | 'rate_limited'
+    | 'auth_failed'
+    | 'timeout'
+    | 'error';
+  modelId?: string;
+  httpStatus?: number;
+  errorCategory?: AiErrorCategory;
+  latencyMs: number;
+  message: string;
+  checkedAt: string;
+}
+
+export interface FirestoreHealthCheckResult {
+  ok: boolean;
+  mode: 'firestore_rest' | 'local_ephemeral' | 'firestore_unavailable';
+  projectId: string;
+  databaseId: string;
+  httpStatus?: number;
+  latencyMs: number;
+  error?: string;
+  checkedAt: string;
+}
+
 export interface AiControlCenterDiagnostics {
-  storageBackend: 'firestore_rest' | 'local_ephemeral';
+  storageBackend: 'firestore_rest' | 'local_ephemeral' | 'firestore_unavailable';
   serviceAccountConfigured: boolean;
+  serviceAccountError?: string | null;
+  productionPersistenceRequired: boolean;
+  productionPersistenceBlocked: boolean;
+  projectId: string;
+  databaseId: string;
+  firestoreHealth?: FirestoreHealthCheckResult | null;
   backgroundWorkerActive: boolean;
   vercelServerless: boolean;
   geminiKeyConfigured: boolean;
   groqKeyConfigured: boolean;
   openrouterKeyConfigured: boolean;
+  missingEnvVars: string[];
 }
 
 export interface AiControlCenterOverview {
@@ -605,7 +660,8 @@ export interface AiControlCenterOverview {
   recentJobs: AiEvaluationJob[];
   recentErrors: AiProviderErrorLog[];
   recentAudit: AiEvaluationAuditEvent[];
-  storageBackend: 'firestore_rest' | 'local_ephemeral';
+  storageBackend: 'firestore_rest' | 'local_ephemeral' | 'firestore_unavailable';
+  storageError?: string | null;
   sandboxAdapterStatus: 'disabled_policy' | 'ready_unconfigured' | 'configured';
   diagnostics?: AiControlCenterDiagnostics;
   generatedAt: string;

@@ -2914,6 +2914,7 @@ app.post('/api/evaluations/submit-and-evaluate', requireAuth, async (req, res) =
       processed: boolean;
       finalStatus?: string;
     } | null = null;
+    let aiEvaluationError: { queued: false; error: string; code: string } | null = null;
     try {
       aiEvaluationJob = await triggerAiEvaluationForSubmission({
         task,
@@ -2924,8 +2925,11 @@ app.post('/api/evaluations/submit-and-evaluate', requireAuth, async (req, res) =
           codeSnippet: typeof submission.codeSnippet === 'string' ? submission.codeSnippet : undefined,
         },
       });
-    } catch (enqueueErr) {
-      console.warn('[ai-eval] Non-blocking enqueue/trigger failed:', enqueueErr);
+    } catch (enqueueErr: any) {
+      const code = String(enqueueErr?.code || 'AI_EVAL_ENQUEUE_FAILED');
+      const errMsg = String(enqueueErr?.message || 'Unable to enqueue AI evaluation job.');
+      console.error('[ai-eval] Enqueue/trigger failed:', { code, error: errMsg });
+      aiEvaluationError = { queued: false, error: errMsg, code };
     }
 
     return res.json({
@@ -2940,7 +2944,7 @@ app.post('/api/evaluations/submit-and-evaluate', requireAuth, async (req, res) =
             duplicate: aiEvaluationJob.duplicate,
             queued: true,
           }
-        : null,
+        : aiEvaluationError,
     });
   } catch (error: any) {
     console.error('Submit task error:', error);
@@ -3155,6 +3159,7 @@ app.post('/api/submissions', requireAuth, async (req, res) => {
       processed: boolean;
       finalStatus?: string;
     } | null = null;
+    let aiEvaluationError: { queued: false; error: string; code: string } | null = null;
     if (subItem.status === 'submitted' || subItem.status === 'pending_review') {
       try {
         aiEvaluationJob = await triggerAiEvaluationForSubmission({
@@ -3168,8 +3173,11 @@ app.post('/api/submissions', requireAuth, async (req, res) => {
           },
           submission: subItem,
         });
-      } catch (enqueueErr) {
-        console.warn('[ai-eval] Direct submission enqueue/trigger failed:', enqueueErr);
+      } catch (enqueueErr: any) {
+        const code = String(enqueueErr?.code || 'AI_EVAL_ENQUEUE_FAILED');
+        const errMsg = String(enqueueErr?.message || 'Unable to enqueue AI evaluation job.');
+        console.error('[ai-eval] Direct submission enqueue/trigger failed:', { code, error: errMsg });
+        aiEvaluationError = { queued: false, error: errMsg, code };
       }
     }
 
@@ -3183,7 +3191,7 @@ app.post('/api/submissions', requireAuth, async (req, res) => {
             duplicate: aiEvaluationJob.duplicate,
             queued: true,
           }
-        : null,
+        : aiEvaluationError,
     });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });

@@ -10,7 +10,7 @@ import type {
 import type { AdapterCallResponse, AiProviderAdapter } from './adapters/types.ts';
 import { AiProviderCallError } from './adapters/types.ts';
 import { AiEvaluationOrchestrator } from './orchestrator.ts';
-import { AiQueueStore } from './queueStore.ts';
+import { AiQueueStore, FirestorePersistenceError } from './queueStore.ts';
 import { registerAiEvaluationRoutes } from './routes.ts';
 
 function makeValidWrittenJson(scorePct = 0.85) {
@@ -357,8 +357,50 @@ describe('AI Evaluation Pipeline End-to-End Reliability', () => {
       ]);
       // Exactly one worker runs (if any provider key is set it runs; otherwise PAUSED cleanly)
       assert.equal([r1, r2].filter(Boolean).length, 1);
+
+      // Admin live health check runs and returns honest Firestore + provider statuses
+      const healthRes = await fetch(`${baseUrl}/api/ai-eval/admin/health-check`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(healthRes.status, 200);
+      const healthJson = (await healthRes.json()) as any;
+      assert.equal(healthJson.success, true);
+      assert.equal(typeof healthJson.firestoreHealth.ok, 'boolean');
+      assert.ok(Array.isArray(healthJson.results));
+      assert.ok(Array.isArray(healthJson.overview.diagnostics.missingEnvVars));
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('refuses silent local_ephemeral fallback in production when FIREBASE_SERVICE_ACCOUNT_JSON is missing', async () => {
+    const prevSa = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+    const prevGsa = process.env.GOOGLE_SERVICE_ACCOUNT_JSON;
+    delete process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+    delete process.env.GOOGLE_SERVICE_ACCOUNT_JSON;
+    try {
+      const prodStore = new AiQueueStore({ requirePersistence: true });
+      assert.equal(prodStore.mode, 'firestore_unavailable');
+      assert.equal(prodStore.productionPersistenceBlocked, true);
+      assert.ok(prodStore.serviceAccountError?.includes('FIREBASE_SERVICE_ACCOUNT_JSON'));
+
+      await assert.rejects(
+        () =>
+          prodStore.enqueueJob({
+            task: makeSampleTask(),
+            submission: makeSampleSubmission('sub_prod_block_1', 1),
+          }),
+        (err: any) => err instanceof FirestorePersistenceError
+      );
+
+      const fsHealth = await prodStore.checkFirestoreHealth();
+      assert.equal(fsHealth.ok, false);
+      assert.equal(fsHealth.mode, 'firestore_unavailable');
+    } finally {
+      if (prevSa !== undefined) process.env.FIREBASE_SERVICE_ACCOUNT_JSON = prevSa;
+      if (prevGsa !== undefined) process.env.GOOGLE_SERVICE_ACCOUNT_JSON = prevGsa;
     }
   });
 });

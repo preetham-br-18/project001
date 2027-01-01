@@ -2,6 +2,7 @@ import type {
   AiErrorCategory,
   AiProviderConfig,
   AiProviderId,
+  ProviderHealthCheckResult,
 } from '../../../types/aiEvaluation.ts';
 import { sanitizeErrorMessage } from '../policy.ts';
 
@@ -51,6 +52,11 @@ export interface AiProviderAdapter {
   isSecretConfigured(): boolean;
   isEndpointConfigured(config: AiProviderConfig): boolean;
   call(req: AdapterCallRequest): Promise<AdapterCallResponse>;
+  checkHealth?(
+    config: AiProviderConfig,
+    strictFreeOnlyMode: boolean,
+    timeoutMs?: number
+  ): Promise<ProviderHealthCheckResult>;
 }
 
 /**

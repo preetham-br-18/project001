@@ -42,6 +42,39 @@ export const aiEvaluationService = {
     return parseJsonOrThrow<AiControlCenterOverview>(resp);
   },
 
+  async runHealthCheck(providerId?: AiProviderId): Promise<{
+    success: boolean;
+    firestoreHealth: {
+      ok: boolean;
+      mode: string;
+      projectId: string;
+      databaseId: string;
+      httpStatus?: number;
+      latencyMs: number;
+      error?: string;
+      checkedAt: string;
+    };
+    results: Array<{
+      providerId: AiProviderId;
+      ok: boolean;
+      status: string;
+      modelId?: string;
+      httpStatus?: number;
+      latencyMs: number;
+      message: string;
+      checkedAt: string;
+    }>;
+    overview: AiControlCenterOverview;
+  }> {
+    const headers = await getAuthHeaders();
+    const resp = await fetch('/api/ai-eval/admin/health-check', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(providerId ? { providerId } : {}),
+    });
+    return parseJsonOrThrow(resp);
+  },
+
   async updateSettings(
     patch: Partial<
       Pick<

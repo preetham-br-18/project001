@@ -1,4 +1,5 @@
 import { GoogleGenAI } from '@google/genai';
+import type { AiProviderConfig, ProviderHealthCheckResult } from '../../../types/aiEvaluation.ts';
 import {
   isModelAllowedUnderStrictFree,
   isProviderSecretConfigured,
@@ -186,6 +187,117 @@ export class GeminiAdapter implements AiProviderAdapter {
         retryable: true,
         message: `Gemini call failed: ${msg}`,
       });
+    }
+  }
+
+  async checkHealth(
+    config: AiProviderConfig,
+    strictFreeOnlyMode: boolean,
+    timeoutMs = 10_000
+  ): Promise<ProviderHealthCheckResult> {
+    const checkedAt = new Date().toISOString();
+    const apiKey = String(process.env.GEMINI_API_KEY || '').trim();
+    if (!apiKey) {
+      return {
+        providerId: 'gemini',
+        ok: false,
+        status: 'missing_key',
+        latencyMs: 0,
+        message: 'GEMINI_API_KEY is not configured in server environment.',
+        checkedAt,
+      };
+    }
+
+    const modelId = config.defaultModel || config.allowedFreeModels[0] || 'gemini-helium';
+    const policyCheck = isModelAllowedUnderStrictFree('gemini', modelId, config, strictFreeOnlyMode);
+    if (!policyCheck.allowed) {
+      return {
+        providerId: 'gemini',
+        ok: false,
+        status: 'disabled_policy',
+        modelId,
+        errorCategory: 'MODEL_BLOCKED',
+        latencyMs: 0,
+        message: policyCheck.reason || 'Gemini model blocked by Strict Free-Only Mode.',
+        checkedAt,
+      };
+    }
+
+    const start = Date.now();
+    try {
+      const response = await this.caller({
+        apiKey,
+        model: modelId,
+        systemInstruction: 'Respond with a JSON object {"ok":true}.',
+        userPrompt: 'Health check ping.',
+        jsonSchema: {
+          type: 'object',
+          properties: { ok: { type: 'boolean' } },
+          required: ['ok'],
+        },
+        timeoutMs: Math.max(3000, Math.min(15_000, timeoutMs)),
+      });
+      if (!response.outputText) {
+        return {
+          providerId: 'gemini',
+          ok: false,
+          status: 'error',
+          modelId,
+          errorCategory: 'SCHEMA_INVALID',
+          latencyMs: Date.now() - start,
+          message: 'Gemini returned an empty health-check response.',
+          checkedAt,
+        };
+      }
+      return {
+        providerId: 'gemini',
+        ok: true,
+        status: 'healthy',
+        modelId,
+        httpStatus: 200,
+        latencyMs: Date.now() - start,
+        message: `Live API check succeeded via ${modelId}.`,
+        checkedAt,
+      };
+    } catch (err: any) {
+      const latencyMs = Date.now() - start;
+      let callErr: AiProviderCallError;
+      if (err instanceof AiProviderCallError) {
+        callErr = err;
+      } else {
+        const status = Number(err?.status ?? err?.statusCode ?? err?.code ?? 0);
+        const msg = sanitizeErrorMessage(err?.message || err);
+        callErr =
+          status >= 400 && status <= 599
+            ? classifyHttpError('gemini', status, msg)
+            : new AiProviderCallError({
+                providerId: 'gemini',
+                category: /timeout|aborted/i.test(msg) ? 'TIMEOUT' : 'NETWORK',
+                retryable: true,
+                message: msg,
+              });
+      }
+      const mappedStatus: ProviderHealthCheckResult['status'] =
+        callErr.category === 'QUOTA_EXHAUSTED'
+          ? 'quota_exhausted'
+          : callErr.category === 'RATE_LIMITED'
+          ? 'rate_limited'
+          : callErr.category === 'AUTH'
+          ? 'auth_failed'
+          : callErr.category === 'TIMEOUT'
+          ? 'timeout'
+          : 'error';
+      return {
+        providerId: 'gemini',
+        ok: false,
+        status: mappedStatus,
+        modelId,
+        httpStatus: callErr.httpStatus,
+        errorCategory: callErr.category,
+        latencyMs,
+        message: sanitizeErrorMessage(callErr.message),
+        checkedAt,
+      };
     }
   }
 }

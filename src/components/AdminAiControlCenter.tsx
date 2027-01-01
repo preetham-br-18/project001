@@ -19,6 +19,7 @@ import type {
   AiControlCenterOverview,
   AiEvaluationJob,
   AiProviderAdminView,
+  AiProviderId,
   AiQueueJobStatus,
   StandardEvaluationResult,
 } from '../types/aiEvaluation';
@@ -180,6 +181,28 @@ export const AdminAiControlCenter: React.FC = () => {
           ? 'Queue is currently paused or global AI is OFF.'
           : `Processed ${res.processed} queued evaluation job(s).`
       );
+    } catch (err) {
+      showError(err);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleHealthCheck = async (providerId?: AiProviderId) => {
+    const busyKey = providerId ? `health_${providerId}` : 'health_all';
+    setBusy(busyKey);
+    setNotice(null);
+    try {
+      const res = await aiEvaluationService.runHealthCheck(providerId);
+      setOverview(res.overview);
+      const passed = res.results.filter((r) => r.ok).length;
+      const fsLabel = res.firestoreHealth.ok
+        ? `Firestore OK (${res.firestoreHealth.latencyMs}ms)`
+        : `Firestore ${res.firestoreHealth.mode.toUpperCase()}: ${res.firestoreHealth.error || 'unavailable'}`;
+      setNotice({
+        type: res.firestoreHealth.ok && passed > 0 ? 'success' : 'error',
+        text: `Live check complete — ${passed}/${res.results.length} provider(s) reachable · ${fsLabel}`,
+      });
     } catch (err) {
       showError(err);
     } finally {
@@ -364,8 +387,20 @@ export const AdminAiControlCenter: React.FC = () => {
               <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-blue-50 text-[#0A66C2] border border-blue-200">
                 Free-Tier First
               </span>
-              <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-700">
-                {overview.storageBackend === 'firestore_rest' ? 'Firestore Durable' : 'Local Dev Queue'}
+              <span
+                className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
+                  overview.storageBackend === 'firestore_rest'
+                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                    : overview.storageBackend === 'firestore_unavailable'
+                    ? 'bg-red-50 text-red-700 border border-red-200'
+                    : 'bg-amber-50 text-amber-800 border border-amber-200'
+                }`}
+              >
+                {overview.storageBackend === 'firestore_rest'
+                  ? 'Firestore Durable'
+                  : overview.storageBackend === 'firestore_unavailable'
+                  ? 'Firestore Unavailable'
+                  : 'Dev-Only Memory Queue'}
               </span>
             </div>
             <p className="text-xs text-[#666666]">
@@ -432,6 +467,15 @@ export const AdminAiControlCenter: React.FC = () => {
 
             <button
               type="button"
+              disabled={busy === 'health_all'}
+              onClick={() => void handleHealthCheck()}
+              className="px-3.5 py-2 rounded-xl text-xs font-bold border border-[#0A66C2] text-[#0A66C2] bg-white hover:bg-[#F5F9FF] disabled:opacity-50"
+            >
+              {busy === 'health_all' ? 'Checking...' : 'Check Live Health'}
+            </button>
+
+            <button
+              type="button"
               onClick={() => setLiveRefresh((v) => !v)}
               className={`px-3 py-2 rounded-xl text-xs font-bold border transition flex items-center gap-1.5 ${
                 liveRefresh
@@ -459,14 +503,61 @@ export const AdminAiControlCenter: React.FC = () => {
           </div>
         </div>
 
-        {overview.storageBackend === 'local_ephemeral' && (
-          <div className="rounded-xl px-4 py-2.5 text-xs font-medium border bg-amber-50 border-amber-200 text-amber-900 flex items-start gap-2">
-            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" />
-            <span>
-              Queue storage is currently running in <strong>local memory</strong> because{' '}
-              <code className="font-mono text-[11px]">FIREBASE_SERVICE_ACCOUNT_JSON</code> is not configured on the server.
-              Configure it in your production environment so queued jobs and results persist across serverless instances.
-            </span>
+        {(overview.storageBackend === 'firestore_unavailable' ||
+          overview.storageBackend === 'local_ephemeral' ||
+          (overview.diagnostics?.missingEnvVars && overview.diagnostics.missingEnvVars.length > 0)) && (
+          <div
+            className={`rounded-xl px-4 py-3 text-xs font-medium border flex items-start gap-2.5 ${
+              overview.storageBackend === 'firestore_unavailable'
+                ? 'bg-red-50 border-red-300 text-red-900'
+                : 'bg-amber-50 border-amber-200 text-amber-900'
+            }`}
+          >
+            <AlertTriangle
+              className={`w-4 h-4 shrink-0 mt-0.5 ${
+                overview.storageBackend === 'firestore_unavailable'
+                  ? 'text-red-700'
+                  : 'text-amber-700'
+              }`}
+            />
+            <div className="space-y-1">
+              <div>
+                {overview.storageBackend === 'firestore_unavailable' ? (
+                  <>
+                    <strong>Production Firestore persistence is blocked.</strong>{' '}
+                    {overview.storageError ||
+                      'Configure FIREBASE_SERVICE_ACCOUNT_JSON on the server; local_ephemeral fallback is disabled in production.'}
+                  </>
+                ) : overview.storageBackend === 'local_ephemeral' ? (
+                  <>
+                    <strong>Dev-only memory queue active.</strong>{' '}
+                    {overview.storageError ||
+                      'FIREBASE_SERVICE_ACCOUNT_JSON is not configured in this environment. Jobs will not persist across restarts or serverless instances.'}
+                  </>
+                ) : (
+                  <>
+                    <strong>Some optional fallback providers are missing environment keys.</strong>
+                  </>
+                )}
+              </div>
+              {overview.diagnostics?.missingEnvVars && overview.diagnostics.missingEnvVars.length > 0 && (
+                <div className="text-[11px]">
+                  Missing server env vars:{' '}
+                  {overview.diagnostics.missingEnvVars.map((envName, i) => (
+                    <span key={envName}>
+                      {i > 0 ? ', ' : ''}
+                      <code className="font-mono font-bold">{envName}</code>
+                    </span>
+                  ))}
+                </div>
+              )}
+              {overview.diagnostics?.firestoreHealth && !overview.diagnostics.firestoreHealth.ok && (
+                <div className="text-[11px]">
+                  Last Firestore check ({new Date(overview.diagnostics.firestoreHealth.checkedAt).toLocaleTimeString()}):{' '}
+                  {overview.diagnostics.firestoreHealth.error}
+                </div>
+              )}
+            </div>
           </div>
         )}
 
@@ -555,18 +646,41 @@ export const AdminAiControlCenter: React.FC = () => {
                     </span>
                     <span
                       className={`px-2 py-0.5 rounded-full border font-semibold flex items-center gap-1 ${
-                        provider.secretConfigured
+                        !provider.secretConfigured
+                          ? 'bg-slate-50 text-slate-600 border-slate-200'
+                          : provider.health.lastHealthCheckOk === true
                           ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                          : 'bg-slate-50 text-slate-600 border-slate-200'
+                          : provider.health.lastHealthCheckOk === false
+                          ? 'bg-red-50 text-red-700 border-red-200'
+                          : 'bg-amber-50 text-amber-800 border-amber-200'
                       }`}
                     >
-                      {provider.secretConfigured ? (
+                      {provider.health.lastHealthCheckOk === true ? (
                         <CheckCircle2 className="w-3 h-3" />
-                      ) : (
+                      ) : provider.health.lastHealthCheckOk === false || !provider.secretConfigured ? (
                         <XCircle className="w-3 h-3" />
+                      ) : (
+                        <AlertTriangle className="w-3 h-3" />
                       )}
-                      {provider.secretEnvName}: {provider.secretConfigured ? 'Configured' : 'Missing'}
+                      {provider.secretEnvName}:{' '}
+                      {!provider.secretConfigured
+                        ? 'Missing'
+                        : provider.health.lastHealthCheckOk === true
+                        ? `Verified (${provider.health.lastHealthCheckLatencyMs ?? 0}ms)`
+                        : provider.health.lastHealthCheckOk === false
+                        ? `Failed (${provider.health.lastHealthCheckStatus || 'error'})`
+                        : 'Set (Not Verified)'}
                     </span>
+                    {!provider.hardDisabled && provider.providerId !== 'omnirouter' && (
+                      <button
+                        type="button"
+                        disabled={busy === `health_${provider.providerId}`}
+                        onClick={() => void handleHealthCheck(provider.providerId)}
+                        className="px-2 py-0.5 rounded-full border border-[#0A66C2] text-[#0A66C2] font-semibold hover:bg-[#F5F9FF] disabled:opacity-40"
+                      >
+                        {busy === `health_${provider.providerId}` ? 'Testing...' : 'Test Connection'}
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -603,6 +717,16 @@ export const AdminAiControlCenter: React.FC = () => {
                   </button>
                 </div>
               </div>
+
+              {provider.health.lastHealthCheckOk === false && provider.health.lastHealthCheckMessage && (
+                <div className="text-[11px] text-red-800 bg-red-50 border border-red-200 rounded-xl px-3 py-2 flex items-start gap-2">
+                  <XCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                  <span className="break-words">
+                    Live health check failed{provider.health.lastHealthCheckHttpStatus ? ` (HTTP ${provider.health.lastHealthCheckHttpStatus})` : ''}:{' '}
+                    {provider.health.lastHealthCheckMessage}
+                  </span>
+                </div>
+              )}
 
               {provider.ineligibleReason && (
                 <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2 flex items-start gap-2">
@@ -813,6 +937,11 @@ export const AdminAiControlCenter: React.FC = () => {
                         >
                           {job.status}
                         </span>
+                        {job.lastErrorMessage && (
+                          <div className="text-[10px] text-red-700 mt-1 max-w-[260px] break-words">
+                            {job.lastErrorMessage}
+                          </div>
+                        )}
                       </td>
                       <td className="py-2.5 pr-3 text-[11px]">
                         {job.lastProviderId ? (

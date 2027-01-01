@@ -15,6 +15,7 @@ import type {
   AiQueueSummaryCounts,
   AiSystemSettings,
   ConfigurableRubric,
+  FirestoreHealthCheckResult,
   StandardEvaluationResult,
 } from '../../types/aiEvaluation.ts';
 import { createInitialProviderHealth } from './circuitBreaker.ts';
@@ -119,18 +120,112 @@ export interface EnqueueJobResult {
   duplicate: boolean;
 }
 
+export class FirestorePersistenceError extends Error {
+  public readonly code = 'FIRESTORE_PERSISTENCE_UNAVAILABLE';
+  constructor(message: string) {
+    super(message);
+    this.name = 'FirestorePersistenceError';
+  }
+}
+
+interface ParsedServiceAccount {
+  client_email: string;
+  private_key: string;
+  project_id?: string;
+  token_uri?: string;
+}
+
+function parseServiceAccountRaw(rawInput: string): {
+  parsed: ParsedServiceAccount | null;
+  error: string | null;
+} {
+  let raw = String(rawInput || '').trim();
+  if (!raw) {
+    return {
+      parsed: null,
+      error: 'FIREBASE_SERVICE_ACCOUNT_JSON (or GOOGLE_SERVICE_ACCOUNT_JSON) is not set.',
+    };
+  }
+  // Unwrap accidental outer single/double quotes from dashboard env paste
+  if (
+    (raw.startsWith('"') && raw.endsWith('"')) ||
+    (raw.startsWith("'") && raw.endsWith("'"))
+  ) {
+    raw = raw.slice(1, -1).trim();
+  }
+  // Support base64-encoded service account JSON (common in Vercel/CI)
+  if (!raw.startsWith('{')) {
+    try {
+      const decoded = Buffer.from(raw, 'base64').toString('utf8').trim();
+      if (decoded.startsWith('{')) {
+        raw = decoded;
+      }
+    } catch {
+      // Fall through to JSON error
+    }
+  }
+  if (!raw.startsWith('{')) {
+    return {
+      parsed: null,
+      error: 'FIREBASE_SERVICE_ACCOUNT_JSON is not valid JSON (or base64-encoded JSON).',
+    };
+  }
+  try {
+    const obj = JSON.parse(raw) as Partial<ParsedServiceAccount>;
+    if (!obj?.client_email || !obj?.private_key) {
+      return {
+        parsed: null,
+        error: 'FIREBASE_SERVICE_ACCOUNT_JSON is missing required client_email or private_key fields.',
+      };
+    }
+    const normalizedKey = String(obj.private_key).replace(/\\n/g, '\n');
+    return {
+      parsed: {
+        client_email: String(obj.client_email).trim(),
+        private_key: normalizedKey,
+        project_id: obj.project_id ? String(obj.project_id).trim() : undefined,
+        token_uri: obj.token_uri ? String(obj.token_uri).trim() : undefined,
+      },
+      error: null,
+    };
+  } catch (err: any) {
+    return {
+      parsed: null,
+      error: `FIREBASE_SERVICE_ACCOUNT_JSON failed to parse: ${err?.message || 'invalid JSON'}`,
+    };
+  }
+}
+
+function isProductionRuntimeEnv(): boolean {
+  return Boolean(
+    process.env.NODE_ENV === 'production' ||
+      process.env.VERCEL ||
+      process.env.VERCEL_ENV ||
+      process.env.VERCEL_URL ||
+      process.env.VERCEL_REGION
+  );
+}
+
 /**
  * Dual-mode durable AI evaluation queue store:
- * - Production (`firestore_rest`): Uses existing `FIREBASE_SERVICE_ACCOUNT_JSON`
- *   Firestore REST JWT auth pattern (zero extra native SDKs, works on Vercel/Express).
- * - Dev / Unit Tests (`local_ephemeral`): Safe in-memory durable-API-compatible fallback
- *   when service account credentials are absent.
+ * - Production (`firestore_rest`): Uses `FIREBASE_SERVICE_ACCOUNT_JSON` Firestore REST JWT auth
+ *   targeting the existing `virintern-a327c` Firebase project. NEVER silently falls back to
+ *   ephemeral memory in production (`firestore_unavailable` throws explicit errors).
+ * - Dev / Unit Tests (`local_ephemeral`): Allowed ONLY outside production when service account
+ *   credentials are absent.
  */
 export class AiQueueStore implements OrchestratorStorePort {
-  public readonly mode: 'firestore_rest' | 'local_ephemeral';
+  public readonly mode: 'firestore_rest' | 'local_ephemeral' | 'firestore_unavailable';
   public readonly serviceAccountConfigured: boolean;
+  public readonly serviceAccountError: string | null;
+  public readonly productionPersistenceRequired: boolean;
+  public readonly productionPersistenceBlocked: boolean;
+  public readonly projectId: string;
+  public readonly databaseId: string;
   private cachedToken: { token: string; expiresAt: number } | null = null;
   private readonly forceLocal: boolean;
+  private readonly parsedAccount: ParsedServiceAccount | null;
+  private lastFirestoreHealth: FirestoreHealthCheckResult | null = null;
 
   // Read-through config caches (drastically lowers Firestore reads at 5k/day)
   private settingsCache: { value: AiSystemSettings; expiresAt: number } | null = null;
@@ -157,13 +252,52 @@ export class AiQueueStore implements OrchestratorStorePort {
   ]);
   private localRevisions: AiEvaluationRevision[] = [];
 
-  constructor(options: { forceLocal?: boolean } = {}) {
+  constructor(options: { forceLocal?: boolean; requirePersistence?: boolean } = {}) {
     this.forceLocal = Boolean(options.forceLocal);
-    this.serviceAccountConfigured = !this.forceLocal && this.isServiceAccountConfigured();
-    this.mode = this.serviceAccountConfigured ? 'firestore_rest' : 'local_ephemeral';
-    if (this.mode === 'local_ephemeral' && !this.forceLocal && !process.env.NODE_TEST_CONTEXT) {
-      console.warn(
-        '[ai-eval][queueStore] Running in local_ephemeral mode because FIREBASE_SERVICE_ACCOUNT_JSON / GOOGLE_SERVICE_ACCOUNT_JSON is missing or invalid. Queue state will not persist across restarts or serverless instances.'
+    this.productionPersistenceRequired =
+      !this.forceLocal && Boolean(options.requirePersistence ?? isProductionRuntimeEnv());
+
+    const raw = this.getServiceAccountJson();
+    const { parsed, error } = this.forceLocal
+      ? { parsed: null, error: null }
+      : parseServiceAccountRaw(raw);
+
+    this.parsedAccount = parsed;
+    this.serviceAccountConfigured = Boolean(parsed);
+    this.serviceAccountError = error;
+
+    this.projectId = this.resolveProjectId();
+    this.databaseId = this.resolveDatabaseId();
+
+    if (this.serviceAccountConfigured) {
+      this.mode = 'firestore_rest';
+      this.productionPersistenceBlocked = false;
+    } else if (this.productionPersistenceRequired) {
+      this.mode = 'firestore_unavailable';
+      this.productionPersistenceBlocked = true;
+      console.error(
+        `[ai-eval][queueStore] PRODUCTION PERSISTENCE BLOCKED: ${this.serviceAccountError} Refusing silent local_ephemeral fallback.`
+      );
+    } else {
+      this.mode = 'local_ephemeral';
+      this.productionPersistenceBlocked = false;
+      if (!this.forceLocal && !process.env.NODE_TEST_CONTEXT) {
+        console.warn(
+          `[ai-eval][queueStore] Dev-only local_ephemeral mode active (${this.serviceAccountError}). Queue state will NOT persist across restarts.`
+        );
+      }
+    }
+  }
+
+  public getLastFirestoreHealth(): FirestoreHealthCheckResult | null {
+    return this.lastFirestoreHealth;
+  }
+
+  private assertWritable(): void {
+    if (this.mode === 'firestore_unavailable') {
+      throw new FirestorePersistenceError(
+        this.serviceAccountError ||
+          'Firestore persistence is unavailable in production (FIREBASE_SERVICE_ACCOUNT_JSON is missing or invalid).'
       );
     }
   }
@@ -174,28 +308,12 @@ export class AiQueueStore implements OrchestratorStorePort {
     ).trim();
   }
 
-  private isServiceAccountConfigured(): boolean {
-    const raw = this.getServiceAccountJson();
-    if (!raw.startsWith('{')) return false;
-    try {
-      const parsed = JSON.parse(raw);
-      return Boolean(parsed?.client_email && parsed?.private_key);
-    } catch {
-      return false;
-    }
-  }
-
   private resolveProjectId(): string {
     const envProject = String(
       process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || ''
     ).trim();
     if (envProject) return envProject;
-    try {
-      const parsed = JSON.parse(this.getServiceAccountJson());
-      if (parsed?.project_id) return String(parsed.project_id).trim();
-    } catch {
-      // ignore
-    }
+    if (this.parsedAccount?.project_id) return this.parsedAccount.project_id;
     return 'virintern-a327c';
   }
 
@@ -204,21 +322,13 @@ export class AiQueueStore implements OrchestratorStorePort {
   }
 
   private async getAccessToken(): Promise<string | null> {
-    if (this.mode !== 'firestore_rest') return null;
+    if (this.mode !== 'firestore_rest' || !this.parsedAccount) return null;
     if (this.cachedToken && this.cachedToken.expiresAt > Date.now() + 60_000) {
       return this.cachedToken.token;
     }
-    const raw = this.getServiceAccountJson();
-    if (!raw.startsWith('{')) return null;
 
     try {
-      const parsed = JSON.parse(raw) as {
-        client_email?: string;
-        private_key?: string;
-        token_uri?: string;
-      };
-      if (!parsed.client_email || !parsed.private_key) return null;
-
+      const parsed = this.parsedAccount;
       const nowSec = Math.floor(Date.now() / 1000);
       const header = base64UrlEncode(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
       const payload = base64UrlEncode(
@@ -235,7 +345,7 @@ export class AiQueueStore implements OrchestratorStorePort {
       signer.update(signingInput);
       const signature = base64UrlEncode(signer.sign(parsed.private_key));
 
-      const tokenRes = await fetch(parsed.token_uri || 'https://oauth2.googleapis.com/token', {
+      const tokenRes = await fetch(this.parsedAccount.token_uri || 'https://oauth2.googleapis.com/token', {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({
@@ -273,9 +383,106 @@ export class AiQueueStore implements OrchestratorStorePort {
     }
   }
 
+  public async checkFirestoreHealth(): Promise<FirestoreHealthCheckResult> {
+    const checkedAt = new Date().toISOString();
+    if (this.mode === 'firestore_unavailable') {
+      const res: FirestoreHealthCheckResult = {
+        ok: false,
+        mode: 'firestore_unavailable',
+        projectId: this.projectId,
+        databaseId: this.databaseId,
+        latencyMs: 0,
+        error:
+          this.serviceAccountError ||
+          'FIREBASE_SERVICE_ACCOUNT_JSON is missing or invalid in production.',
+        checkedAt,
+      };
+      this.lastFirestoreHealth = res;
+      return res;
+    }
+    if (this.mode === 'local_ephemeral') {
+      const res: FirestoreHealthCheckResult = {
+        ok: false,
+        mode: 'local_ephemeral',
+        projectId: this.projectId,
+        databaseId: this.databaseId,
+        latencyMs: 0,
+        error:
+          this.serviceAccountError ||
+          'Running in dev-only local_ephemeral mode because FIREBASE_SERVICE_ACCOUNT_JSON is not set.',
+        checkedAt,
+      };
+      this.lastFirestoreHealth = res;
+      return res;
+    }
+
+    const start = Date.now();
+    const token = await this.getAccessToken();
+    if (!token) {
+      const res: FirestoreHealthCheckResult = {
+        ok: false,
+        mode: 'firestore_rest',
+        projectId: this.projectId,
+        databaseId: this.databaseId,
+        latencyMs: Date.now() - start,
+        error: 'Failed to mint OAuth2 access token from FIREBASE_SERVICE_ACCOUNT_JSON.',
+        checkedAt,
+      };
+      this.lastFirestoreHealth = res;
+      return res;
+    }
+
+    try {
+      const resp = await fetch(this.docUrl(COL_SETTINGS, 'global'), {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(6000),
+      });
+      const latencyMs = Date.now() - start;
+      // HTTP 200 or 404 confirms authenticated reachability to the Firestore database
+      if (resp.status === 200 || resp.status === 404) {
+        const res: FirestoreHealthCheckResult = {
+          ok: true,
+          mode: 'firestore_rest',
+          projectId: this.projectId,
+          databaseId: this.databaseId,
+          httpStatus: resp.status,
+          latencyMs,
+          checkedAt,
+        };
+        this.lastFirestoreHealth = res;
+        return res;
+      }
+      const errBody = await resp.text().catch(() => '');
+      const res: FirestoreHealthCheckResult = {
+        ok: false,
+        mode: 'firestore_rest',
+        projectId: this.projectId,
+        databaseId: this.databaseId,
+        httpStatus: resp.status,
+        latencyMs,
+        error: `Firestore REST returned HTTP ${resp.status}: ${errBody.slice(0, 180)}`,
+        checkedAt,
+      };
+      this.lastFirestoreHealth = res;
+      return res;
+    } catch (err: any) {
+      const res: FirestoreHealthCheckResult = {
+        ok: false,
+        mode: 'firestore_rest',
+        projectId: this.projectId,
+        databaseId: this.databaseId,
+        latencyMs: Date.now() - start,
+        error: err?.message || 'Firestore REST connectivity check failed.',
+        checkedAt,
+      };
+      this.lastFirestoreHealth = res;
+      return res;
+    }
+  }
+
   private baseDocsUrl(): string {
-    const projectId = encodeURIComponent(this.resolveProjectId());
-    const dbId = encodeURIComponent(this.resolveDatabaseId());
+    const projectId = encodeURIComponent(this.projectId);
+    const dbId = encodeURIComponent(this.databaseId);
     return `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${dbId}/documents`;
   }
 
@@ -729,16 +936,21 @@ export class AiQueueStore implements OrchestratorStorePort {
   }
 
   async updateJob(job: AiEvaluationJob): Promise<void> {
-    this.localJobs.set(job.jobId, { ...job });
+    this.assertWritable();
     if (this.mode === 'firestore_rest') {
       const res = await this.restSetDoc(COL_JOBS, job.jobId, job);
       if (!res.ok) {
         console.error('[ai-eval][queueStore] Failed to persist updated job to Firestore:', job.jobId);
+        throw new FirestorePersistenceError(
+          `Failed to persist evaluation job ${job.jobId} to Firestore.`
+        );
       }
     }
+    this.localJobs.set(job.jobId, { ...job });
   }
 
   async enqueueJob(input: EnqueueSubmissionInput): Promise<EnqueueJobResult> {
+    this.assertWritable();
     const trackType = detectEvaluationTrack(input.task, input.submission);
     const customRubric = await this.getRubricForTask(input.task.taskId, trackType);
     const rubric = buildTaskRubric(input.task, trackType, customRubric);
@@ -812,6 +1024,9 @@ export class AiQueueStore implements OrchestratorStorePort {
       }
       if (!writeRes.ok) {
         console.error('[ai-eval][queueStore] Failed to persist new job to Firestore:', jobId);
+        throw new FirestorePersistenceError(
+          `Failed to persist evaluation job ${jobId} to Firestore.`
+        );
       }
     }
     this.localJobs.set(jobId, { ...job });

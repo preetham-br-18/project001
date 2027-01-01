@@ -1,4 +1,8 @@
-import type { AiProviderConfig, AiProviderId } from '../../../types/aiEvaluation.ts';
+import type {
+  AiProviderConfig,
+  AiProviderId,
+  ProviderHealthCheckResult,
+} from '../../../types/aiEvaluation.ts';
 import {
   isModelAllowedUnderStrictFree,
   isProviderSecretConfigured,
@@ -201,6 +205,206 @@ export class OpenAiCompatibleAdapter implements AiProviderAdapter {
         retryable: true,
         message: `${this.providerId} network error: ${msg}`,
       });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async checkHealth(
+    config: AiProviderConfig,
+    strictFreeOnlyMode: boolean,
+    timeoutMs = 10_000
+  ): Promise<ProviderHealthCheckResult> {
+    const checkedAt = new Date().toISOString();
+    if (this.providerId === 'openai' && (strictFreeOnlyMode || config.hardDisabled)) {
+      return {
+        providerId: 'openai',
+        ok: false,
+        status: 'disabled_policy',
+        errorCategory: 'PROVIDER_DISABLED',
+        latencyMs: 0,
+        message: 'OpenAI is hard-disabled under Strict Free-Only Mode.',
+        checkedAt,
+      };
+    }
+    if (this.providerId === 'omnirouter' && !config.enabled) {
+      return {
+        providerId: 'omnirouter',
+        ok: false,
+        status: 'unconfigured',
+        errorCategory: 'PROVIDER_DISABLED',
+        latencyMs: 0,
+        message: 'OmniRouter is disabled pending official HTTPS endpoint verification.',
+        checkedAt,
+      };
+    }
+
+    const apiKey = this.getApiKey();
+    if (!apiKey && config.authMode !== 'none') {
+      return {
+        providerId: this.providerId,
+        ok: false,
+        status: 'missing_key',
+        errorCategory: 'AUTH',
+        latencyMs: 0,
+        message: `${config.secretEnvName} is not configured in server environment.`,
+        checkedAt,
+      };
+    }
+
+    const baseUrlRaw = resolveProviderBaseUrl(config);
+    const urlCheck = validateSafeHttpsBaseUrl(baseUrlRaw);
+    if (!urlCheck.valid || !urlCheck.normalized) {
+      return {
+        providerId: this.providerId,
+        ok: false,
+        status: 'unconfigured',
+        errorCategory: 'INVALID_CONFIG',
+        latencyMs: 0,
+        message: `${this.providerId} endpoint invalid or missing: ${urlCheck.reason}`,
+        checkedAt,
+      };
+    }
+
+    const modelId = config.defaultModel || config.allowedFreeModels[0] || '';
+    const policyCheck = isModelAllowedUnderStrictFree(
+      this.providerId,
+      modelId,
+      config,
+      strictFreeOnlyMode
+    );
+    if (!policyCheck.allowed) {
+      return {
+        providerId: this.providerId,
+        ok: false,
+        status: 'disabled_policy',
+        modelId,
+        errorCategory: 'MODEL_BLOCKED',
+        latencyMs: 0,
+        message: policyCheck.reason || `${this.providerId} model blocked by free-only policy.`,
+        checkedAt,
+      };
+    }
+
+    const endpoint = `${urlCheck.normalized}/chat/completions`;
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (apiKey) {
+      if (config.authMode === 'x-api-key') {
+        headers['x-api-key'] = apiKey;
+      } else {
+        headers['Authorization'] = `Bearer ${apiKey}`;
+      }
+    }
+    if (this.providerId === 'openrouter') {
+      headers['HTTP-Referer'] = 'https://virintern.in';
+      headers['X-Title'] = 'VirIntern AI Evaluation';
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Math.max(3000, Math.min(15_000, timeoutMs)));
+    if (typeof (timer as any).unref === 'function') (timer as any).unref();
+
+    const start = Date.now();
+    try {
+      const res = await this.fetchImpl(endpoint, {
+        method: 'POST',
+        headers,
+        signal: controller.signal,
+        body: JSON.stringify({
+          model: modelId,
+          temperature: 0,
+          max_tokens: 8,
+          messages: [{ role: 'user', content: 'Respond with OK.' }],
+        }),
+      });
+      const latencyMs = Date.now() - start;
+      const bodyText = await res.text();
+      if (!res.ok) {
+        const callErr = classifyHttpError(this.providerId, res.status, bodyText);
+        const mappedStatus: ProviderHealthCheckResult['status'] =
+          callErr.category === 'QUOTA_EXHAUSTED'
+            ? 'quota_exhausted'
+            : callErr.category === 'RATE_LIMITED'
+            ? 'rate_limited'
+            : callErr.category === 'AUTH'
+            ? 'auth_failed'
+            : callErr.category === 'TIMEOUT'
+            ? 'timeout'
+            : 'error';
+        return {
+          providerId: this.providerId,
+          ok: false,
+          status: mappedStatus,
+          modelId,
+          httpStatus: callErr.httpStatus,
+          errorCategory: callErr.category,
+          latencyMs,
+          message: sanitizeErrorMessage(callErr.message),
+          checkedAt,
+        };
+      }
+
+      let parsed: any;
+      try {
+        parsed = JSON.parse(bodyText);
+      } catch {
+        return {
+          providerId: this.providerId,
+          ok: false,
+          status: 'error',
+          modelId,
+          httpStatus: res.status,
+          errorCategory: 'SCHEMA_INVALID',
+          latencyMs,
+          message: `${this.providerId} returned non-JSON response during health check.`,
+          checkedAt,
+        };
+      }
+
+      const content = parsed?.choices?.[0]?.message?.content;
+      const hasContent = Array.isArray(content)
+        ? content.some((p: any) => String(typeof p === 'string' ? p : p?.text || '').trim().length > 0)
+        : String(content || '').trim().length > 0;
+      if (!hasContent) {
+        return {
+          providerId: this.providerId,
+          ok: false,
+          status: 'error',
+          modelId,
+          httpStatus: res.status,
+          errorCategory: 'SCHEMA_INVALID',
+          latencyMs,
+          message: `${this.providerId} returned empty completion during health check.`,
+          checkedAt,
+        };
+      }
+
+      return {
+        providerId: this.providerId,
+        ok: true,
+        status: 'healthy',
+        modelId,
+        httpStatus: res.status,
+        latencyMs,
+        message: `Live API check succeeded via ${modelId}.`,
+        checkedAt,
+      };
+    } catch (err: any) {
+      const latencyMs = Date.now() - start;
+      const msg = sanitizeErrorMessage(err?.message || err);
+      const isTimeout = err?.name === 'AbortError' || /abort|timeout/i.test(msg);
+      return {
+        providerId: this.providerId,
+        ok: false,
+        status: isTimeout ? 'timeout' : 'error',
+        modelId,
+        errorCategory: isTimeout ? 'TIMEOUT' : 'NETWORK',
+        latencyMs,
+        message: isTimeout
+          ? `${this.providerId} health check timed out after ${timeoutMs}ms`
+          : `${this.providerId} health check failed: ${msg}`,
+        checkedAt,
+      };
     } finally {
       clearTimeout(timer);
     }
