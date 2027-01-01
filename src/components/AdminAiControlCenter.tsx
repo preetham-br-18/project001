@@ -48,27 +48,65 @@ export const AdminAiControlCenter: React.FC = () => {
   const [inspectedJob, setInspectedJob] = useState<AiEvaluationJob | null>(null);
   const [inspectedResult, setInspectedResult] = useState<StandardEvaluationResult | null>(null);
   const [loadingInspect, setLoadingInspect] = useState(false);
+  const [liveRefresh, setLiveRefresh] = useState(true);
 
-  const loadOverview = useCallback(async () => {
-    setLoading(true);
+  const loadOverview = useCallback(async (opts?: { silent?: boolean }) => {
+    const silent = Boolean(opts?.silent);
+    if (!silent) setLoading(true);
     try {
       const data = await aiEvaluationService.fetchOverview();
       setOverview(data);
       const omni = data.providers.find((p) => p.providerId === 'omnirouter');
-      if (omni) {
+      if (omni && !silent) {
         setOmniUrlDraft(omni.configuredBaseUrl || '');
         setOmniModelsDraft((omni.allowedFreeModels || []).join(', '));
       }
     } catch (err: any) {
-      setNotice({ type: 'error', text: err?.message || 'Unable to load AI Control Center.' });
+      if (!silent) {
+        setNotice({ type: 'error', text: err?.message || 'Unable to load AI Control Center.' });
+      }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
     loadOverview();
   }, [loadOverview]);
+
+  // Real-time counter updates: auto-poll every 10s when tab is visible + instant SSE event refresh
+  useEffect(() => {
+    if (!liveRefresh) return;
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const triggerSilentRefresh = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        void loadOverview({ silent: true });
+      }, 300);
+    };
+
+    const interval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void loadOverview({ silent: true });
+    }, 10_000);
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void loadOverview({ silent: true });
+      }
+    };
+
+    window.addEventListener('virintern_ai_eval_updated', triggerSilentRefresh);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      clearInterval(interval);
+      if (debounceTimer) clearTimeout(debounceTimer);
+      window.removeEventListener('virintern_ai_eval_updated', triggerSilentRefresh);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [liveRefresh, loadOverview]);
 
   const showSuccess = (text: string) => {
     setNotice({ type: 'success', text });
@@ -272,7 +310,7 @@ export const AdminAiControlCenter: React.FC = () => {
         </p>
         <button
           type="button"
-          onClick={loadOverview}
+          onClick={() => void loadOverview()}
           className="px-4 py-2 rounded-xl bg-[#0A66C2] text-white text-xs font-bold"
         >
           Retry
@@ -394,7 +432,25 @@ export const AdminAiControlCenter: React.FC = () => {
 
             <button
               type="button"
-              onClick={loadOverview}
+              onClick={() => setLiveRefresh((v) => !v)}
+              className={`px-3 py-2 rounded-xl text-xs font-bold border transition flex items-center gap-1.5 ${
+                liveRefresh
+                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                  : 'bg-white text-[#666666] border-[#D4D2CD]'
+              }`}
+              title="Toggle automatic 10s live refresh"
+            >
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  liveRefresh ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'
+                }`}
+              />
+              Live: {liveRefresh ? 'ON' : 'OFF'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void loadOverview()}
               className="p-2 rounded-xl border border-[#D4D2CD] text-[#666666] hover:bg-slate-50"
               title="Refresh"
             >
@@ -402,6 +458,17 @@ export const AdminAiControlCenter: React.FC = () => {
             </button>
           </div>
         </div>
+
+        {overview.storageBackend === 'local_ephemeral' && (
+          <div className="rounded-xl px-4 py-2.5 text-xs font-medium border bg-amber-50 border-amber-200 text-amber-900 flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" />
+            <span>
+              Queue storage is currently running in <strong>local memory</strong> because{' '}
+              <code className="font-mono text-[11px]">FIREBASE_SERVICE_ACCOUNT_JSON</code> is not configured on the server.
+              Configure it in your production environment so queued jobs and results persist across serverless instances.
+            </span>
+          </div>
+        )}
 
         {/* Summary KPIs */}
         <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5 pt-2">

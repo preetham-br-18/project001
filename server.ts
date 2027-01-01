@@ -2905,56 +2905,42 @@ app.post('/api/evaluations/submit-and-evaluate', requireAuth, async (req, res) =
     broadcastEvent('submission_updated', subItem);
     broadcastEvent('internship_updated', existingInt);
 
-    // Non-blocking idempotent enqueue for Multi-Provider AI advisory evaluation
-    // (Never alters manual admin 'submitted' status or fails student submission.)
-    if (aiEvalHooks) {
-      try {
-        await aiEvalHooks.enqueueSubmission({
-          task: {
-            taskId,
-            taskNumber,
-            title: projectTitle,
-            objective: typeof task.objective === 'string' ? task.objective : undefined,
-            description: typeof task.description === 'string' ? task.description : undefined,
-            domainId,
-            domainName,
-            difficulty: String(task.difficulty || submission.level || 'Intermediate'),
-            passingScore: Number(task.passingScore || 70),
-            requirements: Array.isArray(task.requirements)
-              ? task.requirements.map((r: unknown) => String(r))
-              : [],
-            evaluationRubric: task.evaluationRubric,
-            submissionMode: task.submissionMode,
-          },
-          submission: {
-            submissionId,
-            userId,
-            userName,
-            userEmail,
-            attemptNumber: Number(subItem.attemptNumber || 1),
-            content: String(subItem.content || ''),
-            githubUrl: String(subItem.githubUrl || ''),
-            projectUrl: String(subItem.projectUrl || ''),
-            driveUrl: String(submission.driveURL || submission.driveUrl || ''),
-            fileUrls: Array.isArray(subItem.fileUrls) ? subItem.fileUrls : [],
-            notes: String(submission.notes || ''),
-            codeSnippet: typeof submission.codeSnippet === 'string' ? submission.codeSnippet : undefined,
-            offerLetterFileName: String(subItem.offerLetterFileName || ''),
-            youtubeProofText: String(subItem.youtubeProofText || ''),
-            socialProofUrl: String(subItem.socialProofUrl || ''),
-            submittedAt: String(subItem.submittedAt || new Date().toISOString()),
-          },
-        });
-      } catch (enqueueErr) {
-        console.warn('[ai-eval] Non-blocking enqueue skipped:', enqueueErr);
-      }
+    // Idempotent enqueue + automatic worker execution for Multi-Provider AI advisory evaluation
+    // (Never alters manual admin 'submitted' status, exposes AI marks, or fails student submission.)
+    let aiEvaluationJob: {
+      jobId: string;
+      status: string;
+      duplicate: boolean;
+      processed: boolean;
+      finalStatus?: string;
+    } | null = null;
+    try {
+      aiEvaluationJob = await triggerAiEvaluationForSubmission({
+        task,
+        submission: {
+          ...submission,
+          ...subItem,
+          driveUrl: String(submission.driveURL || submission.driveUrl || ''),
+          codeSnippet: typeof submission.codeSnippet === 'string' ? submission.codeSnippet : undefined,
+        },
+      });
+    } catch (enqueueErr) {
+      console.warn('[ai-eval] Non-blocking enqueue/trigger failed:', enqueueErr);
     }
 
     return res.json({
       success: true,
       message: 'Submission successfully received and queued for manual admin verification.',
       submission: subItem,
-      internship: existingInt
+      internship: existingInt,
+      aiEvaluationJob: aiEvaluationJob
+        ? {
+            jobId: aiEvaluationJob.jobId,
+            status: aiEvaluationJob.finalStatus || aiEvaluationJob.status,
+            duplicate: aiEvaluationJob.duplicate,
+            queued: true,
+          }
+        : null,
     });
   } catch (error: any) {
     console.error('Submit task error:', error);
@@ -3022,7 +3008,7 @@ app.get('/api/admin/submissions', requireAdmin, (_req, res) => {
 });
 
 // Direct Submission Save Endpoint
-app.post('/api/submissions', requireAuth, (req, res) => {
+app.post('/api/submissions', requireAuth, async (req, res) => {
   try {
     const authUser = (req as AuthenticatedRequest).authUser!;
     const isAdminCaller = Boolean((req as AuthenticatedRequest).isAdminCaller);
@@ -3160,7 +3146,45 @@ app.post('/api/submissions', requireAuth, (req, res) => {
 
     broadcastEvent('submission_created', subItem);
     broadcastEvent('submission_updated', subItem);
-    return res.json({ success: true, submission: subItem });
+
+    // Ensure direct /api/submissions writes also idempotently enqueue & trigger AI evaluation
+    let aiEvaluationJob: {
+      jobId: string;
+      status: string;
+      duplicate: boolean;
+      processed: boolean;
+      finalStatus?: string;
+    } | null = null;
+    if (subItem.status === 'submitted' || subItem.status === 'pending_review') {
+      try {
+        aiEvaluationJob = await triggerAiEvaluationForSubmission({
+          task: {
+            taskId: subItem.taskId || `task-${subItem.taskNumber || 1}`,
+            taskNumber: subItem.taskNumber,
+            title: subItem.projectTitle || `Task ${subItem.taskNumber || 1}`,
+            domainId: subItem.domainId || 'general',
+            domainName: subItem.domainName || 'Virtual Internship',
+            difficulty: subItem.level || 'Intermediate',
+          },
+          submission: subItem,
+        });
+      } catch (enqueueErr) {
+        console.warn('[ai-eval] Direct submission enqueue/trigger failed:', enqueueErr);
+      }
+    }
+
+    return res.json({
+      success: true,
+      submission: subItem,
+      aiEvaluationJob: aiEvaluationJob
+        ? {
+            jobId: aiEvaluationJob.jobId,
+            status: aiEvaluationJob.finalStatus || aiEvaluationJob.status,
+            duplicate: aiEvaluationJob.duplicate,
+            queued: true,
+          }
+        : null,
+    });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
   }
@@ -7274,6 +7298,122 @@ let vtuPaymentHooks: VtuPaymentHooks | null = null;
 let ambassadorPaymentHooks: AmbassadorPaymentHooks | null = null;
 let aiEvalHooks: AiEvalHooks | null = null;
 
+async function triggerAiEvaluationForSubmission(params: {
+  task: Record<string, any>;
+  submission: SubmissionStoreItem | Record<string, any>;
+  timeoutMs?: number;
+}): Promise<{
+  jobId: string;
+  status: string;
+  duplicate: boolean;
+  processed: boolean;
+  finalStatus?: string;
+} | null> {
+  if (!aiEvalHooks) return null;
+  const { task } = params;
+  const submission = params.submission as Record<string, any>;
+  const subStatus = String(submission.status || '').toLowerCase();
+  if (subStatus !== 'submitted' && subStatus !== 'pending_review') {
+    return null;
+  }
+  const submissionId = String(submission.submissionId || submission.id || '').trim();
+  const userId = String(submission.userId || '').trim();
+  if (!submissionId || !userId) return null;
+
+  const taskNumber = Number(task.taskNumber || submission.taskNumber || 1);
+  const taskId = String(task.taskId || task.id || submission.taskId || `task-${taskNumber}`);
+  const domainId = String(task.domainId || submission.domainId || 'general');
+  const domainName = String(
+    task.domain || task.domainName || submission.domainName || 'Virtual Internship'
+  );
+  const title = String(task.title || submission.projectTitle || `Task ${taskNumber}`);
+
+  const enq = await aiEvalHooks.enqueueSubmission({
+    task: {
+      taskId,
+      taskNumber,
+      title,
+      objective: typeof task.objective === 'string' ? task.objective : undefined,
+      description: typeof task.description === 'string' ? task.description : undefined,
+      domainId,
+      domainName,
+      difficulty: String(task.difficulty || submission.level || 'Intermediate'),
+      passingScore: Number(task.passingScore || 70),
+      requirements: Array.isArray(task.requirements)
+        ? task.requirements.map((r: unknown) => String(r))
+        : [],
+      learningOutcomes: Array.isArray(task.learningOutcomes)
+        ? task.learningOutcomes.map((l: unknown) => String(l))
+        : undefined,
+      referenceAnswer: typeof task.referenceAnswer === 'string' ? task.referenceAnswer : undefined,
+      question: typeof task.question === 'string' ? task.question : undefined,
+      rubricId: typeof task.rubricId === 'string' ? task.rubricId : undefined,
+      evaluationRubric: task.evaluationRubric,
+      rubricCriteria: Array.isArray(task.rubricCriteria) ? task.rubricCriteria : undefined,
+      submissionMode: task.submissionMode,
+    },
+    submission: {
+      submissionId,
+      userId,
+      userName: String(submission.userName || ''),
+      userEmail: String(submission.userEmail || ''),
+      attemptNumber: Number(submission.attemptNumber || 1),
+      content: String(submission.content || submission.textResponse || ''),
+      githubUrl: String(submission.githubUrl || submission.repositoryURL || ''),
+      projectUrl: String(submission.projectUrl || submission.demoURL || ''),
+      driveUrl: String(submission.driveURL || submission.driveUrl || ''),
+      fileUrls: Array.isArray(submission.fileUrls) ? submission.fileUrls : [],
+      notes: String(submission.notes || ''),
+      codeSnippet:
+        typeof submission.codeSnippet === 'string' ? submission.codeSnippet : undefined,
+      offerLetterFileName: String(submission.offerLetterFileName || ''),
+      youtubeProofText: String(
+        submission.youtubeProofText || submission.youtubeSubscribeProof || ''
+      ),
+      socialProofUrl: String(
+        submission.socialProofUrl || submission.linkedinProofUrl || ''
+      ),
+      submittedAt: String(submission.submittedAt || new Date().toISOString()),
+    },
+  });
+
+  if (!enq) return null;
+
+  // Idempotency: skip automatic re-run if job already exists and is no longer PENDING
+  const shouldProcess = !enq.duplicate || enq.status === 'PENDING';
+  if (!shouldProcess) {
+    return { ...enq, processed: false, finalStatus: enq.status };
+  }
+
+  if (isServerlessRuntime) {
+    // Vercel freezes serverless instances after the HTTP response ends,
+    // so run the worker inline with a safe timeout budget (< maxDuration 30s).
+    const inlineBudgetMs = params.timeoutMs ?? 18_000;
+    const outcome = await Promise.race([
+      aiEvalHooks.processJobNow(enq.jobId, 'vercel-inline-worker').catch((err) => {
+        console.error('[ai-eval] Inline worker execution failed:', err?.message || err);
+        return null;
+      }),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), inlineBudgetMs)),
+    ]);
+    return {
+      ...enq,
+      processed: Boolean(outcome),
+      finalStatus: outcome?.finalStatus || enq.status,
+    };
+  }
+
+  // Persistent Node/Express runtime: trigger immediately in the background
+  // while the 30s sweep timer handles any retries or missed jobs.
+  void aiEvalHooks
+    .processJobNow(enq.jobId, 'express-immediate-worker')
+    .catch((err) => {
+      console.error('[ai-eval] Immediate worker execution failed:', err?.message || err);
+    });
+
+  return { ...enq, processed: false, finalStatus: enq.status };
+}
+
 // =========================================================================
 // RAZORPAY STANDARD CHECKOUT ENDPOINTS
 // =========================================================================
@@ -8795,6 +8935,9 @@ ambassadorPaymentHooks = registerAmbassadorRoutes(app, {
 aiEvalHooks = registerAiEvaluationRoutes(app, {
   requireAuth,
   requireAdmin,
+  onJobUpdated: (evt) => {
+    broadcastEvent('ai_eval_updated', evt, { adminOnly: true });
+  },
   onAdminRevisionPublished: (result, reason, adminEmail) => {
     const sub = submissionsStore.get(result.submissionId);
     if (!sub) return;
@@ -8927,6 +9070,8 @@ function startServer() {
 
   const server = app.listen(port, '0.0.0.0', () => {
     console.log(`Server running at http://0.0.0.0:${port}`);
+    // Start durable AI evaluation background sweep on persistent Node/Express runtimes
+    aiEvalHooks?.startBackgroundWorker(30_000);
   });
 
   server.on('error', (err) => {

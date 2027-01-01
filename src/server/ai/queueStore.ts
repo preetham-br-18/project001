@@ -128,6 +128,7 @@ export interface EnqueueJobResult {
  */
 export class AiQueueStore implements OrchestratorStorePort {
   public readonly mode: 'firestore_rest' | 'local_ephemeral';
+  public readonly serviceAccountConfigured: boolean;
   private cachedToken: { token: string; expiresAt: number } | null = null;
   private readonly forceLocal: boolean;
 
@@ -158,9 +159,13 @@ export class AiQueueStore implements OrchestratorStorePort {
 
   constructor(options: { forceLocal?: boolean } = {}) {
     this.forceLocal = Boolean(options.forceLocal);
-    this.mode = !this.forceLocal && this.isServiceAccountConfigured()
-      ? 'firestore_rest'
-      : 'local_ephemeral';
+    this.serviceAccountConfigured = !this.forceLocal && this.isServiceAccountConfigured();
+    this.mode = this.serviceAccountConfigured ? 'firestore_rest' : 'local_ephemeral';
+    if (this.mode === 'local_ephemeral' && !this.forceLocal && !process.env.NODE_TEST_CONTEXT) {
+      console.warn(
+        '[ai-eval][queueStore] Running in local_ephemeral mode because FIREBASE_SERVICE_ACCOUNT_JSON / GOOGLE_SERVICE_ACCOUNT_JSON is missing or invalid. Queue state will not persist across restarts or serverless instances.'
+      );
+    }
   }
 
   private getServiceAccountJson(): string {
@@ -239,16 +244,31 @@ export class AiQueueStore implements OrchestratorStorePort {
         }).toString(),
         signal: AbortSignal.timeout(5000),
       });
-      if (!tokenRes.ok) return null;
+      if (!tokenRes.ok) {
+        const errBody = await tokenRes.text().catch(() => '');
+        console.error(
+          '[ai-eval][queueStore] Failed to obtain Firestore OAuth access token:',
+          tokenRes.status,
+          errBody.slice(0, 200)
+        );
+        return null;
+      }
       const tokenData: any = await tokenRes.json().catch(() => ({}));
-      if (!tokenData?.access_token) return null;
+      if (!tokenData?.access_token) {
+        console.error('[ai-eval][queueStore] OAuth token response missing access_token.');
+        return null;
+      }
 
       this.cachedToken = {
         token: String(tokenData.access_token),
         expiresAt: Date.now() + Math.max(60, Number(tokenData.expires_in || 3600)) * 1000,
       };
       return this.cachedToken.token;
-    } catch {
+    } catch (err: any) {
+      console.error(
+        '[ai-eval][queueStore] Exception while minting Firestore access token:',
+        err?.message || String(err)
+      );
       return null;
     }
   }
@@ -271,7 +291,17 @@ export class AiQueueStore implements OrchestratorStorePort {
         headers: { Authorization: `Bearer ${token}` },
         signal: AbortSignal.timeout(6000),
       });
-      if (!resp.ok) return null;
+      if (!resp.ok) {
+        if (resp.status !== 404) {
+          const errBody = await resp.text().catch(() => '');
+          console.error(
+            `[ai-eval][queueStore] restGetDoc failed (${collection}/${docId}):`,
+            resp.status,
+            errBody.slice(0, 200)
+          );
+        }
+        return null;
+      }
       const json: any = await resp.json().catch(() => null);
       if (!json?.fields) return null;
       const out: Record<string, any> = {};
@@ -279,7 +309,11 @@ export class AiQueueStore implements OrchestratorStorePort {
         out[k] = decodeValue(v);
       }
       return out as T;
-    } catch {
+    } catch (err: any) {
+      console.error(
+        `[ai-eval][queueStore] restGetDoc error (${collection}/${docId}):`,
+        err?.message || String(err)
+      );
       return null;
     }
   }
@@ -291,7 +325,12 @@ export class AiQueueStore implements OrchestratorStorePort {
     onlyIfNotExists = false
   ): Promise<{ ok: boolean; alreadyExists?: boolean }> {
     const token = await this.getAccessToken();
-    if (!token) return { ok: false };
+    if (!token) {
+      console.error(
+        `[ai-eval][queueStore] restSetDoc skipped (${collection}/${docId}): missing access token.`
+      );
+      return { ok: false };
+    }
     try {
       const fields: Record<string, any> = {};
       for (const [k, v] of Object.entries(data)) {
@@ -316,9 +355,26 @@ export class AiQueueStore implements OrchestratorStorePort {
         if (/ALREADY_EXISTS|exists/i.test(text)) {
           return { ok: false, alreadyExists: true };
         }
+        console.error(
+          `[ai-eval][queueStore] restSetDoc 400 (${collection}/${docId}):`,
+          text.slice(0, 200)
+        );
+        return { ok: false };
+      }
+      if (!resp.ok) {
+        const text = await resp.text().catch(() => '');
+        console.error(
+          `[ai-eval][queueStore] restSetDoc failed (${collection}/${docId}):`,
+          resp.status,
+          text.slice(0, 200)
+        );
       }
       return { ok: resp.ok };
-    } catch {
+    } catch (err: any) {
+      console.error(
+        `[ai-eval][queueStore] restSetDoc error (${collection}/${docId}):`,
+        err?.message || String(err)
+      );
       return { ok: false };
     }
   }
@@ -334,7 +390,15 @@ export class AiQueueStore implements OrchestratorStorePort {
           signal: AbortSignal.timeout(7000),
         }
       );
-      if (!resp.ok) return [];
+      if (!resp.ok) {
+        const text = await resp.text().catch(() => '');
+        console.error(
+          `[ai-eval][queueStore] restListDocs failed (${collection}):`,
+          resp.status,
+          text.slice(0, 200)
+        );
+        return [];
+      }
       const json: any = await resp.json().catch(() => null);
       if (!Array.isArray(json?.documents)) return [];
       return json.documents.map((doc: any) => {
@@ -344,7 +408,11 @@ export class AiQueueStore implements OrchestratorStorePort {
         }
         return out as T;
       });
-    } catch {
+    } catch (err: any) {
+      console.error(
+        `[ai-eval][queueStore] restListDocs error (${collection}):`,
+        err?.message || String(err)
+      );
       return [];
     }
   }
@@ -648,19 +716,25 @@ export class AiQueueStore implements OrchestratorStorePort {
 
   // ---- Idempotent Queue Job Operations ----
   async getJob(jobId: string): Promise<AiEvaluationJob | null> {
-    const local = this.localJobs.get(jobId);
-    if (local) return { ...local };
     if (this.mode === 'firestore_rest') {
       const remote = await this.restGetDoc<AiEvaluationJob>(COL_JOBS, jobId);
-      if (remote) return remote;
+      if (remote) {
+        this.localJobs.set(jobId, { ...remote });
+        return { ...remote };
+      }
     }
+    const local = this.localJobs.get(jobId);
+    if (local) return { ...local };
     return null;
   }
 
   async updateJob(job: AiEvaluationJob): Promise<void> {
     this.localJobs.set(job.jobId, { ...job });
     if (this.mode === 'firestore_rest') {
-      await this.restSetDoc(COL_JOBS, job.jobId, job);
+      const res = await this.restSetDoc(COL_JOBS, job.jobId, job);
+      if (!res.ok) {
+        console.error('[ai-eval][queueStore] Failed to persist updated job to Firestore:', job.jobId);
+      }
     }
   }
 
@@ -735,6 +809,9 @@ export class AiQueueStore implements OrchestratorStorePort {
       if (writeRes.alreadyExists) {
         const winner = await this.getJob(jobId);
         if (winner) return { job: winner, duplicate: true };
+      }
+      if (!writeRes.ok) {
+        console.error('[ai-eval][queueStore] Failed to persist new job to Firestore:', jobId);
       }
     }
     this.localJobs.set(jobId, { ...job });
@@ -828,6 +905,52 @@ export class AiQueueStore implements OrchestratorStorePort {
       timestamp: nowIso,
     });
     return candidate;
+  }
+
+  async claimJobById(
+    jobId: string,
+    workerId: string,
+    leaseDurationMs = 90_000,
+    options: { allowPaused?: boolean } = {}
+  ): Promise<AiEvaluationJob | null> {
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const settings = await this.getSettings();
+    if (!settings.globalAiEnabled || settings.queuePaused) {
+      return null;
+    }
+
+    const job = await this.getJob(jobId);
+    if (!job) return null;
+
+    const eligible =
+      job.status === 'PENDING' ||
+      (job.status === 'RETRY' && Date.parse(job.nextAttemptAt) <= nowMs) ||
+      (job.status === 'PAUSED' &&
+        (options.allowPaused || (Boolean(job.nextAttemptAt) && Date.parse(job.nextAttemptAt) <= nowMs))) ||
+      (job.status === 'PROCESSING' &&
+        Boolean(job.leaseExpiresAt && Date.parse(job.leaseExpiresAt) <= nowMs));
+
+    if (!eligible) {
+      return null;
+    }
+
+    job.status = 'PROCESSING';
+    job.leaseOwner = workerId;
+    job.leaseExpiresAt = new Date(nowMs + leaseDurationMs).toISOString();
+    job.updatedAt = nowIso;
+    await this.updateJob(job);
+    await this.appendAudit({
+      eventId: `audit_${crypto.randomUUID()}`,
+      jobId: job.jobId,
+      submissionId: job.submissionId,
+      action: 'JOB_CLAIMED',
+      actorType: 'worker',
+      actorId: workerId,
+      details: `Job leased until ${job.leaseExpiresAt}.`,
+      timestamp: nowIso,
+    });
+    return job;
   }
 
   // ---- Audit & Error Logs ----

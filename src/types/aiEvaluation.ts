@@ -588,6 +588,16 @@ export interface AiQueueSummaryCounts {
   total: number;
 }
 
+export interface AiControlCenterDiagnostics {
+  storageBackend: 'firestore_rest' | 'local_ephemeral';
+  serviceAccountConfigured: boolean;
+  backgroundWorkerActive: boolean;
+  vercelServerless: boolean;
+  geminiKeyConfigured: boolean;
+  groqKeyConfigured: boolean;
+  openrouterKeyConfigured: boolean;
+}
+
 export interface AiControlCenterOverview {
   settings: AiSystemSettings;
   providers: AiProviderAdminView[];
@@ -597,6 +607,7 @@ export interface AiControlCenterOverview {
   recentAudit: AiEvaluationAuditEvent[];
   storageBackend: 'firestore_rest' | 'local_ephemeral';
   sandboxAdapterStatus: 'disabled_policy' | 'ready_unconfigured' | 'configured';
+  diagnostics?: AiControlCenterDiagnostics;
   generatedAt: string;
 }
 

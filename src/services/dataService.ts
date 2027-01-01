@@ -1277,6 +1277,12 @@ class DataService {
         window.dispatchEvent(new CustomEvent('virintern_leaderboard_updated', { detail: payload }));
       });
 
+      es.addEventListener('ai_eval_updated', (evt) => {
+        const payload = parsePayload(evt as MessageEvent);
+        this.emitLocal('ai_eval_updated', payload);
+        window.dispatchEvent(new CustomEvent('virintern_ai_eval_updated', { detail: payload }));
+      });
+
       es.addEventListener('leaderboard_updated', (evt) => {
         const payload = parsePayload(evt as MessageEvent);
         if (Array.isArray(payload)) {
@@ -3400,46 +3406,92 @@ class DataService {
     filteredAll.unshift(authoritativeSub);
     this.setLocal('submissions', filteredAll);
 
-    if (savedInFirestore) {
-      // Mirror Firestore-confirmed submission to Express server store
-      this.getAuthHeaders()
-        .then((headers) =>
-          fetchWithTimeout(
+    // Trigger backend submission mirror + idempotent AI evaluation queue with full task metadata.
+    // Avoid racing /api/submissions against /api/evaluations/submit-and-evaluate so the job receives
+    // the full task description, requirements, and rubric metadata on first enqueue.
+    const evalPayload = {
+      task: {
+        taskId: taskDetails?.taskId || taskDetails?.id || authoritativeSub.taskId,
+        domainId: taskDetails?.domainId || authoritativeSub.domainId,
+        domain: taskDetails?.domain || authoritativeSub.domainName,
+        taskNumber: taskNum,
+        title: taskDetails?.title || authoritativeSub.projectTitle,
+        objective: (taskDetails as any)?.objective,
+        description: taskDetails?.description,
+        difficulty: taskDetails?.difficulty || authoritativeSub.level || 'Intermediate',
+        passingScore: (taskDetails as any)?.passingScore,
+        requirements: Array.isArray(taskDetails?.requirements) ? taskDetails.requirements : [],
+        rubricCriteria: Array.isArray((taskDetails as any)?.rubricCriteria)
+          ? (taskDetails as any).rubricCriteria
+          : undefined,
+        evaluationRubric: (taskDetails as any)?.evaluationRubric,
+        submissionMode: (taskDetails as any)?.submissionMode,
+      },
+      submission: authoritativeSub,
+    };
+
+    const syncSubmissionAndAiQueue = async () => {
+      const attemptSync = async () => {
+        const headers = await this.getAuthHeaders();
+        const resp = await fetchWithTimeout(
+          '/api/evaluations/submit-and-evaluate',
+          {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(evalPayload),
+          },
+          20000
+        );
+        if (!resp.ok) {
+          throw new Error(`HTTP ${resp.status}`);
+        }
+        return resp;
+      };
+
+      try {
+        await attemptSync();
+        return;
+      } catch (firstErr) {
+        console.warn('[SUBMISSION][ai-eval] Primary enqueue sync failed, retrying once:', {
+          submissionId: authoritativeSub.id,
+          error: (firstErr as Error)?.message || String(firstErr),
+        });
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+
+      try {
+        await attemptSync();
+        return;
+      } catch (retryErr) {
+        console.warn('[SUBMISSION][ai-eval] Retry enqueue sync failed:', {
+          submissionId: authoritativeSub.id,
+          error: (retryErr as Error)?.message || String(retryErr),
+        });
+      }
+
+      if (savedInFirestore) {
+        try {
+          const headers = await this.getAuthHeaders();
+          await fetchWithTimeout(
             '/api/submissions',
             {
               method: 'POST',
               headers,
               body: JSON.stringify(authoritativeSub),
             },
-            2500
-          )
-        )
-        .catch(() => {});
-    }
+            10000
+          );
+        } catch (mirrorErr) {
+          console.warn('[SUBMISSION] Fallback /api/submissions mirror failed:', {
+            submissionId: authoritativeSub.id,
+            error: (mirrorErr as Error)?.message || String(mirrorErr),
+          });
+        }
+      }
+    };
 
-    // Optional non-blocking evaluation sync
-    this.getAuthHeaders()
-      .then((headers) =>
-        fetchWithTimeout(
-          '/api/evaluations/submit-and-evaluate',
-          {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({
-              task: {
-                taskId: taskDetails?.taskId || taskDetails?.id || authoritativeSub.taskId,
-                domainId: taskDetails?.domainId || authoritativeSub.domainId,
-                domain: taskDetails?.domain || authoritativeSub.domainName,
-                taskNumber: taskNum,
-                title: taskDetails?.title || authoritativeSub.projectTitle,
-              },
-              submission: authoritativeSub,
-            }),
-          },
-          2500
-        )
-      )
-      .catch(() => {});
+    void syncSubmissionAndAiQueue();
 
     this.emit(`submissions_${authoritativeSub.userId}`, filteredUserSubs);
     this.emit('submissions', filteredAll);

@@ -17,6 +17,7 @@ import { createInitialProviderHealth } from './circuitBreaker.ts';
 import {
   AiEvaluationOrchestrator,
   buildProviderAdminView,
+  type ProcessJobOutcome,
 } from './orchestrator.ts';
 import {
   isModelAllowedUnderStrictFree,
@@ -40,6 +41,7 @@ export interface AiEvalRoutesDeps {
   requireAdmin: express.RequestHandler;
   store?: AiQueueStore;
   onAdminRevisionPublished?: (result: StandardEvaluationResult, reason: string, adminEmail: string) => void;
+  onJobUpdated?: (event: { jobId: string; submissionId: string; status: string }) => void;
 }
 
 export interface AiEvalHooks {
@@ -47,6 +49,12 @@ export interface AiEvalHooks {
     task: AiEvaluationTaskSnapshot;
     submission: AiEvaluationSubmissionSnapshot;
   }) => Promise<{ jobId: string; status: string; duplicate: boolean } | null>;
+  processJobNow: (jobId: string, workerId?: string) => Promise<ProcessJobOutcome | null>;
+  drainBatch: (
+    maxJobs?: number,
+    workerId?: string
+  ) => Promise<{ processed: number; outcomes: ProcessJobOutcome[]; paused: boolean }>;
+  startBackgroundWorker: (intervalMs?: number) => () => void;
 }
 
 function constantTimeEquals(a: string, b: string): boolean {
@@ -72,6 +80,55 @@ export function registerAiEvaluationRoutes(
   const store = deps.store || defaultAiQueueStore;
   const adapters = createDefaultProviderAdapters();
   const orchestrator = new AiEvaluationOrchestrator({ store, adapters });
+  const inFlightJobs = new Set<string>();
+  let bgWorkerTimer: ReturnType<typeof setInterval> | null = null;
+  let bgSweepRunning = false;
+
+  const isVercelServerless = Boolean(
+    process.env.VERCEL ||
+      process.env.VERCEL_ENV ||
+      process.env.VERCEL_URL ||
+      process.env.VERCEL_REGION ||
+      process.env.NOW_REGION ||
+      process.env.AWS_LAMBDA_FUNCTION_NAME
+  );
+
+  function notifyJobUpdated(jobId: string, submissionId: string, status: string): void {
+    try {
+      deps.onJobUpdated?.({ jobId, submissionId, status });
+    } catch {
+      // Non-blocking SSE notification safeguard
+    }
+  }
+
+  async function processJobNow(
+    jobId: string,
+    workerId = 'auto-worker'
+  ): Promise<ProcessJobOutcome | null> {
+    if (!jobId || inFlightJobs.has(jobId)) {
+      return null;
+    }
+    inFlightJobs.add(jobId);
+    try {
+      const settings = await store.getSettings();
+      if (!settings.globalAiEnabled || settings.queuePaused) {
+        return null;
+      }
+      const claimed = await store.claimJobById(jobId, workerId, settings.leaseDurationMs);
+      if (!claimed) {
+        return null;
+      }
+      notifyJobUpdated(claimed.jobId, claimed.submissionId, claimed.status);
+      const outcome = await orchestrator.processJob(claimed, workerId);
+      notifyJobUpdated(outcome.jobId, outcome.submissionId, outcome.finalStatus);
+      return outcome;
+    } catch (err: any) {
+      console.error(`[ai-eval] Worker error processing ${jobId}:`, err?.message || err);
+      return null;
+    } finally {
+      inFlightJobs.delete(jobId);
+    }
+  }
 
   async function buildOverview(): Promise<AiControlCenterOverview> {
     const settings = await store.getSettings();
@@ -112,6 +169,15 @@ export function registerAiEvaluationRoutes(
       recentAudit,
       storageBackend: store.mode,
       sandboxAdapterStatus: getSandboxAdapterStatus(settings),
+      diagnostics: {
+        storageBackend: store.mode,
+        serviceAccountConfigured: store.serviceAccountConfigured,
+        backgroundWorkerActive: Boolean(bgWorkerTimer),
+        vercelServerless: isVercelServerless,
+        geminiKeyConfigured: adapters.gemini.isSecretConfigured(),
+        groqKeyConfigured: adapters.groq.isSecretConfigured(),
+        openrouterKeyConfigured: adapters.openrouter.isSecretConfigured(),
+      },
       generatedAt: new Date().toISOString(),
     };
   }
@@ -419,7 +485,22 @@ export function registerAiEvaluationRoutes(
       } else {
         return res.status(400).json({ error: 'Unsupported action. Use retry, resume, pause, re_evaluate, or manual_review.' });
       }
-      return res.json({ success: true, job, overview: await buildOverview() });
+      notifyJobUpdated(job.jobId, job.submissionId, job.status);
+
+      // Automatically trigger processing when admin requests retry / resume / re_evaluate
+      if (action === 'retry' || action === 'resume' || action === 're_evaluate') {
+        if (isVercelServerless) {
+          await Promise.race([
+            processJobNow(job.jobId, 'vercel-admin-action-worker'),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 15_000)),
+          ]);
+        } else {
+          void processJobNow(job.jobId, 'express-admin-action-worker');
+        }
+      }
+
+      const refreshedJob = (await store.getJob(job.jobId)) || job;
+      return res.json({ success: true, job: refreshedJob, overview: await buildOverview() });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Job action failed.' });
     }
@@ -467,15 +548,60 @@ export function registerAiEvaluationRoutes(
     if (!settings.globalAiEnabled || settings.queuePaused) {
       return { processed: 0, outcomes: [], paused: true };
     }
-    const outcomes = [];
+    const outcomes: ProcessJobOutcome[] = [];
     for (let i = 0; i < safeMax; i++) {
       const job = await store.claimNextEligibleJob(workerId, settings.leaseDurationMs);
       if (!job) break;
-      const outcome = await orchestrator.processJob(job, workerId);
-      outcomes.push(outcome);
-      if (outcome.finalStatus === 'PAUSED') break; // Stop immediately if all free providers paused
+      if (inFlightJobs.has(job.jobId)) continue;
+      inFlightJobs.add(job.jobId);
+      try {
+        notifyJobUpdated(job.jobId, job.submissionId, job.status);
+        const outcome = await orchestrator.processJob(job, workerId);
+        outcomes.push(outcome);
+        notifyJobUpdated(outcome.jobId, outcome.submissionId, outcome.finalStatus);
+        if (outcome.finalStatus === 'PAUSED') break; // Stop immediately if all free providers paused
+      } finally {
+        inFlightJobs.delete(job.jobId);
+      }
     }
     return { processed: outcomes.length, outcomes, paused: false };
+  }
+
+  function startBackgroundWorker(intervalMs = 30_000): () => void {
+    if (isVercelServerless || process.env.NODE_TEST_CONTEXT || process.env.VIRINTERN_TEST_NO_LISTEN === '1') {
+      return () => {};
+    }
+    if (bgWorkerTimer) {
+      return () => {
+        if (bgWorkerTimer) {
+          clearInterval(bgWorkerTimer);
+          bgWorkerTimer = null;
+        }
+      };
+    }
+    const safeInterval = Math.max(5_000, intervalMs);
+    console.log(`[ai-eval] Background queue worker started (interval=${safeInterval}ms, mode=${store.mode}).`);
+    bgWorkerTimer = setInterval(() => {
+      if (bgSweepRunning) return;
+      bgSweepRunning = true;
+      void drainBatch(3, 'express-bg-worker')
+        .catch((err) => {
+          console.error('[ai-eval] Background worker sweep failed:', err?.message || err);
+        })
+        .finally(() => {
+          bgSweepRunning = false;
+        });
+    }, safeInterval);
+    // Do not keep CLI/test processes alive solely for the background poller
+    if (typeof (bgWorkerTimer as any).unref === 'function') {
+      (bgWorkerTimer as any).unref();
+    }
+    return () => {
+      if (bgWorkerTimer) {
+        clearInterval(bgWorkerTimer);
+        bgWorkerTimer = null;
+      }
+    };
   }
 
   app.post('/api/ai-eval/admin/queue/process-batch', deps.requireAdmin, async (req, res) => {
@@ -493,9 +619,13 @@ export function registerAiEvaluationRoutes(
       return res.status(401).json({ error: 'Unauthorized internal worker trigger.' });
     }
     const jobId = String(req.body?.jobId || '').trim();
-    const job = await store.getJob(jobId);
-    if (!job) return res.status(404).json({ error: 'Job not found.' });
-    const outcome = await orchestrator.processJob(job, 'functions-v2-worker');
+    if (!jobId) return res.status(400).json({ error: 'jobId is required.' });
+    const existing = await store.getJob(jobId);
+    if (!existing) return res.status(404).json({ error: 'Job not found.' });
+    const outcome = await processJobNow(jobId, 'functions-v2-worker');
+    if (!outcome) {
+      return res.json({ success: true, skipped: true, status: existing.status });
+    }
     return res.json({ success: true, outcome });
   });
 
@@ -856,15 +986,19 @@ export function registerAiEvaluationRoutes(
     }
   });
 
-  // ---- Non-blocking hook called by existing submit-and-evaluate route ----
+  // ---- Non-blocking hooks called by existing submission routes & server startup ----
   return {
     async enqueueSubmission({ task, submission }) {
       const res = await store.enqueueJob({ task, submission });
+      notifyJobUpdated(res.job.jobId, res.job.submissionId, res.job.status);
       return {
         jobId: res.job.jobId,
         status: res.job.status,
         duplicate: res.duplicate,
       };
     },
+    processJobNow,
+    drainBatch,
+    startBackgroundWorker,
   };
 }
