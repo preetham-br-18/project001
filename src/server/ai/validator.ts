@@ -7,6 +7,8 @@ import type {
   AiRequirementResult,
   AiRubricDefinition,
   CriterionScoreResult,
+  EvaluationEvidenceSnapshot,
+  EvidenceClassification,
   RubricEvidenceStatus,
   StandardEvaluationResult,
 } from '../../types/aiEvaluation.ts';
@@ -21,6 +23,8 @@ export interface RawProviderEvaluationInput {
   fallbackUsed: boolean;
   githubEvidenceFetched?: boolean;
   sandboxEvidenceAttached: boolean;
+  evidenceSnapshot?: EvaluationEvidenceSnapshot | null;
+  evidenceClassification?: EvidenceClassification;
   jobId?: string;
 }
 
@@ -273,15 +277,23 @@ export function validateAndStandardizeEvaluation(
     );
   }
 
-  const allowedReqStatuses = new Set(['verified', 'unmet', 'unable_to_verify']);
+  const allowedReqStatuses = new Set([
+    'verified',
+    'unmet',
+    'unable_to_verify',
+    'implemented',
+    'partially_implemented',
+    'missing',
+    'unverifiable',
+  ]);
   const requirementResults: AiRequirementResult[] = Array.isArray(parsed.requirementResults)
     ? parsed.requirementResults
         .slice(0, 25)
         .map((item: any, idx: number): AiRequirementResult => {
-          const reqStatusRaw = String(item?.status || 'unable_to_verify').trim().toLowerCase();
+          const reqStatusRaw = String(item?.status || 'unverifiable').trim().toLowerCase();
           const reqStatus = allowedReqStatuses.has(reqStatusRaw)
             ? (reqStatusRaw as AiRequirementResult['status'])
-            : 'unable_to_verify';
+            : 'unverifiable';
           return {
             requirement: String(item?.requirement || rubric.requirements[idx] || `Requirement ${idx + 1}`).trim().slice(0, 300),
             status: reqStatus,
@@ -290,7 +302,7 @@ export function validateAndStandardizeEvaluation(
         })
     : rubric.requirements.map((r) => ({
         requirement: r,
-        status: 'unable_to_verify' as const,
+        status: 'unverifiable' as const,
         feedback: 'Verify directly against criterion breakdown.',
       }));
 
@@ -358,6 +370,10 @@ export function validateAndStandardizeEvaluation(
     fallbackUsed: raw.fallbackUsed,
     githubEvidenceFetched: Boolean(raw.githubEvidenceFetched),
     sandboxEvidenceAttached: raw.sandboxEvidenceAttached,
+    evidenceSnapshot: raw.evidenceSnapshot || null,
+    evidenceClassification: raw.evidenceClassification,
+    missingRequirements: sanitizeStringList(parsed.missingRequirements),
+    potentialInconsistencies: sanitizeStringList(parsed.potentialInconsistencies),
     promptTokens: Math.max(0, Math.round(raw.promptTokens || 0)),
     completionTokens: Math.max(0, Math.round(raw.completionTokens || 0)),
     latencyMs: Math.max(0, Math.round(raw.latencyMs || 0)),

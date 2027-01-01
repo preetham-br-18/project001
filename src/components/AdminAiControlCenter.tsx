@@ -6,17 +6,21 @@ import {
   ArrowUp,
   CheckCircle2,
   Cpu,
+  Eye,
   Lock,
   Pause,
   Play,
   RefreshCw,
   ShieldCheck,
+  X,
   XCircle,
 } from 'lucide-react';
 import type {
   AiControlCenterOverview,
+  AiEvaluationJob,
   AiProviderAdminView,
   AiQueueJobStatus,
+  StandardEvaluationResult,
 } from '../types/aiEvaluation';
 import { aiEvaluationService } from '../services/aiEvaluationService';
 
@@ -37,9 +41,13 @@ export const AdminAiControlCenter: React.FC = () => {
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [jobFilter, setJobFilter] = useState<'ALL' | AiQueueJobStatus>('ALL');
+  const [taskFilter, setTaskFilter] = useState<number | 'ALL'>('ALL');
   const [detailTab, setDetailTab] = useState<'queue' | 'errors' | 'audit'>('queue');
   const [omniUrlDraft, setOmniUrlDraft] = useState('');
   const [omniModelsDraft, setOmniModelsDraft] = useState('');
+  const [inspectedJob, setInspectedJob] = useState<AiEvaluationJob | null>(null);
+  const [inspectedResult, setInspectedResult] = useState<StandardEvaluationResult | null>(null);
+  const [loadingInspect, setLoadingInspect] = useState(false);
 
   const loadOverview = useCallback(async () => {
     setLoading(true);
@@ -219,7 +227,7 @@ export const AdminAiControlCenter: React.FC = () => {
 
   const handleJobAction = async (
     jobId: string,
-    action: 'retry' | 'pause' | 'resume' | 'manual_review'
+    action: 'retry' | 'pause' | 'resume' | 're_evaluate' | 'manual_review'
   ) => {
     setBusy(`job_${jobId}`);
     setNotice(null);
@@ -231,6 +239,20 @@ export const AdminAiControlCenter: React.FC = () => {
       showError(err);
     } finally {
       setBusy(null);
+    }
+  };
+
+  const handleInspectJob = async (job: AiEvaluationJob) => {
+    setInspectedJob(job);
+    setInspectedResult(null);
+    setLoadingInspect(true);
+    try {
+      const res = await aiEvaluationService.fetchSubmissionEvaluation(job.submissionId);
+      setInspectedResult(res.result || null);
+    } catch {
+      setInspectedResult(null);
+    } finally {
+      setLoadingInspect(false);
     }
   };
 
@@ -259,10 +281,11 @@ export const AdminAiControlCenter: React.FC = () => {
     );
   }
 
-  const filteredJobs =
-    jobFilter === 'ALL'
-      ? overview.recentJobs
-      : overview.recentJobs.filter((j) => j.status === jobFilter);
+  const filteredJobs = overview.recentJobs.filter((j) => {
+    const statusOk = jobFilter === 'ALL' || j.status === jobFilter;
+    const taskOk = taskFilter === 'ALL' || j.taskNumber === taskFilter;
+    return statusOk && taskOk;
+  });
 
   const circuitColor = (state: string) =>
     state === 'closed'
@@ -650,21 +673,39 @@ export const AdminAiControlCenter: React.FC = () => {
           </div>
 
           {detailTab === 'queue' && (
-            <div className="flex flex-wrap gap-1">
-              {STATUS_FILTERS.map((st) => (
-                <button
-                  key={st}
-                  type="button"
-                  onClick={() => setJobFilter(st)}
-                  className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border ${
-                    jobFilter === st
-                      ? 'bg-[#E6F0FA] text-[#0A66C2] border-[#0A66C2]'
-                      : 'bg-white text-[#666666] border-[#E0DFDC]'
-                  }`}
-                >
-                  {st}
-                </button>
-              ))}
+            <div className="flex flex-col sm:flex-row flex-wrap gap-2 items-start sm:items-center">
+              <div className="flex flex-wrap gap-1">
+                {(['ALL', 1, 2, 3, 4, 5] as const).map((tk) => (
+                  <button
+                    key={String(tk)}
+                    type="button"
+                    onClick={() => setTaskFilter(tk)}
+                    className={`px-2 py-1 rounded-lg text-[10px] font-bold border ${
+                      taskFilter === tk
+                        ? 'bg-slate-900 text-white border-slate-900'
+                        : 'bg-white text-[#666666] border-[#E0DFDC]'
+                    }`}
+                  >
+                    {tk === 'ALL' ? 'All Tasks' : `Task ${tk}`}
+                  </button>
+                ))}
+              </div>
+              <div className="flex flex-wrap gap-1">
+                {STATUS_FILTERS.map((st) => (
+                  <button
+                    key={st}
+                    type="button"
+                    onClick={() => setJobFilter(st)}
+                    className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border ${
+                      jobFilter === st
+                        ? 'bg-[#E6F0FA] text-[#0A66C2] border-[#0A66C2]'
+                        : 'bg-white text-[#666666] border-[#E0DFDC]'
+                    }`}
+                  >
+                    {st}
+                  </button>
+                ))}
+              </div>
             </div>
           )}
         </div>
@@ -718,14 +759,22 @@ export const AdminAiControlCenter: React.FC = () => {
                       <td className="py-2.5 pr-3">
                         {job.attempts}/{job.maxAttempts}
                       </td>
-                      <td className="py-2.5 flex items-center gap-1.5">
+                      <td className="py-2.5 flex items-center gap-1.5 flex-wrap">
+                        <button
+                          type="button"
+                          onClick={() => handleInspectJob(job)}
+                          className="px-2 py-1 rounded-lg bg-slate-100 text-slate-800 text-[10px] font-bold hover:bg-slate-200 inline-flex items-center gap-1"
+                        >
+                          <Eye className="w-3 h-3" />
+                          Inspect
+                        </button>
                         <button
                           type="button"
                           disabled={busy === `job_${job.jobId}`}
-                          onClick={() => handleJobAction(job.jobId, 'retry')}
+                          onClick={() => handleJobAction(job.jobId, 're_evaluate')}
                           className="px-2 py-1 rounded-lg bg-[#E6F0FA] text-[#0A66C2] text-[10px] font-bold hover:bg-blue-100"
                         >
-                          Retry
+                          Re-evaluate
                         </button>
                         <button
                           type="button"
@@ -805,6 +854,166 @@ export const AdminAiControlCenter: React.FC = () => {
           </div>
         )}
       </div>
+
+      {/* Evidence & Criterion Inspector Modal */}
+      {inspectedJob && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-[#E0DFDC] max-w-3xl w-full max-h-[90vh] overflow-y-auto p-5 sm:p-6 space-y-5 shadow-2xl">
+            <div className="flex items-start justify-between gap-3 border-b border-[#E0DFDC] pb-3">
+              <div>
+                <h3 className="text-base font-extrabold text-[#191919]">
+                  Task #{inspectedJob.taskNumber} Evidence & Evaluation Inspector
+                </h3>
+                <p className="text-[11px] text-[#666666]">
+                  Submission: {inspectedJob.submissionId} · Domain: {inspectedJob.domainId} · Status: {inspectedJob.status}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setInspectedJob(null)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-600"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {(() => {
+              const snap = inspectedResult?.evidenceSnapshot || inspectedJob.evidenceSnapshot;
+              if (!snap) {
+                return (
+                  <div className="rounded-xl bg-slate-50 border border-slate-200 p-4 text-xs text-slate-600">
+                    No evidence snapshot attached to this job yet. Trigger Re-evaluate to collect GitHub, live demo, or Task 1 social evidence.
+                  </div>
+                );
+              }
+              return (
+                <div className="space-y-3">
+                  {snap.evidenceClassification && (
+                    <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold bg-amber-50 border border-amber-200 text-amber-800">
+                      Classification: {snap.evidenceClassification.replace(/_/g, ' ')}
+                    </div>
+                  )}
+
+                  {snap.social && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="rounded-xl border border-slate-200 p-3 text-xs space-y-1">
+                        <div className="font-bold text-slate-900">LinkedIn Verification</div>
+                        <div className="text-[11px] font-semibold text-[#0A66C2]">
+                          Status: {snap.social.linkedin.status} {snap.social.linkedin.verified ? '(Verified)' : '(Unverified)'}
+                        </div>
+                        <p className="text-[11px] text-slate-600">{snap.social.linkedin.reason}</p>
+                        {snap.social.linkedin.screenshotRequired && (
+                          <p className="text-[10px] font-semibold text-amber-700">Screenshot evidence requested.</p>
+                        )}
+                      </div>
+                      <div className="rounded-xl border border-slate-200 p-3 text-xs space-y-1">
+                        <div className="font-bold text-slate-900">YouTube Subscription</div>
+                        <div className="text-[11px] font-semibold text-[#0A66C2]">
+                          Status: {snap.social.youtube.status} {snap.social.youtube.verified ? '(Verified)' : '(Unverified)'}
+                        </div>
+                        <p className="text-[11px] text-slate-600">{snap.social.youtube.reason}</p>
+                      </div>
+                    </div>
+                  )}
+
+                  {snap.github && (
+                    <div className="rounded-xl border border-slate-200 p-3 text-xs space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-slate-900">GitHub Repository Evidence</span>
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-100 text-slate-700">
+                          {snap.github.repositoryStatus || (snap.github.accessible ? 'accessible' : 'unavailable')}
+                        </span>
+                      </div>
+                      {snap.github.repoUrl && (
+                        <div className="text-[11px] text-[#0A66C2] break-all">{snap.github.repoUrl}</div>
+                      )}
+                      {snap.github.accessible ? (
+                        <div className="text-[11px] text-slate-600 space-y-1">
+                          <div>
+                            Branch: {snap.github.defaultBranch || 'main'} · Language: {snap.github.primaryLanguage || 'unknown'} · Tests: {snap.github.hasTests ? 'Yes' : 'No'} · Commits: {snap.github.commitCount ?? 'N/A'}
+                          </div>
+                          <div>Inspected files: {snap.github.sourceFiles.map((f) => f.path).join(', ') || 'None'}</div>
+                        </div>
+                      ) : (
+                        <p className="text-[11px] text-amber-800">{snap.github.unavailableReason}</p>
+                      )}
+                    </div>
+                  )}
+
+                  {snap.demo && (
+                    <div className="rounded-xl border border-slate-200 p-3 text-xs space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-slate-900">Live Demo Validation</span>
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-100 text-slate-700">
+                          {snap.demo.status}{snap.demo.httpStatus ? ` (HTTP ${snap.demo.httpStatus})` : ''}
+                        </span>
+                      </div>
+                      {snap.demo.title && (
+                        <div className="text-[11px] text-slate-700">Title: {snap.demo.title}</div>
+                      )}
+                      {snap.demo.matchesProject === false && (
+                        <div className="text-[11px] font-semibold text-amber-700">
+                          Warning: Live demo content may not match the submitted task topic.
+                        </div>
+                      )}
+                      {snap.demo.unavailableReason && (
+                        <p className="text-[11px] text-slate-600">{snap.demo.unavailableReason}</p>
+                      )}
+                    </div>
+                  )}
+
+                  {snap.documentationSummary && (
+                    <div className="rounded-xl border border-slate-200 p-3 text-[11px] text-slate-700 flex flex-wrap gap-3">
+                      <span>README: <strong>{snap.documentationSummary.hasReadme ? 'Present' : 'Missing'}</strong></span>
+                      <span>Report/Drive Link: <strong>{snap.documentationSummary.hasDriveOrReportUrl ? 'Provided' : 'None'}</strong></span>
+                      <span>Notes Length: <strong>{snap.documentationSummary.notesLength} chars</strong></span>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
+            <div className="space-y-2 border-t border-[#E0DFDC] pt-4">
+              <div className="text-xs font-extrabold text-[#191919]">Criterion-Wise Evaluation</div>
+              {loadingInspect ? (
+                <p className="text-xs text-slate-500">Loading evaluation details...</p>
+              ) : !inspectedResult ? (
+                <p className="text-xs text-slate-500">No completed evaluation record found yet.</p>
+              ) : (
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center gap-3 text-xs">
+                    <span className="font-extrabold text-[#0A66C2]">
+                      Score: {inspectedResult.totalScore} / {inspectedResult.maxTotalMarks}
+                    </span>
+                    <span>Status: <strong>{inspectedResult.status}</strong></span>
+                    <span>Confidence: <strong>{Math.round(inspectedResult.confidence * 100)}%</strong></span>
+                    <span>Evaluator: <strong>{inspectedResult.evaluatorType}</strong></span>
+                  </div>
+                  {inspectedResult.criterionScores.map((c) => (
+                    <div key={c.criterionId} className="rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-[11px] space-y-0.5">
+                      <div className="flex items-center justify-between font-bold text-slate-900">
+                        <span>{c.name}</span>
+                        <span>{c.awardedMarks} / {c.maxMarks} ({c.evidenceStatus})</span>
+                      </div>
+                      <p className="text-slate-600">{c.explanation}</p>
+                    </div>
+                  ))}
+                  {Array.isArray(inspectedResult.missingRequirements) && inspectedResult.missingRequirements.length > 0 && (
+                    <div className="rounded-lg border border-amber-200 bg-amber-50 p-2.5 text-[11px] text-amber-900">
+                      <strong>Missing Requirements:</strong> {inspectedResult.missingRequirements.join('; ')}
+                    </div>
+                  )}
+                  {Array.isArray(inspectedResult.potentialInconsistencies) && inspectedResult.potentialInconsistencies.length > 0 && (
+                    <div className="rounded-lg border border-rose-200 bg-rose-50 p-2.5 text-[11px] text-rose-900">
+                      <strong>Potential Inconsistencies:</strong> {inspectedResult.potentialInconsistencies.join('; ')}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

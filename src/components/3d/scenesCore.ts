@@ -106,7 +106,7 @@ export const buildInternshipWorkspaceScene: SceneBuilder = ({
     {
       kicker: 'Task 03 · Active',
       title: 'API Architecture',
-      metric: 'AI Pre-Check Ready',
+      metric: 'Rubric Verified',
       subline: 'Repo + Live Deployment',
       accentHex: '#38BDF8',
       pos: new THREE.Vector3(2.15, 0.86, 0.35),

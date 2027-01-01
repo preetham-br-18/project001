@@ -12,8 +12,12 @@ import type {
   AiQueueJobStatus,
   AiSystemSettings,
   ConfigurableRubric,
+  EvaluationEvidenceSnapshot,
+  EvidenceClassification,
   GitHubRepositoryEvidence,
+  LiveDemoEvidence,
   StandardEvaluationResult,
+  Task1SocialVerificationSnapshot,
 } from '../../types/aiEvaluation.ts';
 import {
   AiProviderCallError,
@@ -40,7 +44,13 @@ import {
   hasQuotaHeadroom,
   incrementQuotaUsage,
 } from './quotaTracker.ts';
+import { fetchLiveDemoEvidence } from './demoEvidence.ts';
 import { fetchGitHubRepositoryEvidence } from './githubEvidence.ts';
+import {
+  evaluateTask1OverallStatus,
+  verifyLinkedInPostEvidence,
+  verifyYouTubeSubscription,
+} from './socialVerification.ts';
 import {
   buildEvaluationPrompts,
   buildTaskRubric,
@@ -169,6 +179,10 @@ export class AiEvaluationOrchestrator {
   private readonly adapters: Record<AiProviderId, AiProviderAdapter>;
   private readonly sandbox: SandboxExecutionPort;
   private readonly githubFetcher: (url: string) => Promise<GitHubRepositoryEvidence>;
+  private readonly demoFetcher: (
+    url: string,
+    ctx?: { title?: string; description?: string; repoName?: string }
+  ) => Promise<LiveDemoEvidence>;
   private readonly now: () => number;
   private readonly random: () => number;
 
@@ -177,6 +191,10 @@ export class AiEvaluationOrchestrator {
     adapters?: Record<AiProviderId, AiProviderAdapter>;
     sandbox?: SandboxExecutionPort;
     githubFetcher?: (url: string) => Promise<GitHubRepositoryEvidence>;
+    demoFetcher?: (
+      url: string,
+      ctx?: { title?: string; description?: string; repoName?: string }
+    ) => Promise<LiveDemoEvidence>;
     now?: () => number;
     random?: () => number;
   }) {
@@ -184,6 +202,8 @@ export class AiEvaluationOrchestrator {
     this.adapters = params.adapters || createDefaultProviderAdapters();
     this.sandbox = params.sandbox || defaultAiEvidenceOnlySandboxAdapter;
     this.githubFetcher = params.githubFetcher || ((url) => fetchGitHubRepositoryEvidence(url));
+    this.demoFetcher =
+      params.demoFetcher || ((url, ctx) => fetchLiveDemoEvidence(url, ctx));
     this.now = params.now || (() => Date.now());
     this.random = params.random || (() => Math.random());
   }
@@ -333,18 +353,81 @@ export class AiEvaluationOrchestrator {
       job.sandboxEvidenceId = sandboxEvidence.evidenceId;
     }
 
-    // 4b. Safe read-only GitHub evidence fetch for programming/GitHub submissions
-    // so AI inspects actual source/test code instead of just repo name or README.
+    // 4b. Safe read-only GitHub + Live Demo + Task 1 Social evidence collection
     let githubEvidence: GitHubRepositoryEvidence | null = null;
+    let demoEvidence: LiveDemoEvidence | null = null;
+    let socialSnapshot: Task1SocialVerificationSnapshot | null = null;
+
+    if (job.taskNumber === 1) {
+      const linkedinCheck = await verifyLinkedInPostEvidence({
+        postUrl: job.submissionSnapshot.socialProofUrl,
+        taskInstructions: `${job.taskSnapshot.title} ${job.taskSnapshot.description || ''}`,
+        screenshotProvided: (job.submissionSnapshot.fileUrls || []).length > 0,
+      });
+      // OAuth tokens are never persisted in queue jobs; unverified YouTube status routes to manual review
+      const youtubeCheck = await verifyYouTubeSubscription({});
+      socialSnapshot = evaluateTask1OverallStatus({
+        linkedin: linkedinCheck,
+        youtube: youtubeCheck,
+      });
+    }
+
     if (job.trackType === 'programming' && job.submissionSnapshot.githubUrl) {
       githubEvidence = await this.githubFetcher(job.submissionSnapshot.githubUrl);
     }
+
+    if (job.submissionSnapshot.projectUrl) {
+      demoEvidence = await this.demoFetcher(job.submissionSnapshot.projectUrl, {
+        title: job.taskSnapshot.title,
+        description: job.taskSnapshot.description,
+        repoName: githubEvidence?.repo,
+      });
+    }
+
+    let evidenceClassification: EvidenceClassification | undefined;
+    if (
+      githubEvidence?.classification === 'external_service_unavailable' ||
+      demoEvidence?.classification === 'external_service_unavailable'
+    ) {
+      evidenceClassification = 'external_service_unavailable';
+    } else if (
+      githubEvidence?.classification === 'verified_failure' ||
+      demoEvidence?.classification === 'verified_failure'
+    ) {
+      evidenceClassification = 'verified_failure';
+    } else if (
+      githubEvidence?.classification === 'inconclusive_evidence' ||
+      demoEvidence?.classification === 'inconclusive_evidence'
+    ) {
+      evidenceClassification = 'inconclusive_evidence';
+    } else if (
+      githubEvidence?.classification === 'missing_evidence' &&
+      !job.submissionSnapshot.codeSnippet
+    ) {
+      evidenceClassification = 'missing_evidence';
+    }
+
+    const evidenceSnapshot: EvaluationEvidenceSnapshot = {
+      github: githubEvidence,
+      demo: demoEvidence,
+      social: socialSnapshot,
+      evidenceClassification,
+      documentationSummary: {
+        hasReadme: Boolean(githubEvidence?.readmeExcerpt),
+        hasDriveOrReportUrl: Boolean((job.submissionSnapshot.driveUrl || '').trim()),
+        hasNotes: Boolean((job.submissionSnapshot.notes || job.submissionSnapshot.content || '').trim()),
+        notesLength: (job.submissionSnapshot.notes || job.submissionSnapshot.content || '').trim().length,
+      },
+      collectedAt: new Date(this.now()).toISOString(),
+    };
+    job.evidenceSnapshot = evidenceSnapshot;
 
     const prompts = buildEvaluationPrompts({
       task: job.taskSnapshot,
       submission: job.submissionSnapshot,
       rubric,
       githubEvidence,
+      demoEvidence,
       sandboxEvidence,
     });
 
@@ -441,6 +524,8 @@ export class AiEvaluationOrchestrator {
             fallbackUsed: eligibleTried > 1,
             githubEvidenceFetched: Boolean(githubEvidence?.accessible),
             sandboxEvidenceAttached: Boolean(sandboxEvidence),
+            evidenceSnapshot,
+            evidenceClassification,
             jobId: job.jobId,
           },
           job.taskSnapshot,
@@ -525,16 +610,25 @@ export class AiEvaluationOrchestrator {
         await this.store.saveProviderHealth(
           recordCircuitSuccess(health, callResponse.latencyMs, attemptTs)
         );
-        await this.store.saveResult(evalResult);
-
         const lowConfidence = evalResult.confidence < settings.minConfidenceForAutoAdvisory;
-        const needsManual = lowConfidence || evalResult.requiresManualReview;
+        const externalOutage = evidenceClassification === 'external_service_unavailable';
+        const needsManual =
+          lowConfidence ||
+          evalResult.requiresManualReview ||
+          externalOutage ||
+          Boolean(socialSnapshot && !socialSnapshot.overallVerified);
+        if (externalOutage) {
+          evalResult.requiresManualReview = true;
+        }
+        await this.store.saveResult(evalResult);
         job.status = needsManual ? 'MANUAL_REVIEW' : 'COMPLETED';
         job.resultId = evalResult.evaluationId;
         job.lastProviderId = config.providerId;
         job.lastModelUsed = selectedModel;
         job.lastErrorCategory = null;
-        job.lastErrorMessage = evalResult.requiresManualReview
+        job.lastErrorMessage = externalOutage
+          ? 'External repository or demo service was temporarily unavailable — routed to manual review without penalizing student.'
+          : evalResult.requiresManualReview
           ? `${evalResult.unverifiableCriteriaCount} rubric criterion(ia) lacked verifiable evidence and require manual review.`
           : lowConfidence
           ? `Advisory evaluation confidence (${evalResult.confidence}) below threshold (${settings.minConfidenceForAutoAdvisory}).`

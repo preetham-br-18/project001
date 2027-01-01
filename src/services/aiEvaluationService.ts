@@ -99,7 +99,7 @@ export const aiEvaluationService = {
 
   async runJobAction(
     jobId: string,
-    action: 'retry' | 'pause' | 'resume' | 'manual_review'
+    action: 'retry' | 'pause' | 'resume' | 're_evaluate' | 'manual_review'
   ): Promise<{ success: boolean; job: AiEvaluationJob; overview: AiControlCenterOverview }> {
     const headers = await getAuthHeaders();
     const resp = await fetch(`/api/ai-eval/admin/jobs/${encodeURIComponent(jobId)}/action`, {

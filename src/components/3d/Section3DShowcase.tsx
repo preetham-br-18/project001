@@ -28,7 +28,7 @@ const FallbackPanel: React.FC<{ kind: ShowcaseSceneKind; label?: string }> = ({ 
     skills: {
       icon: <ShieldCheck className="w-9 h-9 text-sky-400" />,
       title: 'AI & Rubric Competency Engine',
-      desc: 'Automated rubric pre-checks paired with mentor approval scoring.',
+      desc: 'Post-submission rubric verification paired with mentor review.',
     },
     talent: {
       icon: <Compass className="w-9 h-9 text-sky-400" />,

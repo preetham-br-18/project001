@@ -142,9 +142,22 @@ export interface CriterionScoreResult {
   explanation: string; // Mandatory non-empty justification for awarded marks
 }
 
+export type EvidenceClassification =
+  | 'verified_failure'
+  | 'missing_evidence'
+  | 'external_service_unavailable'
+  | 'inconclusive_evidence';
+
 export interface AiRequirementResult {
   requirement: string;
-  status: 'verified' | 'unmet' | 'unable_to_verify';
+  status:
+    | 'verified'
+    | 'unmet'
+    | 'unable_to_verify'
+    | 'implemented'
+    | 'partially_implemented'
+    | 'missing'
+    | 'unverifiable';
   feedback: string;
 }
 
@@ -180,8 +193,26 @@ export interface GitHubEvidenceFile {
   excerpt: string;
 }
 
+export type GitHubRepositoryStatus =
+  | 'accessible'
+  | 'generic_homepage'
+  | 'invalid_url'
+  | 'not_found'
+  | 'private_or_rate_limited'
+  | 'empty'
+  | 'error';
+
+export interface GitHubCommitSummary {
+  sha: string;
+  message: string;
+  author?: string;
+  date?: string;
+}
+
 export interface GitHubRepositoryEvidence {
   accessible: boolean;
+  repositoryStatus?: GitHubRepositoryStatus;
+  classification?: EvidenceClassification;
   repoUrl: string;
   owner?: string;
   repo?: string;
@@ -189,10 +220,78 @@ export interface GitHubRepositoryEvidence {
   primaryLanguage?: string;
   fileTreeSample: string[];
   hasTests: boolean;
+  commitCount?: number;
+  commits?: GitHubCommitSummary[];
+  isEmpty?: boolean;
+  isGenericHomepage?: boolean;
   readmeExcerpt?: string;
   sourceFiles: GitHubEvidenceFile[];
   unavailableReason?: string;
   fetchedAt: string;
+}
+
+export type DemoEvidenceStatus =
+  | 'verified'
+  | 'not_provided'
+  | 'invalid_url'
+  | 'generic_website'
+  | 'blocked_ssrf'
+  | 'service_unavailable'
+  | 'unreachable';
+
+export interface LiveDemoEvidence {
+  url: string;
+  finalUrl?: string;
+  accessible: boolean;
+  status: DemoEvidenceStatus;
+  classification?: EvidenceClassification;
+  httpStatus?: number;
+  title?: string;
+  metaDescription?: string;
+  textExcerpt?: string;
+  matchesProject?: boolean;
+  unavailableReason?: string;
+  fetchedAt: string;
+}
+
+export interface Task1SocialVerificationSnapshot {
+  linkedin: {
+    status: string;
+    verified: boolean;
+    canonicalUrl?: string;
+    screenshotRequired: boolean;
+    manualReviewRequired: boolean;
+    relevanceAssessment?: string;
+    reason: string;
+    checkedAt: string;
+  };
+  youtube: {
+    status: string;
+    verified: boolean;
+    targetChannelId: string;
+    channelTitle?: string;
+    pagesChecked: number;
+    manualReviewRequired: boolean;
+    reason: string;
+    checkedAt: string;
+  };
+  overallStatus: 'verified' | 'manual_review_required' | 'action_required';
+  overallVerified: boolean;
+  summary: string;
+}
+
+export interface EvaluationEvidenceSnapshot {
+  github?: GitHubRepositoryEvidence | null;
+  demo?: LiveDemoEvidence | null;
+  social?: Task1SocialVerificationSnapshot | null;
+  evidenceClassification?: EvidenceClassification;
+  documentationSummary?: {
+    hasReadme: boolean;
+    hasDriveOrReportUrl: boolean;
+    hasNotes: boolean;
+    notesLength: number;
+  };
+  collectedAt: string;
 }
 
 export interface AiProviderModelConfig {
@@ -368,6 +467,7 @@ export interface AiEvaluationJob {
   }>;
   contentHash: string;
   sandboxEvidenceId?: string | null;
+  evidenceSnapshot?: EvaluationEvidenceSnapshot | null;
   taskSnapshot: AiEvaluationTaskSnapshot;
   submissionSnapshot: AiEvaluationSubmissionSnapshot;
   createdAt: string;
@@ -415,6 +515,10 @@ export interface StandardEvaluationResult {
   fallbackUsed: boolean;
   githubEvidenceFetched: boolean;
   sandboxEvidenceAttached: boolean;
+  evidenceSnapshot?: EvaluationEvidenceSnapshot | null;
+  evidenceClassification?: EvidenceClassification;
+  missingRequirements?: string[];
+  potentialInconsistencies?: string[];
   promptTokens: number;
   completionTokens: number;
   latencyMs: number;

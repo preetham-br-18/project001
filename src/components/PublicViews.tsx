@@ -100,9 +100,9 @@ const PLATFORM_CHAPTERS: PlatformChapter[] = [
     id: 'skills',
     number: '02',
     label: 'Skill Assessment',
-    title: 'AI Pre-Check & Rubric Competency Rings',
+    title: 'Evidence-Based Rubric Competency Rings',
     description:
-      'Validate repositories and live deployments with instant AI rubric scoring before mentor verification. Clear the 70% mastery bar at each stage to unlock the next tier.',
+      'Every submitted repository and live deployment undergoes server-side rubric evaluation and mentor verification. Clear the 70% mastery bar at each stage to unlock the next tier.',
     highlights: ['70/100 Passing Threshold', 'Repository & Demo Checks', 'Actionable Feedback'],
     icon: <ShieldCheck className="w-4 h-4" />,
   },
@@ -547,7 +547,7 @@ export const LandingView: React.FC<{
                 </div>
                 <h3 className="text-lg font-bold text-slate-900">Mentor + AI Rubric Review</h3>
                 <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
-                  Run instant AI pre-checks on your repository and live demo before submitting for
+                  Submit your repository and live demo for structured server-side rubric review and
                   official administrator verification.
                 </p>
               </div>

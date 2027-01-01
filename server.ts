@@ -3498,26 +3498,23 @@ app.post('/api/admin/verify-submission', requireAdmin, (req, res) => {
   }
 });
 
-// Read-only AI Self-Check Preview (never mutates official submissions, evaluations, or leaderboard)
-app.post('/api/gemini/evaluate-task', evalRateLimiter, requireAuth, async (req, res) => {
+// Admin-only server-side task evaluation tool (students cannot request preliminary AI scores)
+app.post('/api/gemini/evaluate-task', evalRateLimiter, requireAdmin, async (req, res) => {
   try {
     const authUser = (req as AuthenticatedRequest).authUser!;
-    const isAdminCaller = Boolean((req as AuthenticatedRequest).isAdminCaller);
     const { task, submission } = req.body || {};
     if (!task) {
       return res.status(400).json({ error: 'Task payload is required.' });
     }
-    if (!isAdminCaller && submission?.userId && String(submission.userId) !== authUser.uid) {
-      return res.status(403).json({ error: 'Cannot run evaluation preview for another student.' });
-    }
     const scopedSubmission = {
       ...(submission || {}),
-      userId: isAdminCaller ? String(submission?.userId || authUser.uid) : authUser.uid,
+      userId: String(submission?.userId || authUser.uid),
     };
     const evaluation = await performEvaluation(task, scopedSubmission);
 
     return res.json({
       success: true,
+      adminOnly: true,
       previewOnly: true,
       evaluation: {
         ...evaluation,

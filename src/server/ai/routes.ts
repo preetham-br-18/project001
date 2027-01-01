@@ -29,6 +29,10 @@ import {
   validateConfigurableRubric,
 } from './rubrics.ts';
 import { getSandboxAdapterStatus } from './sandboxAdapter.ts';
+import {
+  verifyLinkedInPostEvidence,
+  verifyYouTubeSubscription,
+} from './socialVerification.ts';
 import { projectScoresToLegacyCriteriaScores } from './validator.ts';
 
 export interface AiEvalRoutesDeps {
@@ -358,18 +362,23 @@ export function registerAiEvaluationRoutes(
         return res.status(404).json({ error: 'Evaluation job not found.' });
       }
       const nowIso = new Date().toISOString();
-      if (action === 'retry' || action === 'resume') {
+      if (action === 'retry' || action === 'resume' || action === 're_evaluate') {
         job.status = 'PENDING';
         job.nextAttemptAt = nowIso;
         job.leaseOwner = null;
         job.leaseExpiresAt = null;
+        if (action === 're_evaluate') {
+          job.attempts = 0;
+          job.lastErrorCategory = null;
+          job.lastErrorMessage = null;
+        }
         job.updatedAt = nowIso;
         await store.updateJob(job);
         await store.appendAudit({
           eventId: `audit_${crypto.randomUUID()}`,
           jobId: job.jobId,
           submissionId: job.submissionId,
-          action: action === 'retry' ? 'ADMIN_RETRY' : 'ADMIN_RESUME',
+          action: action === 'retry' || action === 're_evaluate' ? 'ADMIN_RETRY' : 'ADMIN_RESUME',
           actorType: 'admin',
           actorId: String(actor),
           details: `Admin queued job for immediate ${action}.`,
@@ -408,7 +417,7 @@ export function registerAiEvaluationRoutes(
           timestamp: nowIso,
         });
       } else {
-        return res.status(400).json({ error: 'Unsupported action. Use retry, resume, pause, or manual_review.' });
+        return res.status(400).json({ error: 'Unsupported action. Use retry, resume, pause, re_evaluate, or manual_review.' });
       }
       return res.json({ success: true, job, overview: await buildOverview() });
     } catch (err: any) {
@@ -519,14 +528,50 @@ export function registerAiEvaluationRoutes(
         return res.status(403).json({ error: 'Forbidden.' });
       }
 
+      const visibleResult = isAdminCaller
+        ? result || null
+        : result && result.published && result.evaluatorType === 'ADMIN_REVIEW'
+        ? result
+        : null;
+
       return res.json({
         submissionId,
-        jobStatus: job?.status || null,
-        jobId: job?.jobId || null,
-        result: result || null,
+        jobStatus: isAdminCaller ? job?.status || null : visibleResult ? 'COMPLETED' : job ? 'IN_REVIEW' : null,
+        jobId: isAdminCaller ? job?.jobId || null : null,
+        result: visibleResult,
       });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Failed to read AI evaluation status.' });
+    }
+  });
+
+  // ---- Task 1 Official Social Verification Routes ----
+  app.post('/api/ai-eval/task1/verify-youtube', deps.requireAuth, async (req, res) => {
+    try {
+      const { oauthAccessToken, targetChannelId, oauthDenied } = req.body || {};
+      const outcome = await verifyYouTubeSubscription({
+        oauthAccessToken: typeof oauthAccessToken === 'string' ? oauthAccessToken : undefined,
+        targetChannelId: typeof targetChannelId === 'string' ? targetChannelId : undefined,
+        oauthDenied: Boolean(oauthDenied),
+      });
+      // Never echo or persist the student's OAuth token
+      return res.json({ success: true, ...outcome });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'YouTube verification failed.' });
+    }
+  });
+
+  app.post('/api/ai-eval/task1/verify-linkedin', deps.requireAuth, async (req, res) => {
+    try {
+      const { postUrl, taskInstructions, screenshotProvided } = req.body || {};
+      const outcome = await verifyLinkedInPostEvidence({
+        postUrl: typeof postUrl === 'string' ? postUrl : undefined,
+        taskInstructions: typeof taskInstructions === 'string' ? taskInstructions : undefined,
+        screenshotProvided: Boolean(screenshotProvided),
+      });
+      return res.json({ success: true, ...outcome });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'LinkedIn verification failed.' });
     }
   });
 

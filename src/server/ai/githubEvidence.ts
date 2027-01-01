@@ -1,4 +1,5 @@
 import type {
+  GitHubCommitSummary,
   GitHubEvidenceFile,
   GitHubRepositoryEvidence,
 } from '../../types/aiEvaluation.ts';
@@ -89,15 +90,39 @@ export async function fetchGitHubRepositoryEvidence(
   fetchImpl: typeof fetch = fetch
 ): Promise<GitHubRepositoryEvidence> {
   const fetchedAt = new Date().toISOString();
-  const parsed = parseGitHubRepoUrl(repoUrl);
+  const rawUrl = String(repoUrl || '').trim();
+
+  // Explicitly detect generic GitHub homepage URLs (e.g. https://github.com/ or https://github.com/user)
+  let isGenericHomepage = false;
+  if (rawUrl) {
+    try {
+      const checkUrl = new URL(rawUrl);
+      const host = checkUrl.hostname.toLowerCase();
+      if (host === 'github.com' || host === 'www.github.com') {
+        const segs = checkUrl.pathname.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
+        if (segs.length < 2) {
+          isGenericHomepage = true;
+        }
+      }
+    } catch {
+      // Malformed URL handled below
+    }
+  }
+
+  const parsed = parseGitHubRepoUrl(rawUrl);
   if (!parsed) {
     return {
       accessible: false,
-      repoUrl: String(repoUrl || '').trim(),
+      repositoryStatus: isGenericHomepage ? 'generic_homepage' : 'invalid_url',
+      classification: rawUrl ? 'verified_failure' : 'missing_evidence',
+      isGenericHomepage,
+      repoUrl: rawUrl,
       fileTreeSample: [],
       hasTests: false,
       sourceFiles: [],
-      unavailableReason: repoUrl
+      unavailableReason: isGenericHomepage
+        ? 'Submitted URL points to the generic GitHub homepage or profile instead of a specific repository (owner/repo).'
+        : rawUrl
         ? 'Provided URL is not a valid public github.com repository link.'
         : 'No GitHub repository URL was submitted.',
       fetchedAt,
@@ -111,20 +136,29 @@ export async function fetchGitHubRepositoryEvidence(
       { headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) }
     );
     if (!metaResp.ok) {
+      const isNotFound = metaResp.status === 404;
+      const isRateOrPrivate = metaResp.status === 403 || metaResp.status === 429;
       return {
         accessible: false,
+        repositoryStatus: isNotFound
+          ? 'not_found'
+          : isRateOrPrivate
+          ? 'private_or_rate_limited'
+          : 'error',
+        classification: isNotFound
+          ? 'verified_failure'
+          : 'external_service_unavailable',
         repoUrl: parsed.normalizedUrl,
         owner: parsed.owner,
         repo: parsed.repo,
         fileTreeSample: [],
         hasTests: false,
         sourceFiles: [],
-        unavailableReason:
-          metaResp.status === 404
-            ? 'Repository not found or is private (HTTP 404).'
-            : metaResp.status === 403 || metaResp.status === 429
-            ? `GitHub API rate limit reached (HTTP ${metaResp.status}). Manual review required.`
-            : `GitHub repository metadata unavailable (HTTP ${metaResp.status}).`,
+        unavailableReason: isNotFound
+          ? 'Repository not found or is private (HTTP 404). Cannot award implementation marks without inspectable code.'
+          : isRateOrPrivate
+          ? `GitHub API rate limit or access restriction reached (HTTP ${metaResp.status}). Temporary external constraint — manual review required.`
+          : `GitHub repository metadata temporarily unavailable (HTTP ${metaResp.status}).`,
         fetchedAt,
       };
     }
@@ -156,6 +190,53 @@ export async function fetchGitHubRepositoryEvidence(
 
     const fileTreeSample = treeEntries.slice(0, 60).map((e) => e.path);
     const hasTests = treeEntries.some((e) => TEST_FILE_RE.test(e.path));
+
+    // Fetch recent commit history (best-effort; never fails entire evaluation on rate limit)
+    let commits: GitHubCommitSummary[] | undefined;
+    let commitCount: number | undefined;
+    try {
+      const commitsResp = await fetchImpl(
+        `${GITHUB_API_BASE}/repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}/commits?per_page=10`,
+        { headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) }
+      );
+      if (commitsResp.ok) {
+        const commitsJson: any = await commitsResp.json().catch(() => null);
+        if (Array.isArray(commitsJson)) {
+          commits = commitsJson.slice(0, 10).map((c: any) => ({
+            sha: String(c?.sha || '').slice(0, 7),
+            message: String(c?.commit?.message || '').split('\n')[0].slice(0, 140),
+            author: c?.commit?.author?.name ? String(c.commit.author.name).slice(0, 80) : undefined,
+            date: c?.commit?.author?.date ? String(c.commit.author.date) : undefined,
+          }));
+          commitCount = commits.length;
+        }
+      }
+    } catch {
+      // Optional commit fetch error ignored cleanly
+    }
+
+    // Explicitly detect empty repositories
+    const repoSizeZero = Number(meta?.size || 0) === 0;
+    if (treeEntries.length === 0 && (repoSizeZero || (treeResp.ok && fileTreeSample.length === 0))) {
+      return {
+        accessible: false,
+        repositoryStatus: 'empty',
+        classification: 'verified_failure',
+        isEmpty: true,
+        repoUrl: parsed.normalizedUrl,
+        owner: parsed.owner,
+        repo: parsed.repo,
+        defaultBranch,
+        primaryLanguage,
+        fileTreeSample: [],
+        hasTests: false,
+        commits,
+        commitCount: commitCount ?? 0,
+        sourceFiles: [],
+        unavailableReason: 'Repository exists but appears empty (no inspectable source files or tree entries).',
+        fetchedAt,
+      };
+    }
 
     // Fetch README excerpt (optional context only — never sole grading evidence)
     let readmeExcerpt: string | undefined;
@@ -215,6 +296,9 @@ export async function fetchGitHubRepositoryEvidence(
     if (sourceFiles.length === 0 && !readmeExcerpt) {
       return {
         accessible: false,
+        repositoryStatus: 'empty',
+        classification: 'inconclusive_evidence',
+        isEmpty: true,
         repoUrl: parsed.normalizedUrl,
         owner: parsed.owner,
         repo: parsed.repo,
@@ -222,6 +306,8 @@ export async function fetchGitHubRepositoryEvidence(
         primaryLanguage,
         fileTreeSample,
         hasTests,
+        commits,
+        commitCount,
         sourceFiles: [],
         unavailableReason:
           'Repository metadata was reachable, but no source files or readable code content could be inspected.',
@@ -231,6 +317,7 @@ export async function fetchGitHubRepositoryEvidence(
 
     return {
       accessible: true,
+      repositoryStatus: 'accessible',
       repoUrl: parsed.normalizedUrl,
       owner: parsed.owner,
       repo: parsed.repo,
@@ -238,6 +325,9 @@ export async function fetchGitHubRepositoryEvidence(
       primaryLanguage,
       fileTreeSample,
       hasTests,
+      commits,
+      commitCount,
+      isEmpty: false,
       readmeExcerpt,
       sourceFiles,
       fetchedAt,
@@ -245,13 +335,15 @@ export async function fetchGitHubRepositoryEvidence(
   } catch (err: any) {
     return {
       accessible: false,
+      repositoryStatus: 'error',
+      classification: 'external_service_unavailable',
       repoUrl: parsed.normalizedUrl,
       owner: parsed.owner,
       repo: parsed.repo,
       fileTreeSample: [],
       hasTests: false,
       sourceFiles: [],
-      unavailableReason: `GitHub evidence fetch failed (${String(err?.message || 'network timeout').slice(0, 120)}).`,
+      unavailableReason: `GitHub evidence fetch temporarily unavailable (${String(err?.message || 'network timeout').slice(0, 120)}). Do not penalize student for temporary external outage.`,
       fetchedAt,
     };
   }

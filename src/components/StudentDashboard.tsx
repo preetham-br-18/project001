@@ -10,7 +10,6 @@ import {
   Clock,
   BookOpen,
   FileText,
-  Sparkles,
   Lock,
   CheckCircle2,
   ExternalLink,
@@ -213,8 +212,6 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   const [submittingTask, setSubmittingTask] = useState(false);
   const [submitError, setSubmitError] = useState('');
   const [submitSuccess, setSubmitSuccess] = useState('');
-  const [aiPreview, setAiPreview] = useState<any>(null);
-  const [runningAiCheck, setRunningAiCheck] = useState(false);
   const formDirtyRef = useRef(false);
   const hydratedKeyRef = useRef('');
 
@@ -633,14 +630,23 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
       setLinkedinUrl(existing?.socialProofUrl || existing?.linkedinProofUrl || '');
       const savedYtHandle = existing?.youtubeProofText || existing?.youtubeSubscribeProof || '';
       setYtHandle(savedYtHandle);
-      if (taskNum === 1 && (existing?.youtubeSubscribedVerified || savedYtHandle)) {
+      if (taskNum === 1 && existing?.youtubeSubscribedVerified) {
         setYtVerified({
           verified: true,
-          method: 'proof',
+          status: 'verified',
+          method: 'youtube_oauth_subscriptions_api',
           subscriberName: savedYtHandle || user?.name || undefined,
           message: savedYtHandle
             ? `YouTube subscription verified for ${savedYtHandle}.`
             : 'YouTube community subscription verified.',
+        });
+      } else if (taskNum === 1 && savedYtHandle) {
+        setYtVerified({
+          verified: false,
+          status: 'manual_review_required',
+          method: 'manual_review',
+          subscriberName: savedYtHandle,
+          message: `YouTube handle "${savedYtHandle}" submitted — awaiting OAuth verification or admin manual review.`,
         });
       } else {
         setYtVerified(null);
@@ -654,7 +660,6 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
     hydratedKeyRef.current = '';
     setSubmitError('');
     setSubmitSuccess('');
-    setAiPreview(null);
     const existing = getTaskSubmission(selectedTaskNum);
     applySubmissionToForm(existing, selectedTaskNum);
     if (existing) {
@@ -881,44 +886,6 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
     }
   };
 
-  const handleAiSelfCheck = async () => {
-    if (!activeTask || !user || !internship) return;
-    setRunningAiCheck(true);
-    setAiPreview(null);
-    try {
-      const headers = await dataService.getAuthHeaders();
-      const res = await fetch('/api/gemini/evaluate-task', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          task: activeTask,
-          submission: {
-            userId: user.uid,
-            userName: user.name,
-            userEmail: user.email,
-            domainId: internship.domainId,
-            domainName: internship.domainName,
-            taskNumber: activeTask.taskNumber,
-            content: notes,
-            githubUrl,
-            projectUrl,
-            driveURL: driveUrl,
-            youtubeProofText: ytHandle,
-            socialProofUrl: linkedinUrl,
-          },
-        }),
-      });
-      const data = await res.json();
-      if (res.ok && data.evaluation) {
-        setAiPreview(data.evaluation);
-      }
-    } catch {
-      // ignore optional preview error
-    } finally {
-      setRunningAiCheck(false);
-    }
-  };
-
   const handleSubmitTask = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submittingTask || !internship || !activeTask) return;
@@ -997,10 +964,12 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
             : undefined,
           offerLetterVerified: isTask1 ? true : undefined,
           socialProofUrl: cleaned.linkedinUrl || undefined,
-          socialShareVerified: isTask1 ? Boolean(cleaned.linkedinUrl) : undefined,
+          socialShareVerified: isTask1 ? Boolean(existing?.socialShareVerified) : undefined,
           youtubeProofText: ytProofValue,
           youtubeSubscribeProof: ytProofValue,
-          youtubeSubscribedVerified: isTask1 ? true : undefined,
+          youtubeSubscribedVerified: isTask1
+            ? Boolean(ytVerified?.verified || existing?.youtubeSubscribedVerified)
+            : undefined,
         },
         activeTask
       );
@@ -2237,11 +2206,19 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                                         className="min-h-[40px] px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
                                       >
                                         <RefreshCw className={`w-3.5 h-3.5 ${verifyingYt ? 'animate-spin' : ''}`} />
-                                        {verifyingYt ? 'Checking...' : 'Auto-Verify Subscription'}
+                                        {verifyingYt ? 'Checking...' : 'Verify with Google'}
                                       </button>
                                     </div>
                                     {ytVerified && (
-                                      <p className="text-xs font-medium text-emerald-700">
+                                      <p
+                                        className={`text-xs font-medium ${
+                                          ytVerified.verified
+                                            ? 'text-emerald-700'
+                                            : ytVerified.status === 'not_subscribed'
+                                            ? 'text-rose-700'
+                                            : 'text-amber-700'
+                                        }`}
+                                      >
                                         {ytVerified.message}
                                       </p>
                                     )}
@@ -2333,29 +2310,6 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                                 />
                               </div>
 
-                              {aiPreview && (
-                                <div className="rounded-lg border border-indigo-200 bg-indigo-50/50 p-4 space-y-2 text-xs">
-                                  <div className="flex items-center justify-between">
-                                    <span className="font-semibold text-indigo-900 tabular-nums">
-                                      AI Pre-Check Score: {aiPreview.totalScore ?? aiPreview.score}/100
-                                    </span>
-                                    <span className="font-semibold text-indigo-700">
-                                      {aiPreview.grade}
-                                    </span>
-                                  </div>
-                                  {Array.isArray(aiPreview.improvementSuggestions) &&
-                                    aiPreview.improvementSuggestions.length > 0 && (
-                                      <ul className="list-disc pl-4 text-indigo-800 space-y-0.5">
-                                        {aiPreview.improvementSuggestions
-                                          .slice(0, 3)
-                                          .map((s: string, i: number) => (
-                                            <li key={i}>{s}</li>
-                                          ))}
-                                      </ul>
-                                    )}
-                                </div>
-                              )}
-
                               <div className="flex flex-wrap items-center gap-2.5 pt-1">
                                 <button
                                   type="submit"
@@ -2375,18 +2329,6 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                                     ? `Resubmit Task ${activeTask.taskNumber}`
                                     : `Submit Task ${activeTask.taskNumber} for Verification`}
                                 </button>
-
-                                {activeTask.taskNumber > 1 && (
-                                  <button
-                                    type="button"
-                                    disabled={runningAiCheck}
-                                    onClick={handleAiSelfCheck}
-                                    className="min-h-[42px] inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-800 cursor-pointer"
-                                  >
-                                    <Sparkles className="w-3.5 h-3.5 text-indigo-600" />
-                                    {runningAiCheck ? 'Evaluating...' : 'Run AI Pre-Check'}
-                                  </button>
-                                )}
                               </div>
                             </form>
                           )}

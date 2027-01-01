@@ -393,25 +393,34 @@ describe('VirIntern Enterprise Security Audit Suite', () => {
     const claimsAdminAudit = await reqJson('GET', '/api/admin/audit-logs', { token: TOKEN_CLAIMS_ADMIN });
     assert.equal(claimsAdminAudit.status, 200);
 
-    // AI evaluate-task requires auth, blocks cross-user preview, and stays strictly read-only
-    const evalCross = await reqJson('POST', '/api/gemini/evaluate-task', {
-      token: TOKEN_STUDENT_A,
-      body: {
-        task: { id: 't1', title: 'Build API', description: 'Build a secure API', requirements: ['Auth check'] },
-        submission: { userId: STUDENT_B_UID, githubUrl: 'https://github.com/test/repo', notes: 'Detailed architecture notes' },
-      },
-    });
-    assert.equal(evalCross.status, 403);
-
-    const evalPreview = await reqJson('POST', '/api/gemini/evaluate-task', {
+    // AI evaluate-task is strictly admin-only; students cannot trigger preliminary AI evaluations
+    const evalStudentBlocked = await reqJson('POST', '/api/gemini/evaluate-task', {
       token: TOKEN_STUDENT_A,
       body: {
         task: { id: 't1', title: 'Build API', description: 'Build a secure API', requirements: ['Auth check'] },
         submission: { userId: STUDENT_A_UID, githubUrl: 'https://github.com/test/repo', notes: 'Detailed architecture notes covering validation and auth' },
       },
     });
-    assert.equal(evalPreview.status, 200);
-    assert.equal(evalPreview.data.previewOnly, true);
+    assert.equal(evalStudentBlocked.status, 403);
+
+    const evalCrossBlocked = await reqJson('POST', '/api/gemini/evaluate-task', {
+      token: TOKEN_STUDENT_A,
+      body: {
+        task: { id: 't1', title: 'Build API', description: 'Build a secure API', requirements: ['Auth check'] },
+        submission: { userId: STUDENT_B_UID, githubUrl: 'https://github.com/test/repo', notes: 'Detailed architecture notes' },
+      },
+    });
+    assert.equal(evalCrossBlocked.status, 403);
+
+    const evalAdminAllowed = await reqJson('POST', '/api/gemini/evaluate-task', {
+      token: TOKEN_CLAIMS_ADMIN,
+      body: {
+        task: { id: 't1', title: 'Build API', description: 'Build a secure API', requirements: ['Auth check'] },
+        submission: { userId: STUDENT_A_UID, githubUrl: 'https://github.com/test/repo', notes: 'Detailed architecture notes covering validation and auth' },
+      },
+    });
+    assert.equal(evalAdminAllowed.status, 200);
+    assert.equal(evalAdminAllowed.data.adminOnly, true);
     const evalsAfterPreview = await reqJson('GET', `/api/evaluations/user/${STUDENT_A_UID}`, { token: TOKEN_STUDENT_A });
     assert.equal(evalsAfterPreview.data.evaluations.length, 0);
   });

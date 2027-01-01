@@ -8,6 +8,7 @@ import type {
   ConfigurableRubric,
   GitHubRepositoryEvidence,
   IsolatedSandboxExecutionSummary,
+  LiveDemoEvidence,
   RubricCriterionDefinition,
   RubricDifficultyLevel,
 } from '../../types/aiEvaluation.ts';
@@ -574,9 +575,10 @@ export function buildEvaluationPrompts(params: {
   submission: AiEvaluationSubmissionSnapshot;
   rubric: AiRubricDefinition;
   githubEvidence?: GitHubRepositoryEvidence | null;
+  demoEvidence?: LiveDemoEvidence | null;
   sandboxEvidence?: IsolatedSandboxExecutionSummary | null;
 }): { systemInstruction: string; userPrompt: string; jsonSchema: Record<string, any> } {
-  const { task, submission, rubric, githubEvidence, sandboxEvidence } = params;
+  const { task, submission, rubric, githubEvidence, demoEvidence, sandboxEvidence } = params;
   const maxTextChars = 6000;
   const safeContent = String(submission.content || submission.notes || '').slice(0, maxTextChars);
   const safeCode = String(submission.codeSnippet || '').slice(0, 6000);
@@ -600,6 +602,8 @@ export function buildEvaluationPrompts(params: {
     '- Do NOT exceed any criterion maxMarks. totalScore MUST equal the exact sum of criterionScores[].awardedMarks.',
     '- Every criterion MUST include a clear, evidence-based non-empty explanation.',
     '- If evidence for a criterion is unavailable or cannot be verified, set evidenceStatus="unable_to_verify" and awardedMarks=0 (manual review required).',
+    '- NEVER award marks for URL count, descriptions alone, generic AI text, repository name alone, website availability alone, or unverifiable claims.',
+    '- Do NOT penalize the student for temporary external service outages (rate limits, 5xx errors, timeouts). Flag those criteria as evidenceStatus="unable_to_verify" with awardedMarks=0 for manual review.',
     ...rubric.guidanceNotes.map((n) => `- ${n}`),
     'Respond ONLY with a valid JSON object strictly matching the required schema (no markdown fences).',
   ].join('\n');
@@ -610,8 +614,16 @@ export function buildEvaluationPrompts(params: {
         ? githubEvidence.accessible
           ? [
               '<github_repository_evidence>',
-              `Repository: ${githubEvidence.repoUrl} (branch: ${githubEvidence.defaultBranch || 'main'}, language: ${githubEvidence.primaryLanguage || 'unknown'})`,
+              `Repository: ${githubEvidence.repoUrl} (status: ${githubEvidence.repositoryStatus || 'accessible'}, branch: ${githubEvidence.defaultBranch || 'main'}, language: ${githubEvidence.primaryLanguage || 'unknown'})`,
               `Tests Detected in Tree: ${githubEvidence.hasTests ? 'Yes' : 'No'}`,
+              typeof githubEvidence.commitCount === 'number'
+                ? `Recent Commits Inspected (${githubEvidence.commitCount}): ${
+                    (githubEvidence.commits || [])
+                      .slice(0, 6)
+                      .map((c) => `${c.sha} ${c.message}`)
+                      .join(' | ') || 'None'
+                  }`
+                : 'Recent Commits: Not available',
               `Tree Sample (${githubEvidence.fileTreeSample.length} files): ${githubEvidence.fileTreeSample.slice(0, 35).join(', ')}`,
               githubEvidence.readmeExcerpt ? `README Excerpt:\n${githubEvidence.readmeExcerpt}` : 'README: None',
               `Accessible Source/Test Files (${githubEvidence.sourceFiles.length}):`,
@@ -620,9 +632,29 @@ export function buildEvaluationPrompts(params: {
               ),
               '</github_repository_evidence>',
             ].join('\n')
-          : `<github_repository_evidence>\nACCESSIBLE: FALSE\nReason: ${githubEvidence.unavailableReason || 'Repository could not be inspected.'}\nIMPORTANT: Mark code-dependent criteria as evidenceStatus="unable_to_verify" and awardedMarks=0 unless inline codeSnippet provides verifiable evidence.\n</github_repository_evidence>`
+          : `<github_repository_evidence>\nACCESSIBLE: FALSE\nStatus: ${githubEvidence.repositoryStatus || 'unavailable'}\nClassification: ${githubEvidence.classification || 'inconclusive_evidence'}\nReason: ${githubEvidence.unavailableReason || 'Repository could not be inspected.'}\nIMPORTANT: Mark code-dependent criteria as evidenceStatus="unable_to_verify" and awardedMarks=0 unless inline codeSnippet provides verifiable evidence.\n</github_repository_evidence>`
         : '<github_repository_evidence>\nNo repository snapshot fetched. Rely only on verified inline evidence; mark unverifiable criteria "unable_to_verify".\n</github_repository_evidence>'
       : '';
+
+  const demoBlock = demoEvidence
+    ? [
+        '<live_demo_evidence>',
+        `URL: ${demoEvidence.url || 'None'}`,
+        `Status: ${demoEvidence.status} | Accessible: ${demoEvidence.accessible ? 'YES' : 'NO'}${demoEvidence.httpStatus ? ` | HTTP: ${demoEvidence.httpStatus}` : ''}`,
+        demoEvidence.classification ? `Classification: ${demoEvidence.classification}` : '',
+        demoEvidence.title ? `Page Title: ${demoEvidence.title}` : '',
+        demoEvidence.metaDescription ? `Meta Description: ${demoEvidence.metaDescription}` : '',
+        typeof demoEvidence.matchesProject === 'boolean'
+          ? `Matches Project Topic: ${demoEvidence.matchesProject ? 'YES' : 'NO (potential mismatch)'}`
+          : '',
+        demoEvidence.textExcerpt ? `Visible Content Excerpt: ${demoEvidence.textExcerpt.slice(0, 500)}` : '',
+        demoEvidence.unavailableReason ? `Note: ${demoEvidence.unavailableReason}` : '',
+        'IMPORTANT: Website availability alone does NOT prove required functionality works.',
+        '</live_demo_evidence>',
+      ]
+        .filter(Boolean)
+        .join('\n')
+    : '';
 
   const writtenContextBlock =
     rubric.trackType === 'written'
@@ -652,6 +684,7 @@ export function buildEvaluationPrompts(params: {
     `MARKING RUBRIC (${rubric.totalMaxMarks} Marks Total — Evaluate Every Criterion Independently):\n${criteriaPromptLines.join('\n')}`,
     sandboxBlock,
     githubBlock,
+    demoBlock,
     '<submission_evidence>',
     `GitHub URL: ${submission.githubUrl || 'None'}`,
     `Live Demo / Project URL: ${submission.projectUrl || 'None'}`,
@@ -696,7 +729,18 @@ export function buildEvaluationPrompts(params: {
           type: 'object',
           properties: {
             requirement: { type: 'string' },
-            status: { type: 'string', enum: ['verified', 'unmet', 'unable_to_verify'] },
+            status: {
+              type: 'string',
+              enum: [
+                'implemented',
+                'partially_implemented',
+                'missing',
+                'unverifiable',
+                'verified',
+                'unmet',
+                'unable_to_verify',
+              ],
+            },
             feedback: { type: 'string' },
           },
           required: ['requirement', 'status', 'feedback'],
@@ -705,6 +749,8 @@ export function buildEvaluationPrompts(params: {
       strengths: { type: 'array', items: { type: 'string' } },
       improvementAreas: { type: 'array', items: { type: 'string' } },
       weaknesses: { type: 'array', items: { type: 'string' } },
+      missingRequirements: { type: 'array', items: { type: 'string' } },
+      potentialInconsistencies: { type: 'array', items: { type: 'string' } },
       detailedFeedback: { type: 'string' },
       detectedIssues: { type: 'array', items: { type: 'string' } },
       improvementSuggestions: { type: 'array', items: { type: 'string' } },
