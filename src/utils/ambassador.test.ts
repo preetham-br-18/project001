@@ -1332,4 +1332,144 @@ test('One-step revoke endpoint revokes profile, documents, and public verificati
   }
 });
 
+test('Appointment Letter PDF generates exact A4 portrait (210x297mm) with zero clipping, crisp QR, all sections & clean Page 2 overflow', async () => {
+  const zlib = await import('node:zlib');
+  const { buildAppointmentLetterPdfWithMetrics } = await import('./ambassadorDocumentExport.ts');
+
+  const extractPdfText = (buf: Buffer): string => {
+    const chunks: string[] = [];
+    const raw = buf.toString('latin1');
+    const re = /stream\r?\n([\s\S]*?)\r?\nendstream/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(raw))) {
+      try {
+        const dec = zlib.inflateSync(Buffer.from(m[1], 'latin1')).toString('latin1');
+        const tj = dec.match(/\(((?:\\.|[^\\()])*)\)\s*Tj/g);
+        if (tj) {
+          chunks.push(
+            tj
+              .map((x) => x.replace(/^\(/, '').replace(/\)\s*Tj$/, '').replace(/\\([()\\])/g, '$1'))
+              .join(' ')
+          );
+        }
+      } catch {
+        // non-zlib stream (e.g., image)
+      }
+    }
+    return chunks.join(' ');
+  };
+
+  const baseDoc = {
+    id: 'doc-pdf-1',
+    type: 'appointment_letter' as const,
+    ambassadorDocId: 'amb-pdf-1',
+    ambassadorId: 'VA-2027-0001',
+    name: 'Ananya Deshmukh',
+    college: 'B.M.S. College of Engineering, Bengaluru',
+    university: 'Visvesvaraya Technological University',
+    department: 'Computer Science & Engineering',
+    designation: 'Student Ambassador',
+    cohortName: 'January–March 2027',
+    referralCode: 'ANANYA27',
+    serialNumber: 'VIR-APPT-2027-0001',
+    version: 1,
+    status: 'active' as const,
+    validFrom: '2027-01-01',
+    validUntil: '2027-03-31',
+    issuedAt: '2027-01-02T00:00:00.000Z',
+    issuedBy: 'admin-1',
+    createdAt: '2027-01-02T00:00:00.000Z',
+    updatedAt: '2027-01-02T00:00:00.000Z',
+    verificationUrl: 'https://virintern.in/verify-ambassador/VA-2027-0001',
+    signatoryName: 'Preetham B R',
+    signatoryTitle: 'CEO of VirIntern',
+  };
+
+  // 1. Standard approved appointment letter -> fits cleanly on 1 A4 page above footer
+  const std = await buildAppointmentLetterPdfWithMetrics(baseDoc, DEFAULT_AMBASSADOR_SETTINGS);
+  const stdBuf = Buffer.from(std.pdf.output('arraybuffer'));
+  const stdText = extractPdfText(stdBuf);
+  assert.equal(std.metrics.pageCount, 1);
+  assert.equal(std.metrics.pageWidthMm, 210);
+  assert.equal(std.metrics.pageHeightMm, 297);
+  assert.equal(std.metrics.allSectionsWithinPrintableArea, true);
+  assert.ok(std.metrics.sections[std.metrics.sections.length - 1].bottomY <= std.metrics.contentMaxY);
+  for (const required of [
+    'VIRINTERN',
+    'OFFICIAL APPOINTMENT LETTER',
+    'Ananya Deshmukh',
+    'B.M.S. College of Engineering',
+    'Computer Science & Engineering',
+    'VIR-APPT-2027-0001',
+    'VA-2027-0001',
+    '3 Months',
+    'Hybrid',
+    'ANANYA27',
+    'ROLES & RESPONSIBILITIES',
+    'RECOGNITION & INCENTIVES',
+    'EXPECTATIONS & CODE OF CONDUCT',
+    'Preetham B R',
+    'CEO of VirIntern',
+    'DIGITAL SEAL',
+    'SCAN TO VERIFY',
+    'Verify online: https://virintern.in/verify-ambassador/VA-2027-0001',
+  ]) {
+    assert.ok(stdText.includes(required), `Standard PDF missing required content: ${required}`);
+  }
+  // Exact A4 MediaBox (595.28 x 841.89 pt) & embedded 480x480 crisp QR PNG
+  assert.match(stdBuf.toString('latin1'), /\/MediaBox\s*\[\s*0 0 595\.2[78]\d* 841\.8[89]\d*\s*\]/);
+  assert.match(stdBuf.toString('latin1'), /\/Width\s+480\b/);
+  assert.match(stdBuf.toString('latin1'), /\/Height\s+480\b/);
+
+  // 2. Revoked appointment letter with detailed reason & signatory note -> zero clipping
+  const rev = await buildAppointmentLetterPdfWithMetrics(
+    {
+      ...baseDoc,
+      ambassadorId: 'VA-2027-0002',
+      serialNumber: 'VIR-APPT-2027-0002',
+      verificationUrl: 'https://virintern.in/verify-ambassador/VA-2027-0002',
+      status: 'revoked',
+      revokedReason:
+        'Violation of program guidelines including unauthorized promotional claims and repeated unverified outreach submissions.',
+      signatoryNote: 'Digitally issued record · Revoked after compliance review.',
+    },
+    DEFAULT_AMBASSADOR_SETTINGS
+  );
+  const revText = extractPdfText(Buffer.from(rev.pdf.output('arraybuffer')));
+  assert.equal(rev.metrics.allSectionsWithinPrintableArea, true);
+  assert.ok(revText.includes('REVOKED'));
+  assert.ok(revText.includes('Preetham B R'));
+  assert.ok(revText.includes('Verify online: https://virintern.in/verify-ambassador/VA-2027-0002'));
+
+  // 3. Extreme multi-line content -> cleanly flows onto Page 2 with NO clipping or truncation
+  const ext = await buildAppointmentLetterPdfWithMetrics(
+    {
+      ...baseDoc,
+      ambassadorId: 'VA-2027-0003-LONG',
+      serialNumber: 'VIR-APPT-2027-0003-LONG',
+      verificationUrl: 'https://virintern.in/verify-ambassador/VA-2027-0003-LONG',
+      name: 'Sri Lakshmi Narayana Venkata Subramanyam Reddy',
+      college:
+        'International Institute of Engineering, Applied Sciences, Research, Innovation and Campus Technology Development Studies, Autonomous Campus, Bengaluru, Karnataka',
+      department:
+        'Department of Artificial Intelligence, Machine Learning, Distributed Systems, Robotics and Cloud Infrastructure Engineering (Honors Program)',
+      university: 'State Technological & Applied Research University, South Zone Campus, Bengaluru',
+      status: 'revoked',
+      revokedReason: 'Extended compliance notice verifying multi-page overflow handling without clipping. '.repeat(4),
+      signatoryNote: 'Extended signatory authorization note verifying graceful wrapping above footer. '.repeat(3),
+    },
+    DEFAULT_AMBASSADOR_SETTINGS
+  );
+  const extBuf = Buffer.from(ext.pdf.output('arraybuffer'));
+  const extText = extractPdfText(extBuf);
+  assert.equal(ext.metrics.pageCount, 2, 'Extreme content must cleanly flow to Page 2');
+  assert.equal(ext.metrics.overflowedToMultiplePages, true);
+  assert.equal(ext.metrics.allSectionsWithinPrintableArea, true);
+  assert.ok(extText.includes('Page 1 of 2'));
+  assert.ok(extText.includes('Page 2 of 2'));
+  assert.ok(extText.includes('OFFICIAL APPOINTMENT LETTER (CONTINUED)'));
+  assert.ok(extText.includes('Preetham B R'));
+  assert.ok(extText.includes('Verify online: https://virintern.in/verify-ambassador/VA-2027-0003-LONG'));
+});
+
 

@@ -32,6 +32,7 @@ export const AmbassadorAppointmentLetterModal: React.FC<AmbassadorAppointmentLet
   onClose,
 }) => {
   const [downloading, setDownloading] = useState<'pdf' | 'qr' | null>(null);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
   const [qrUrl, setQrUrl] = useState<string | null>(null);
 
   useEffect(() => {
@@ -53,8 +54,11 @@ export const AmbassadorAppointmentLetterModal: React.FC<AmbassadorAppointmentLet
 
   const handleDownloadPdf = async () => {
     setDownloading('pdf');
+    setDownloadError(null);
     try {
       await downloadAppointmentLetterPdf(doc, settings);
+    } catch (err: any) {
+      setDownloadError(err?.message || 'Unable to generate PDF. Please try again.');
     } finally {
       setDownloading(null);
     }
@@ -115,11 +119,26 @@ export const AmbassadorAppointmentLetterModal: React.FC<AmbassadorAppointmentLet
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 backdrop-blur-sm p-2.5 sm:p-5 overflow-y-auto print:bg-white print:p-0"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 backdrop-blur-sm p-2.5 sm:p-5 overflow-y-auto print:static print:inset-auto print:block print:bg-white print:p-0 print:overflow-visible"
       onClick={onClose}
     >
+      <style>{`
+        @media print {
+          @page { size: A4 portrait; margin: 0; }
+          html, body {
+            width: 210mm;
+            height: auto !important;
+            overflow: visible !important;
+            margin: 0 !important;
+            padding: 0 !important;
+            background: #ffffff !important;
+            -webkit-print-color-adjust: exact;
+            print-color-adjust: exact;
+          }
+        }
+      `}</style>
       <div
-        className="w-full max-w-[820px] max-h-[94vh] flex flex-col rounded-2xl bg-white shadow-2xl border border-slate-200 overflow-hidden print:max-h-none print:max-w-none print:shadow-none print:border-0 print:rounded-none"
+        className="w-full max-w-[820px] max-h-[94vh] flex flex-col rounded-2xl bg-white shadow-2xl border border-slate-200 overflow-hidden print:block print:max-h-none print:max-w-none print:w-[210mm] print:shadow-none print:border-0 print:rounded-none print:overflow-visible"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Modal Action Bar (hidden on print) */}
@@ -178,9 +197,15 @@ export const AmbassadorAppointmentLetterModal: React.FC<AmbassadorAppointmentLet
           </div>
         </div>
 
+        {downloadError && (
+          <div className="px-4 py-2 bg-red-50 border-b border-red-200 text-xs font-medium text-red-700 print:hidden">
+            {downloadError}
+          </div>
+        )}
+
         {/* Scrollable Executive A4 Paper Container */}
         <div className="overflow-y-auto bg-slate-200/80 p-3 sm:p-6 print:overflow-visible print:bg-white print:p-0">
-          <article className="relative mx-auto max-w-[740px] bg-white shadow-xl border border-slate-300/80 overflow-hidden print:shadow-none print:border-0 print:max-w-none">
+          <article className="relative mx-auto w-full max-w-[740px] bg-white shadow-xl border border-slate-300/80 print:shadow-none print:border-0 print:w-[210mm] print:max-w-none print:overflow-visible">
             {/* Subtle Inner Security Border */}
             <div className="pointer-events-none absolute inset-2.5 sm:inset-3.5 border border-[#C9A227]/35 print:inset-2" />
             {/* Subtle Diagonal Geometric Watermark */}
