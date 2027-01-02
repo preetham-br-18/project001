@@ -30,11 +30,14 @@ import type {
   AmbassadorWithdrawalRecord,
 } from '../types';
 
-async function getHeaders(includeAuth = true): Promise<Record<string, string>> {
+async function getHeaders(
+  includeAuth = true,
+  forceRefresh = false
+): Promise<Record<string, string>> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (includeAuth) {
     try {
-      const token = await auth?.currentUser?.getIdToken();
+      const token = await auth?.currentUser?.getIdToken(forceRefresh);
       if (token) headers.Authorization = `Bearer ${token}`;
     } catch {}
   }
@@ -110,11 +113,24 @@ export const ambassadorService = {
     referralCode?: string;
     ambassadorName?: string;
     college?: string;
+    status?: string;
+    reason?: 'inactive' | 'not_found';
   }> {
-    const res = await fetch(`/api/ambassador/validate-code/${encodeURIComponent(code)}`, {
-      cache: 'no-store',
-    });
-    return res.json().catch(() => ({ valid: false }));
+    const clean = String(code || '').trim();
+    if (!clean) return { valid: false, reason: 'not_found' };
+    try {
+      const res = await fetch(`/api/ambassador/validate-code/${encodeURIComponent(clean)}`, {
+        cache: 'no-store',
+      });
+      const data = await res.json().catch(() => ({ valid: false }));
+      return data;
+    } catch (err) {
+      console.warn('[REFERRAL] Network error while validating referral code:', {
+        code: clean,
+        message: err instanceof Error ? err.message : String(err),
+      });
+      return { valid: false };
+    }
   },
 
   async submitApplication(payload: {
@@ -147,23 +163,109 @@ export const ambassadorService = {
     return data;
   },
 
-  async attributeReferral(referralCode: string): Promise<{
+  async attributeReferral(
+    referralCode: string,
+    meta?: {
+      referredName?: string;
+      attributionSource?: 'link' | 'manual_entry' | 'google' | 'google_redirect' | 'email_register';
+      isNewUser?: boolean;
+      accountCreatedAt?: string;
+    }
+  ): Promise<{
     attributed: boolean;
+    code?:
+      | 'auth_required'
+      | 'invalid'
+      | 'inactive'
+      | 'self_referral'
+      | 'duplicate'
+      | 'existing_account'
+      | 'server_error'
+      | 'network_error';
     status?: string;
+    firestoreSynced?: boolean;
+    storageWarning?: string;
     ambassadorName?: string;
+    referral?: AmbassadorReferralRecord;
     error?: string;
   }> {
-    const headers = await getHeaders(true);
-    const res = await fetch('/api/ambassador/referrals/attribute', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ referralCode }),
+    const body = JSON.stringify({
+      referralCode,
+      referredName: meta?.referredName,
+      attributionSource: meta?.attributionSource,
+      isNewUser: meta?.isNewUser,
+      accountCreatedAt: meta?.accountCreatedAt,
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      return { attributed: false, error: data?.error || 'Referral attribution skipped.' };
+
+    const execute = async (forceRefresh: boolean) => {
+      const headers = await getHeaders(true, forceRefresh);
+      const res = await fetch('/api/ambassador/referrals/attribute', {
+        method: 'POST',
+        headers,
+        body,
+      });
+      const data = await res.json().catch(() => ({}));
+      return { res, data };
+    };
+
+    try {
+      let { res, data } = await execute(false);
+      if (res.status === 401 && auth?.currentUser) {
+        ({ res, data } = await execute(true));
+      }
+      if (!res.ok) {
+        console.warn('[REFERRAL] Attribution request rejected:', {
+          referralCode,
+          httpStatus: res.status,
+          code: data?.code,
+          error: data?.error,
+        });
+        return {
+          attributed: false,
+          code: data?.code || (res.status === 401 ? 'auth_required' : 'server_error'),
+          error: data?.error || 'Referral attribution skipped.',
+        };
+      }
+      return data;
+    } catch (err) {
+      console.error('[REFERRAL] Attribution network error:', {
+        referralCode,
+        message: err instanceof Error ? err.message : String(err),
+      });
+      return {
+        attributed: false,
+        code: 'network_error',
+        error: err instanceof Error ? err.message : 'Network error during referral attribution.',
+      };
     }
-    return data;
+  },
+
+  async syncMyReferralStatus(payload: {
+    profileCompleted?: boolean;
+    projectCompleted?: boolean;
+  }): Promise<{
+    synced: boolean;
+    firestoreSynced?: boolean;
+    status?: string;
+    emailVerified?: boolean;
+    profileCompleted?: boolean;
+    projectCompleted?: boolean;
+    reason?: string;
+  }> {
+    try {
+      const headers = await getHeaders(true);
+      const res = await fetch('/api/ambassador/referrals/sync-status', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        return { synced: false };
+      }
+      return await res.json().catch(() => ({ synced: false }));
+    } catch {
+      return { synced: false };
+    }
   },
 
   async requestWithdrawal(payload: {

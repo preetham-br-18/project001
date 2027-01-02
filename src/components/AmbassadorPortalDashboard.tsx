@@ -1888,20 +1888,43 @@ export const AmbassadorPortalDashboard: React.FC<AmbassadorPortalDashboardProps>
             <table className="w-full text-left text-xs">
               <thead className="bg-sky-50/70 text-slate-600 font-semibold border-b border-sky-100">
                 <tr>
-                  <th className="px-5 py-3">Student (Masked)</th>
-                  <th className="px-5 py-3">Status</th>
+                  <th className="px-5 py-3">Student</th>
+                  <th className="px-5 py-3">Verification Status</th>
+                  <th className="px-5 py-3">Referral Status</th>
                   <th className="px-5 py-3">Source</th>
-                  <th className="px-5 py-3 text-right">Date</th>
+                  <th className="px-5 py-3 text-right">Registration Date</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {referrals.map((ref) => {
                   const st =
                     REFERRAL_STATUS_LABEL[ref.status] || REFERRAL_STATUS_LABEL.pending_verification;
+                  const isEmailVerified = Boolean(
+                    ref.emailVerified || ref.status === 'verified' || ref.status === 'converted'
+                  );
+                  const displayName = ref.referredNameMasked || ref.referredEmailMasked || 'student@***';
+                  const showSubEmail =
+                    Boolean(ref.referredNameMasked) &&
+                    Boolean(ref.referredEmailMasked) &&
+                    ref.referredNameMasked !== ref.referredEmailMasked;
                   return (
                     <tr key={ref.id} className="hover:bg-sky-50/30">
-                      <td className="px-5 py-3 font-mono text-slate-800">
-                        {ref.referredEmailMasked || 'student@***'}
+                      <td className="px-5 py-3">
+                        <p className="font-semibold text-slate-800">{displayName}</p>
+                        {showSubEmail && (
+                          <p className="font-mono text-[11px] text-slate-500">
+                            {ref.referredEmailMasked}
+                          </p>
+                        )}
+                      </td>
+                      <td className="px-5 py-3">
+                        <span
+                          className={`font-semibold ${
+                            isEmailVerified ? 'text-emerald-700' : 'text-amber-700'
+                          }`}
+                        >
+                          {isEmailVerified ? 'Email Verified' : 'Pending Verification'}
+                        </span>
                       </td>
                       <td className={`px-5 py-3 font-semibold ${st.className}`}>{st.label}</td>
                       <td className="px-5 py-3 text-slate-600 uppercase">

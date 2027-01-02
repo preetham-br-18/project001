@@ -55,7 +55,7 @@ interface AuthContextValue {
     referralCode?: string;
   }) => Promise<UserProfile>;
   resetPassword: (email: string) => Promise<void>;
-  loginWithGoogle: (role?: UserRole) => Promise<UserProfile | null>;
+  loginWithGoogle: (role?: UserRole, referralCode?: string) => Promise<UserProfile | null>;
   logout: () => Promise<void>;
   refreshUser: () => Promise<void>;
   updateLocalUser: (updated: UserProfile) => void;
@@ -76,6 +76,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   // Prevent race conditions between explicit login/signup/redirect calls and onAuthStateChanged
   const inFlightResolutionRef = useRef<Map<string, Promise<UserProfile>>>(new Map());
+  const inFlightAttributionRef = useRef<Set<string>>(new Set());
   const pendingOverridesRef = useRef<Partial<UserProfile> | null>(null);
   const mountedRef = useRef(true);
 
@@ -108,6 +109,80 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
     return auth;
   };
+
+  const attemptReferralAttribution = useCallback(
+    async (
+      fbUser: FirebaseUser,
+      profile: UserProfile,
+      referralCode: string,
+      attributionSource: 'link' | 'manual_entry' | 'google' | 'google_redirect' | 'email_register',
+      isNewUser: boolean
+    ) => {
+      const cleanCode = referralCode.trim().toUpperCase();
+      if (!cleanCode) return;
+      const lockKey = `${fbUser.uid}:${cleanCode}`;
+      if (inFlightAttributionRef.current.has(lockKey)) return;
+      inFlightAttributionRef.current.add(lockKey);
+
+      try {
+        console.info('[REFERRAL] Attempting server-side attribution', {
+          uid: fbUser.uid,
+          referralCode: cleanCode,
+          attributionSource,
+          isNewUser,
+        });
+        const res = await ambassadorService.attributeReferral(cleanCode, {
+          referredName: profile.name,
+          attributionSource,
+          isNewUser,
+          accountCreatedAt: fbUser.metadata?.creationTime || profile.createdAt,
+        });
+
+        const permanentRejectCodes = new Set([
+          'self_referral',
+          'duplicate',
+          'invalid',
+          'inactive',
+          'existing_account',
+        ]);
+
+        if (res.attributed) {
+          console.info('[REFERRAL] Attribution succeeded', {
+            uid: fbUser.uid,
+            referralCode: cleanCode,
+            status: res.status,
+            firestoreSynced: res.firestoreSynced,
+          });
+          clearPendingReferralCode();
+        } else if (res.code && permanentRejectCodes.has(res.code)) {
+          console.warn('[REFERRAL] Attribution permanently skipped', {
+            uid: fbUser.uid,
+            referralCode: cleanCode,
+            code: res.code,
+            error: res.error,
+          });
+          clearPendingReferralCode();
+        } else {
+          // Keep pending referral code in storage for automatic retry on next load/session sync
+          console.warn('[REFERRAL] Attribution deferred due to transient error; retaining pending code', {
+            uid: fbUser.uid,
+            referralCode: cleanCode,
+            code: res.code,
+            error: res.error,
+          });
+        }
+      } catch (err) {
+        console.error('[REFERRAL] Unexpected attribution error; retaining pending code', {
+          uid: fbUser.uid,
+          referralCode: cleanCode,
+          message: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        inFlightAttributionRef.current.delete(lockKey);
+      }
+    },
+    []
+  );
 
   const resolveAuthenticatedSession = useCallback(
     async (
@@ -276,6 +351,35 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             dataService.syncUserLocalAndServer(resolvedProfile);
             void dataService.saveUser(resolvedProfile);
           }
+
+          // Retry attribution ONLY for newly created accounts (<24h old) where onAuthStateChanged
+          // won the race or a previous network call failed transiently. Existing older accounts are ignored.
+          const pendingAmbassadorRef = readPendingReferralCode();
+          const retryRefCode = mergedOverrides?.referredBy || pendingAmbassadorRef || undefined;
+          const creationMs = fbUser.metadata?.creationTime
+            ? Date.parse(fbUser.metadata.creationTime)
+            : NaN;
+          const isRecentAccount =
+            Number.isFinite(creationMs) && Date.now() - creationMs < 24 * 60 * 60 * 1000;
+          if (retryRefCode && isRecentAccount && options?.source !== 'login') {
+            const attrSource =
+              options?.source === 'redirect'
+                ? 'google_redirect'
+                : options?.source === 'google'
+                ? 'google'
+                : options?.source === 'register'
+                ? 'email_register'
+                : 'link';
+            void attemptReferralAttribution(fbUser, resolvedProfile, retryRefCode, attrSource, false);
+          } else if (fbUser.emailVerified) {
+            void ambassadorService
+              .syncMyReferralStatus({
+                profileCompleted: Boolean(
+                  resolvedProfile.agreementAccepted && resolvedProfile.selectedDomain
+                ),
+              })
+              .catch(() => {});
+          }
         } else {
           // First login/signup: construct and persist initial user profile safely
           const now = new Date().toISOString();
@@ -325,15 +429,26 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             .catch(() => {});
 
           if (effectiveReferredBy) {
+            const attrSource =
+              options?.source === 'redirect'
+                ? 'google_redirect'
+                : options?.source === 'google'
+                ? 'google'
+                : mergedOverrides?.referredBy && !pendingAmbassadorRef
+                ? 'manual_entry'
+                : options?.source === 'register'
+                ? 'email_register'
+                : 'link';
             void dataService
               .trackReferralSignup(effectiveReferredBy, resolvedProfile)
               .catch(() => {});
-            void ambassadorService
-              .attributeReferral(effectiveReferredBy)
-              .finally(() => {
-                if (pendingAmbassadorRef) clearPendingReferralCode();
-              })
-              .catch(() => {});
+            void attemptReferralAttribution(
+              fbUser,
+              resolvedProfile,
+              effectiveReferredBy,
+              attrSource,
+              true
+            );
           }
         }
 
@@ -380,7 +495,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         inFlightResolutionRef.current.delete(uid);
       }
     },
-    [persistSessionUser]
+    [attemptReferralAttribution, persistSessionUser]
   );
 
   useEffect(() => {
@@ -411,11 +526,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           if (rawRole === 'company') pendingRole = 'company';
           sessionStorage.removeItem(PENDING_GOOGLE_ROLE_KEY);
         } catch {}
-        pendingOverridesRef.current = { role: pendingRole };
+        const pendingRefFromRedirect = readPendingReferralCode() || undefined;
+        pendingOverridesRef.current = {
+          role: pendingRole,
+          referredBy: pendingRefFromRedirect,
+        };
         try {
           await resolveAuthenticatedSession(redirectCred.user, {
             source: 'redirect',
-            overrides: { role: pendingRole },
+            overrides: { role: pendingRole, referredBy: pendingRefFromRedirect },
           });
           console.info('[AUTH] Login completed', {
             uid: redirectCred.user.uid,
@@ -662,14 +781,21 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  const loginWithGoogle = async (role: UserRole = 'student'): Promise<UserProfile | null> => {
+  const loginWithGoogle = async (
+    role: UserRole = 'student',
+    referralCode?: string
+  ): Promise<UserProfile | null> => {
     const firebaseAuth = assertFirebaseAuthReady();
     const requestedRole: UserRole = role === 'company' ? 'company' : 'student';
+    const effectiveRef = referralCode?.trim().toUpperCase() || readPendingReferralCode() || undefined;
 
     setAuthError(null);
-    console.info('[AUTH] Login started', { method: 'google' });
+    console.info('[AUTH] Login started', { method: 'google', hasReferral: Boolean(effectiveRef) });
 
-    const overrides: Partial<UserProfile> = { role: requestedRole };
+    const overrides: Partial<UserProfile> = {
+      role: requestedRole,
+      referredBy: effectiveRef,
+    };
     pendingOverridesRef.current = overrides;
 
     try {
@@ -775,6 +901,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           ? 'company'
           : 'student',
       });
+      if (activeFbUser.emailVerified || (profileLookup.user.agreementAccepted && profileLookup.user.selectedDomain)) {
+        void ambassadorService
+          .syncMyReferralStatus({
+            profileCompleted: Boolean(
+              profileLookup.user.agreementAccepted && profileLookup.user.selectedDomain
+            ),
+          })
+          .catch(() => {});
+      }
     }
   };
 

@@ -38,7 +38,12 @@ import {
   StoreSectionMode,
 } from './utils/storeRouting';
 import { applyRouteSeo } from './utils/seo';
-import { storePendingReferralCode } from './utils/ambassadorUtils';
+import {
+  clearPendingReferralCode,
+  readPendingReferralCode,
+  storePendingReferralCode,
+} from './utils/ambassadorUtils';
+import { ambassadorService } from './services/ambassadorService';
 
 export default function App() {
   const {
@@ -120,6 +125,12 @@ export default function App() {
       targetPath = '/refund-policy';
     }
 
+    const activeRefParam = currentParams.get('ref') || currentParams.get('referral');
+    if (activeRefParam && !targetPath.includes('ref=') && !isAuthenticatedSession) {
+      const sep = targetPath.includes('?') ? '&' : '?';
+      targetPath = `${targetPath}${sep}ref=${encodeURIComponent(activeRefParam.trim().toUpperCase())}`;
+    }
+
     const currentFull = `${window.location.pathname}${window.location.search}`;
     if (currentFull === targetPath) return;
 
@@ -135,11 +146,55 @@ export default function App() {
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const params = new URLSearchParams(window.location.search);
-    const refParam = params.get('ref');
+    const refParam = params.get('ref') || params.get('referral');
+    const storedCode = refParam
+      ? storePendingReferralCode(refParam, { source: 'link' })
+      : readPendingReferralCode();
+
+    if (!storedCode) return;
     if (refParam) {
-      storePendingReferralCode(refParam);
+      console.info('[REFERRAL] Captured referral code from URL', {
+        urlCode: refParam.trim().toUpperCase(),
+        effectiveCode: storedCode,
+      });
     }
-  }, []);
+
+    let cancelled = false;
+    void ambassadorService
+      .validateCode(storedCode)
+      .then((result) => {
+        if (cancelled) return;
+        if (result?.valid) {
+          storePendingReferralCode(result.referralCode || storedCode, {
+            force: true,
+            source: refParam ? 'link' : 'persisted',
+            validated: true,
+            ambassadorName: result.ambassadorName,
+          });
+          console.info('[REFERRAL] Referral code validated', {
+            code: result.referralCode || storedCode,
+            ambassadorName: result.ambassadorName,
+          });
+        } else if (result?.reason === 'inactive' || result?.reason === 'not_found') {
+          console.warn('[REFERRAL] Referral code is invalid or inactive', {
+            code: storedCode,
+            reason: result.reason,
+          });
+          // Only clear if the user explicitly passed a fresh invalid code or server confirms inactive/missing
+          clearPendingReferralCode();
+        }
+      })
+      .catch((err) => {
+        console.warn('[REFERRAL] Referral validation deferred (network issue)', {
+          code: storedCode,
+          message: err instanceof Error ? err.message : String(err),
+        });
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;

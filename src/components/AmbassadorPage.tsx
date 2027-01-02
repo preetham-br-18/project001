@@ -243,25 +243,35 @@ export const AmbassadorPage: React.FC<AmbassadorPageProps> = ({ onOpenAuth }) =>
     await loadLeaderboard({ scope: 'overall', month: getMonthKey(), college: '', cohort: '' });
   }, [loadLeaderboard]);
 
-  const loadPortalData = useCallback(async () => {
-    if (!isSignedIn) {
-      setDashboard(null);
-      setPortalError(null);
-      return;
-    }
-    setLoadingPortal(true);
-    setPortalError(null);
-    try {
-      const data = await ambassadorService.getMyDashboard();
-      setDashboard(data);
-      setSettings({ ...DEFAULT_AMBASSADOR_SETTINGS, ...(data.settings || {}) });
-    } catch (err: any) {
-      setDashboard(null);
-      setPortalError(err?.message || 'Unable to load your Ambassador status right now.');
-    } finally {
-      setLoadingPortal(false);
-    }
-  }, [isSignedIn]);
+  const loadPortalData = useCallback(
+    async (options?: { silent?: boolean }) => {
+      if (!isSignedIn) {
+        setDashboard(null);
+        setPortalError(null);
+        return;
+      }
+      if (!options?.silent) {
+        setLoadingPortal(true);
+        setPortalError(null);
+      }
+      try {
+        const data = await ambassadorService.getMyDashboard();
+        setDashboard(data);
+        setSettings({ ...DEFAULT_AMBASSADOR_SETTINGS, ...(data.settings || {}) });
+        setPortalError(null);
+      } catch (err: any) {
+        if (!options?.silent) {
+          setDashboard(null);
+          setPortalError(err?.message || 'Unable to load your Ambassador status right now.');
+        }
+      } finally {
+        if (!options?.silent) {
+          setLoadingPortal(false);
+        }
+      }
+    },
+    [isSignedIn]
+  );
 
   useEffect(() => {
     void loadPublicData();
@@ -270,6 +280,24 @@ export const AmbassadorPage: React.FC<AmbassadorPageProps> = ({ onOpenAuth }) =>
   useEffect(() => {
     void loadPortalData();
   }, [loadPortalData]);
+
+  // Automatically refresh referral counts and history when Ambassador Portal is active
+  useEffect(() => {
+    if (!isSignedIn || viewTab !== 'portal' || typeof window === 'undefined') return;
+    const refreshSilently = () => {
+      if (document.visibilityState === 'visible') {
+        void loadPortalData({ silent: true });
+      }
+    };
+    const intervalId = window.setInterval(refreshSilently, 15000);
+    window.addEventListener('focus', refreshSilently);
+    document.addEventListener('visibilitychange', refreshSilently);
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', refreshSilently);
+      document.removeEventListener('visibilitychange', refreshSilently);
+    };
+  }, [isSignedIn, viewTab, loadPortalData]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;

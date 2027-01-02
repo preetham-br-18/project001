@@ -1861,6 +1861,19 @@ service cloud.firestore {
       allow create, update, delete: if isAdmin() && isValidId(referralId);
     }
 
+    match /ambassador_referral_codes_public/{code} {
+      // Privacy-safe exact-ID referral code lookup projection (zero PII; list blocked to prevent enumeration)
+      allow get: if isValidId(code);
+      allow list: if false;
+      allow create, update: if isAdmin() &&
+        isValidId(code) &&
+        !('email' in incoming()) &&
+        !('phone' in incoming()) &&
+        !('wallet' in incoming()) &&
+        !('upiId' in incoming());
+      allow delete: if isAdmin() && isValidId(code);
+    }
+
     match /ambassador_leaderboard_public/{entryId} {
       // Privacy-safe sanitized projection only (name, college, rank, verified count, level)
       allow get, list: if true;

@@ -1807,6 +1807,10 @@ export interface AmbassadorReferralRecord {
   referredUserId: string;
   referredEmailMasked?: string;
   referredEmail?: string;
+  referredName?: string;
+  referredNameMasked?: string;
+  emailVerified?: boolean;
+  attributionSource?: 'link' | 'manual_entry' | 'google' | 'google_redirect' | 'email_register';
   status: AmbassadorReferralStatus;
   profileCompleted?: boolean;
   profileCompletedAt?: string;

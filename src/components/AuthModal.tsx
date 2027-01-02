@@ -18,7 +18,11 @@ import { useAuth } from '../contexts/AuthContext';
 import { firebaseConfig } from '../firebase/config';
 import { UserProfile, UserRole } from '../types';
 import { VirInternLogo } from './VirInternLogo';
-import { readPendingReferralCode } from '../utils/ambassadorUtils';
+import {
+  readPendingReferralCode,
+  readPendingReferralMeta,
+  storePendingReferralCode,
+} from '../utils/ambassadorUtils';
 
 interface AuthModalProps {
   isOpen: boolean;
@@ -139,7 +143,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     clearAuthError();
     setSubmitting(true);
     try {
-      const profile = await loginWithGoogle(role);
+      const effectiveRef = referralCode.trim() || readPendingReferralCode() || undefined;
+      if (effectiveRef) {
+        storePendingReferralCode(effectiveRef, { source: 'google' });
+      }
+      const profile = await loginWithGoogle(role, effectiveRef);
       if (profile) {
         onSuccess?.(profile);
         onClose();
@@ -372,11 +380,25 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                       <input
                         type="text"
                         value={referralCode}
-                        onChange={(e) => setReferralCode(e.target.value)}
-                        placeholder="e.g. VIR1234"
+                        onChange={(e) => setReferralCode(e.target.value.toUpperCase())}
+                        placeholder="e.g. AMB-STYL010Z"
                         className="w-full pl-9 pr-3 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#0A66C2]"
                       />
                     </div>
+                    {(() => {
+                      const meta = readPendingReferralMeta();
+                      const shownCode = referralCode.trim().toUpperCase();
+                      if (!shownCode || !meta || meta.code !== shownCode) return null;
+                      return (
+                        <p className="mt-1.5 text-[11px] font-medium text-emerald-700 flex items-center gap-1">
+                          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                          <span>
+                            Referral code <strong>{shownCode}</strong> applied
+                            {meta.ambassadorName ? ` (${meta.ambassadorName})` : ''}.
+                          </span>
+                        </p>
+                      );
+                    })()}
                   </div>
                 )}
 

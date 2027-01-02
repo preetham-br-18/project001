@@ -267,6 +267,20 @@ export function maskEmailForPrivacy(email?: string | null): string {
   return `${visible}***@${domain}`;
 }
 
+/** Formats a referred student's name without unnecessarily exposing full personal details. */
+export function maskNameForPrivacy(name?: string | null, email?: string | null): string {
+  const clean = String(name || '').trim().replace(/\s+/g, ' ');
+  if (clean && clean.toLowerCase() !== 'student' && clean.toLowerCase() !== 'intern') {
+    const parts = clean.split(' ');
+    const first = parts[0].slice(0, 20);
+    if (parts.length >= 2 && parts[parts.length - 1]) {
+      return `${first} ${parts[parts.length - 1][0].toUpperCase()}.`;
+    }
+    return first;
+  }
+  return maskEmailForPrivacy(email);
+}
+
 export function computeAchievementLevel(
   verifiedRegistrations: number,
   settings: Partial<AmbassadorProgramSettings> = DEFAULT_AMBASSADOR_SETTINGS
@@ -1067,37 +1081,153 @@ export function buildReferralLink(code: string, origin = 'https://virintern.in')
   return `${safeOrigin}/?ref=${encodeURIComponent(cleanCode)}`;
 }
 
-// Client-side referral code persistence across navigation, signup & auth modal
-export function storePendingReferralCode(code?: string | null): void {
-  if (typeof window === 'undefined') return;
-  const clean = sanitizeReferralCode(code);
-  if (!clean) return;
+export interface PendingReferralMeta {
+  code: string;
+  capturedAt: string;
+  source?: string;
+  validated?: boolean;
+  ambassadorName?: string;
+}
+
+const REFERRAL_COOKIE_NAME = 'virintern_ref';
+const REFERRAL_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+function readReferralCookie(): string | null {
+  if (typeof document === 'undefined' || !document.cookie) return null;
   try {
-    window.localStorage.setItem(
-      AMBASSADOR_REFERRAL_STORAGE_KEY,
-      JSON.stringify({ code: clean, capturedAt: new Date().toISOString() })
-    );
+    const parts = document.cookie.split(';');
+    for (const part of parts) {
+      const [rawKey, ...rest] = part.trim().split('=');
+      if (rawKey === REFERRAL_COOKIE_NAME) {
+        return decodeURIComponent(rest.join('='));
+      }
+    }
+  } catch {}
+  return null;
+}
+
+function writeReferralCookie(code: string): void {
+  if (typeof document === 'undefined') return;
+  try {
+    const secure = typeof window !== 'undefined' && window.location?.protocol === 'https:' ? '; Secure' : '';
+    document.cookie = `${REFERRAL_COOKIE_NAME}=${encodeURIComponent(code)}; Path=/; Max-Age=2592000; SameSite=Lax${secure}`;
   } catch {}
 }
 
-export function readPendingReferralCode(): string | null {
-  if (typeof window === 'undefined') return null;
+function eraseReferralCookie(): void {
+  if (typeof document === 'undefined') return;
   try {
-    const raw = window.localStorage.getItem(AMBASSADOR_REFERRAL_STORAGE_KEY);
+    document.cookie = `${REFERRAL_COOKIE_NAME}=; Path=/; Max-Age=0; SameSite=Lax`;
+  } catch {}
+}
+
+function writePendingPayloadAllLayers(payload: PendingReferralMeta): void {
+  const serialized = JSON.stringify(payload);
+  try {
+    window.localStorage.setItem(AMBASSADOR_REFERRAL_STORAGE_KEY, serialized);
+  } catch {}
+  try {
+    window.sessionStorage.setItem(AMBASSADOR_REFERRAL_STORAGE_KEY, serialized);
+  } catch {}
+  writeReferralCookie(payload.code);
+}
+
+export function readPendingReferralMeta(): PendingReferralMeta | null {
+  if (typeof window === 'undefined') return null;
+
+  const parseRaw = (raw: string | null): PendingReferralMeta | null => {
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as { code?: string; capturedAt?: string };
-    const code = sanitizeReferralCode(parsed?.code);
-    if (!code) return null;
-    const ageMs = Date.now() - Date.parse(parsed?.capturedAt || '');
-    // Keep attribution valid for 30 days
-    if (Number.isFinite(ageMs) && ageMs > 30 * 24 * 60 * 60 * 1000) {
-      window.localStorage.removeItem(AMBASSADOR_REFERRAL_STORAGE_KEY);
+    try {
+      const parsed = JSON.parse(raw) as Partial<PendingReferralMeta>;
+      const code = sanitizeReferralCode(parsed?.code);
+      if (!code) return null;
+      const capturedAt = parsed?.capturedAt || new Date().toISOString();
+      const ageMs = Date.now() - Date.parse(capturedAt);
+      if (Number.isFinite(ageMs) && ageMs > REFERRAL_TTL_MS) {
+        clearPendingReferralCode();
+        return null;
+      }
+      return {
+        code,
+        capturedAt,
+        source: parsed?.source,
+        validated: parsed?.validated,
+        ambassadorName: parsed?.ambassadorName,
+      };
+    } catch {
       return null;
     }
-    return code;
-  } catch {
-    return null;
+  };
+
+  let fromLocal: PendingReferralMeta | null = null;
+  let fromSession: PendingReferralMeta | null = null;
+  try {
+    fromLocal = parseRaw(window.localStorage.getItem(AMBASSADOR_REFERRAL_STORAGE_KEY));
+  } catch {}
+  try {
+    fromSession = parseRaw(window.sessionStorage.getItem(AMBASSADOR_REFERRAL_STORAGE_KEY));
+  } catch {}
+
+  const found = fromLocal || fromSession;
+  if (found) {
+    // Re-hydrate any cleared storage layer automatically
+    writePendingPayloadAllLayers(found);
+    return found;
   }
+
+  const cookieCode = sanitizeReferralCode(readReferralCookie());
+  if (cookieCode) {
+    const recovered: PendingReferralMeta = {
+      code: cookieCode,
+      capturedAt: new Date().toISOString(),
+      source: 'cookie',
+    };
+    writePendingPayloadAllLayers(recovered);
+    return recovered;
+  }
+
+  return null;
+}
+
+// Client-side referral code persistence across navigation, refreshes, redirects & mobile browsers
+export function storePendingReferralCode(
+  code?: string | null,
+  options?: { force?: boolean; source?: string; validated?: boolean; ambassadorName?: string }
+): string | null {
+  if (typeof window === 'undefined') return null;
+  const clean = sanitizeReferralCode(code);
+  if (!clean) return null;
+
+  // Preserve original valid referral attribution during the registration journey unless forced
+  if (!options?.force) {
+    const existing = readPendingReferralMeta();
+    if (existing && existing.code && existing.code !== clean) {
+      return existing.code;
+    }
+    if (existing && existing.code === clean) {
+      const merged: PendingReferralMeta = {
+        ...existing,
+        validated: options?.validated ?? existing.validated,
+        ambassadorName: options?.ambassadorName ?? existing.ambassadorName,
+      };
+      writePendingPayloadAllLayers(merged);
+      return merged.code;
+    }
+  }
+
+  const payload: PendingReferralMeta = {
+    code: clean,
+    capturedAt: new Date().toISOString(),
+    source: options?.source || 'link',
+    validated: options?.validated,
+    ambassadorName: options?.ambassadorName,
+  };
+  writePendingPayloadAllLayers(payload);
+  return clean;
+}
+
+export function readPendingReferralCode(): string | null {
+  return readPendingReferralMeta()?.code || null;
 }
 
 export function clearPendingReferralCode(): void {
@@ -1105,4 +1235,8 @@ export function clearPendingReferralCode(): void {
   try {
     window.localStorage.removeItem(AMBASSADOR_REFERRAL_STORAGE_KEY);
   } catch {}
+  try {
+    window.sessionStorage.removeItem(AMBASSADOR_REFERRAL_STORAGE_KEY);
+  } catch {}
+  eraseReferralCookie();
 }

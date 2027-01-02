@@ -51,6 +51,7 @@ import {
   getActivityPoints,
   getMonthKey,
   maskEmailForPrivacy,
+  maskNameForPrivacy,
   maskPayoutDetails,
   roundInr,
   sanitizeReferralCode,
@@ -188,10 +189,14 @@ function extractBearerToken(req: express.Request): string | undefined {
 }
 
 function sanitizeReferralForAmbassador(r: AmbassadorReferralRecord): AmbassadorReferralRecord {
-  const { referredEmail, ...rest } = r;
+  const { referredEmail, referredName, ...rest } = r;
   return {
     ...rest,
     referredEmailMasked: r.referredEmailMasked || maskEmailForPrivacy(referredEmail),
+    referredNameMasked: r.referredNameMasked || maskNameForPrivacy(referredName, referredEmail),
+    emailVerified: Boolean(
+      r.emailVerified || r.status === 'verified' || r.status === 'converted'
+    ),
   };
 }
 
@@ -1174,6 +1179,75 @@ export function registerAmbassadorRoutes(
     return mirror('ambassador_verification_public', cleanId, projection, bearerToken);
   };
 
+  // Public privacy-safe referral-code lookup projection (ZERO email/phone/wallet/PII)
+  // Allows referral link validation and attribution lookup even without service account listing.
+  const syncReferralCodeLookupRecord = async (
+    amb: AmbassadorRecord,
+    bearerToken?: string,
+    previousCode?: string
+  ): Promise<FirestoreOpResult> => {
+    const cleanCode = sanitizeReferralCode(amb.referralCode);
+    if (!cleanCode) return { ok: false, error: 'Missing referralCode for lookup sync.' };
+    if (previousCode) {
+      const prevClean = sanitizeReferralCode(previousCode);
+      if (prevClean && prevClean !== cleanCode) {
+        await mirrorDelete('ambassador_referral_codes_public', prevClean, bearerToken);
+      }
+    }
+    const payload = {
+      referralCode: cleanCode,
+      ambassadorDocId: amb.id,
+      ambassadorId: String(amb.ambassadorId || '').trim().toUpperCase(),
+      ambassadorUid: amb.userId || '',
+      ambassadorName: String(amb.name || '').trim(),
+      college: String(amb.college || '').trim(),
+      status: amb.status,
+      updatedAt: new Date().toISOString(),
+    };
+    return mirror('ambassador_referral_codes_public', cleanCode, payload, bearerToken);
+  };
+
+  // Serializes referral creation/status updates so concurrent callbacks cannot double-count
+  let referralMutex: Promise<void> = Promise.resolve();
+  const withReferralLock = async <T>(fn: () => Promise<T>): Promise<T> => {
+    const prev = referralMutex;
+    let release!: () => void;
+    referralMutex = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  };
+
+  // Matches referrals belonging to an ambassador across canonical doc ID, Auth UID, Ambassador ID, or Referral Code
+  // and deduplicates strictly by referredUserId so no referral is hidden or double-counted.
+  const findAllReferralsForAmbassador = (amb: AmbassadorRecord): AmbassadorReferralRecord[] => {
+    const cleanCode = sanitizeReferralCode(amb.referralCode);
+    const cleanAmbId = String(amb.ambassadorId || '').trim().toUpperCase();
+    const seen = new Set<string>();
+    const out: AmbassadorReferralRecord[] = [];
+    const candidates = Array.from(referralsStore.values()).sort(
+      (a, b) => Date.parse(b.updatedAt || b.createdAt || '0') - Date.parse(a.updatedAt || a.createdAt || '0')
+    );
+    for (const r of candidates) {
+      const matches =
+        (r.ambassadorDocId && r.ambassadorDocId === amb.id) ||
+        (amb.userId && r.ambassadorUid && r.ambassadorUid === amb.userId) ||
+        (cleanAmbId && String(r.ambassadorId || '').trim().toUpperCase() === cleanAmbId) ||
+        (cleanCode && sanitizeReferralCode(r.referralCode) === cleanCode);
+      if (!matches) continue;
+      const dedupeKey = r.referredUserId || r.id;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      out.push(r);
+    }
+    return out.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+  };
+
   const releaseMaturedCommissions = async (ambassadorDocId?: string, bearerToken?: string) => {
     const nowMs = Date.now();
     let changed = false;
@@ -1218,9 +1292,7 @@ export function registerAmbassadorRoutes(
 
     await releaseMaturedCommissions(ambassadorDocId, bearerToken);
 
-    const refs = Array.from(referralsStore.values()).filter(
-      (r) => r.ambassadorDocId === ambassadorDocId
-    );
+    const refs = findAllReferralsForAmbassador(amb);
     const eligibleRefs = refs.filter((r) => r.status !== 'flagged_fraud');
     const verifiedRefs = eligibleRefs.filter(
       (r) => r.status === 'verified' || r.status === 'converted'
@@ -1837,19 +1909,57 @@ export function registerAmbassadorRoutes(
   });
 
   app.get('/api/ambassador/validate-code/:code', deps.lookupRateLimiter, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const cleanCode = sanitizeReferralCode(String(req.params.code || ''));
+    if (!cleanCode) {
+      return res.json({ valid: false, reason: 'not_found' });
+    }
     if (deps.firestoreAdapter.isConfigured()) {
       await syncCollectionFromFirestore('ambassadors', ambassadorsStore, 'ambassadors.json');
     }
-    const amb = findAmbassadorByCode(String(req.params.code || ''));
-    if (!amb || amb.status !== 'active') {
-      return res.json({ valid: false });
+    const amb = findAmbassadorByCode(cleanCode);
+    if (amb) {
+      if (amb.status !== 'active') {
+        console.warn('[Ambassador][Referral] Inactive code lookup:', { code: cleanCode, status: amb.status });
+        return res.json({ valid: false, reason: 'inactive' });
+      }
+      return res.json({
+        valid: true,
+        referralCode: amb.referralCode,
+        ambassadorName: amb.name,
+        college: amb.college,
+        status: 'active',
+      });
     }
-    return res.json({
-      valid: true,
-      referralCode: amb.referralCode,
-      ambassadorName: amb.name,
-      college: amb.college,
-    });
+
+    // Fallback: exact-ID lookup on privacy-safe public referral code projection (works without service account)
+    if (typeof deps.firestoreAdapter.getDocument === 'function') {
+      try {
+        const pub = await deps.firestoreAdapter.getDocument<{
+          referralCode?: string;
+          ambassadorName?: string;
+          college?: string;
+          status?: string;
+        }>('ambassador_referral_codes_public', cleanCode);
+        if (pub) {
+          if (pub.status !== 'active') {
+            return res.json({ valid: false, reason: 'inactive' });
+          }
+          return res.json({
+            valid: true,
+            referralCode: pub.referralCode || cleanCode,
+            ambassadorName: pub.ambassadorName || 'VirIntern Ambassador',
+            college: pub.college || '',
+            status: 'active',
+          });
+        }
+      } catch (err: any) {
+        console.warn('[Ambassador][Referral] Public code lookup fallback error:', err?.message || err);
+      }
+    }
+
+    console.warn('[Ambassador][Referral] Code not found:', { code: cleanCode });
+    return res.json({ valid: false, reason: 'not_found' });
   });
 
   app.get(
@@ -2232,15 +2342,15 @@ export function registerAmbassadorRoutes(
     if (ambassador) {
       ambassador = await recomputeAmbassadorStats(
         ambassador.id,
-        deps.firestoreAdapter.isConfigured() ? undefined : undefined
+        deps.firestoreAdapter.isConfigured() ? undefined : bearerToken
       );
+      if (ambassador) {
+        void syncReferralCodeLookupRecord(ambassador, bearerToken).catch(() => {});
+      }
     }
 
     const referrals = ambassador
-      ? Array.from(referralsStore.values())
-          .filter((r) => r.ambassadorDocId === ambassador!.id)
-          .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
-          .map(sanitizeReferralForAmbassador)
+      ? findAllReferralsForAmbassador(ambassador).map(sanitizeReferralForAmbassador)
       : [];
 
     const commissions = ambassador
@@ -2499,82 +2609,308 @@ export function registerAmbassadorRoutes(
     try {
       const authUser = await deps.verifyFirebaseAuthRequest(req);
       if (!authUser) {
-        return res.status(401).json({ error: 'Authentication required to attribute referral.' });
-      }
-      if (deps.firestoreAdapter.isConfigured()) {
-        await Promise.all([
-          syncCollectionFromFirestore('ambassadors', ambassadorsStore, 'ambassadors.json'),
-          syncCollectionFromFirestore(
-            'ambassador_referrals',
-            referralsStore,
-            'ambassador_referrals.json'
-          ),
-        ]);
-      }
-
-      const cleanCode = sanitizeReferralCode(req.body?.referralCode);
-      if (!cleanCode) {
-        return res.status(400).json({ error: 'Referral code is required.' });
-      }
-      const amb = findAmbassadorByCode(cleanCode);
-      if (!amb) {
-        return res.status(404).json({ error: 'Referral code does not match an active ambassador.' });
-      }
-
-      const existingIds = new Set(Array.from(referralsStore.values()).map((r) => r.referredUserId));
-      const guard = checkReferralFraudGuard({
-        ambassador: amb,
-        referredUserId: authUser.uid,
-        referredEmail: authUser.email,
-        existingReferredUserIds: existingIds,
-      });
-
-      if (!guard.allowed) {
-        const blocked = guard as {
-          allowed: false;
-          reason: string;
-          code: 'inactive' | 'self_referral' | 'duplicate';
-        };
-        return res.status(blocked.code === 'duplicate' ? 409 : 400).json({
+        return res.status(401).json({
           attributed: false,
-          code: blocked.code,
-          error: blocked.reason,
+          code: 'auth_required',
+          error: 'Authentication required to attribute referral.',
         });
       }
+      const bearerToken = extractBearerToken(req);
 
-      const now = new Date().toISOString();
-      const refId = `ref_${sanitizeDocId(authUser.uid, 'u')}`;
-      const isVerifiedEmail = Boolean(authUser.emailVerified);
-      const referral: AmbassadorReferralRecord = {
-        id: refId,
-        ambassadorId: amb.ambassadorId,
-        ambassadorDocId: amb.id,
-        ambassadorUid: amb.userId,
-        referralCode: amb.referralCode,
-        referredUserId: authUser.uid,
-        referredEmail: String(authUser.email || '').trim().toLowerCase(),
-        referredEmailMasked: maskEmailForPrivacy(authUser.email),
-        status: isVerifiedEmail ? 'verified' : 'pending_verification',
-        verifiedAt: isVerifiedEmail ? now : undefined,
-        rewardAmount: 0, // Zero cash reward for registrations
-        createdAt: now,
-        updatedAt: now,
-      };
+      return await withReferralLock(async () => {
+        if (deps.firestoreAdapter.isConfigured()) {
+          await Promise.all([
+            syncCollectionFromFirestore('ambassadors', ambassadorsStore, 'ambassadors.json'),
+            syncCollectionFromFirestore(
+              'ambassador_referrals',
+              referralsStore,
+              'ambassador_referrals.json'
+            ),
+          ]);
+        }
 
-      referralsStore.set(refId, referral);
-      deps.saveJsonFile('ambassador_referrals.json', Object.fromEntries(referralsStore));
-      const writeRes = await mirror('ambassador_referrals', refId, referral);
-      await recomputeAmbassadorStats(amb.id);
+        const cleanCode = sanitizeReferralCode(req.body?.referralCode);
+        if (!cleanCode) {
+          return res.status(400).json({
+            attributed: false,
+            code: 'invalid',
+            error: 'Referral code is required.',
+          });
+        }
 
-      return res.json({
-        attributed: true,
-        firestoreSynced: writeRes.ok,
-        status: referral.status,
-        ambassadorName: amb.name,
-        referral: sanitizeReferralForAmbassador(referral),
+        let amb = findAmbassadorByCode(cleanCode);
+        // Fallback: resolve ambassador metadata from exact-ID public lookup when SA listing isn't available
+        if (!amb && typeof deps.firestoreAdapter.getDocument === 'function') {
+          try {
+            const pub = await deps.firestoreAdapter.getDocument<{
+              referralCode?: string;
+              ambassadorDocId?: string;
+              ambassadorId?: string;
+              ambassadorUid?: string;
+              ambassadorName?: string;
+              college?: string;
+              status?: string;
+            }>('ambassador_referral_codes_public', cleanCode, { bearerToken });
+            if (pub && pub.ambassadorDocId) {
+              if (pub.status !== 'active') {
+                return res.status(400).json({
+                  attributed: false,
+                  code: 'inactive',
+                  error: 'This ambassador referral code is currently suspended or inactive.',
+                });
+              }
+              amb = ambassadorsStore.get(pub.ambassadorDocId) || {
+                id: pub.ambassadorDocId,
+                ambassadorId: pub.ambassadorId || pub.ambassadorDocId,
+                userId: pub.ambassadorUid || '',
+                name: pub.ambassadorName || 'VirIntern Ambassador',
+                email: '',
+                college: pub.college || '',
+                referralCode: pub.referralCode || cleanCode,
+                status: 'active',
+                totalReferrals: 0,
+                verifiedRegistrations: 0,
+                successfulPaidConversions: 0,
+                totalConversionRevenue: 0,
+                rewardsEarned: 0,
+                achievementLevel: 'starter',
+                badges: [],
+                createdAt: new Date().toISOString(),
+                updatedAt: new Date().toISOString(),
+              } as AmbassadorRecord;
+              ambassadorsStore.set(amb.id, amb);
+            }
+          } catch (lookupErr: any) {
+            console.warn('[Ambassador][Referral] Fallback lookup error:', lookupErr?.message || lookupErr);
+          }
+        }
+
+        if (!amb) {
+          console.warn('[Ambassador][Referral] Invalid code rejected:', {
+            uid: authUser.uid,
+            referralCode: cleanCode,
+          });
+          return res.status(404).json({
+            attributed: false,
+            code: 'invalid',
+            error: 'Referral code does not match an active ambassador.',
+          });
+        }
+
+        // Prevent existing accounts from retroactively claiming referrals (>24h old accounts)
+        const accountCreatedAt = req.body?.accountCreatedAt ? Date.parse(String(req.body.accountCreatedAt)) : NaN;
+        const isExistingOldAccount =
+          req.body?.isNewUser === false &&
+          Number.isFinite(accountCreatedAt) &&
+          Date.now() - accountCreatedAt > 24 * 60 * 60 * 1000;
+        if (isExistingOldAccount) {
+          console.warn('[Ambassador][Referral] Existing account rejected:', {
+            uid: authUser.uid,
+            referralCode: cleanCode,
+          });
+          return res.status(409).json({
+            attributed: false,
+            code: 'existing_account',
+            error: 'Existing registered accounts cannot be attributed as new referrals.',
+          });
+        }
+
+        const refId = `ref_${sanitizeDocId(authUser.uid, 'u')}`;
+        // Double-check Firestore for an existing referral record for this UID
+        if (!referralsStore.has(refId) && deps.firestoreAdapter.isConfigured() && typeof deps.firestoreAdapter.getDocument === 'function') {
+          try {
+            const remoteExisting = await deps.firestoreAdapter.getDocument<AmbassadorReferralRecord>(
+              'ambassador_referrals',
+              refId
+            );
+            if (remoteExisting?.referredUserId) {
+              referralsStore.set(refId, { ...remoteExisting, id: refId });
+            }
+          } catch {}
+        }
+
+        const existingIds = new Set(Array.from(referralsStore.values()).map((r) => r.referredUserId));
+        const guard = checkReferralFraudGuard({
+          ambassador: amb,
+          referredUserId: authUser.uid,
+          referredEmail: authUser.email,
+          existingReferredUserIds: existingIds,
+        });
+
+        if (!guard.allowed) {
+          const blocked = guard as {
+            allowed: false;
+            reason: string;
+            code: 'inactive' | 'self_referral' | 'duplicate';
+          };
+          console.warn('[Ambassador][Referral] Fraud guard blocked attribution:', {
+            uid: authUser.uid,
+            referralCode: cleanCode,
+            code: blocked.code,
+            reason: blocked.reason,
+          });
+          return res.status(blocked.code === 'duplicate' ? 409 : 400).json({
+            attributed: false,
+            code: blocked.code,
+            error: blocked.reason,
+          });
+        }
+
+        const now = new Date().toISOString();
+        const isVerifiedEmail = Boolean(authUser.emailVerified);
+        const rawReferredName =
+          String(req.body?.referredName || authUser.displayName || '').trim().slice(0, 120) || undefined;
+        const allowedSources = new Set([
+          'link',
+          'manual_entry',
+          'google',
+          'google_redirect',
+          'email_register',
+        ]);
+        const rawSource = String(req.body?.attributionSource || 'link');
+        const attributionSource = allowedSources.has(rawSource)
+          ? (rawSource as AmbassadorReferralRecord['attributionSource'])
+          : 'link';
+
+        const referral: AmbassadorReferralRecord = {
+          id: refId,
+          ambassadorId: amb.ambassadorId,
+          ambassadorDocId: amb.id,
+          ambassadorUid: amb.userId,
+          referralCode: amb.referralCode,
+          referredUserId: authUser.uid,
+          referredEmail: String(authUser.email || '').trim().toLowerCase(),
+          referredEmailMasked: maskEmailForPrivacy(authUser.email),
+          referredName: rawReferredName,
+          referredNameMasked: maskNameForPrivacy(rawReferredName, authUser.email),
+          emailVerified: isVerifiedEmail,
+          attributionSource,
+          status: isVerifiedEmail ? 'verified' : 'pending_verification',
+          verifiedAt: isVerifiedEmail ? now : undefined,
+          rewardAmount: 0, // Zero cash reward for registrations
+          createdAt: now,
+          updatedAt: now,
+        };
+
+        referralsStore.set(refId, referral);
+        deps.saveJsonFile('ambassador_referrals.json', Object.fromEntries(referralsStore));
+        const writeRes = await mirror('ambassador_referrals', refId, referral);
+        await recomputeAmbassadorStats(amb.id);
+
+        if (!writeRes.ok) {
+          console.warn('[Ambassador][Referral] Saved locally but Firestore write failed:', {
+            refId,
+            referralCode: amb.referralCode,
+            error: writeRes.error,
+          });
+        } else {
+          console.info('[Ambassador][Referral] Attribution saved and synced:', {
+            refId,
+            ambassadorId: amb.ambassadorId,
+            referralCode: amb.referralCode,
+            status: referral.status,
+          });
+        }
+
+        notifyAmbassador({
+          userId: amb.userId,
+          eventKey: `amb_ref_signup_${refId}`,
+          title: 'New Referral Registered',
+          message: `${referral.referredNameMasked || 'A new student'} registered using your referral code ${amb.referralCode}.`,
+          type: 'reward',
+          link: '/ambassador',
+        });
+
+        return res.json({
+          attributed: true,
+          firestoreSynced: writeRes.ok,
+          storageWarning: writeRes.ok ? undefined : writeRes.error,
+          status: referral.status,
+          ambassadorName: amb.name,
+          referral: sanitizeReferralForAmbassador(referral),
+        });
       });
     } catch (err: any) {
-      return res.status(500).json({ error: err?.message || 'Unable to attribute referral.' });
+      console.error('[Ambassador][Referral] Attribution error:', err?.message || err);
+      return res.status(500).json({
+        attributed: false,
+        code: 'server_error',
+        error: err?.message || 'Unable to attribute referral.',
+      });
+    }
+  });
+
+  // Syncs the authenticated referred student's own verification / profile / project milestones idempotently.
+  // Never allows changing ambassador attribution, referral code, or commission amounts.
+  app.post('/api/ambassador/referrals/sync-status', deps.paymentRateLimiter, async (req, res) => {
+    try {
+      const authUser = await deps.verifyFirebaseAuthRequest(req);
+      if (!authUser) {
+        return res.status(401).json({ error: 'Authentication required.' });
+      }
+      return await withReferralLock(async () => {
+        if (deps.firestoreAdapter.isConfigured()) {
+          await Promise.all([
+            syncCollectionFromFirestore('ambassadors', ambassadorsStore, 'ambassadors.json'),
+            syncCollectionFromFirestore(
+              'ambassador_referrals',
+              referralsStore,
+              'ambassador_referrals.json'
+            ),
+          ]);
+        }
+
+        const refId = `ref_${sanitizeDocId(authUser.uid, 'u')}`;
+        const existing = referralsStore.get(refId);
+        if (!existing || existing.referredUserId !== authUser.uid) {
+          return res.json({ synced: false, reason: 'no_referral' });
+        }
+
+        const now = new Date().toISOString();
+        let changed = false;
+        const next: AmbassadorReferralRecord = { ...existing };
+
+        if (authUser.emailVerified && !next.emailVerified) {
+          next.emailVerified = true;
+          next.verifiedAt = next.verifiedAt || now;
+          if (next.status === 'pending_verification') {
+            next.status = 'verified';
+          }
+          changed = true;
+        }
+        if (req.body?.profileCompleted === true && !next.profileCompleted) {
+          next.profileCompleted = true;
+          next.profileCompletedAt = now;
+          changed = true;
+        }
+        if (req.body?.projectCompleted === true && !next.projectCompleted) {
+          next.projectCompleted = true;
+          next.projectCompletedAt = now;
+          changed = true;
+        }
+
+        if (!changed) {
+          return res.json({ synced: false, status: next.status });
+        }
+
+        next.updatedAt = now;
+        referralsStore.set(refId, next);
+        deps.saveJsonFile('ambassador_referrals.json', Object.fromEntries(referralsStore));
+        const writeRes = await mirror('ambassador_referrals', refId, next);
+        await recomputeAmbassadorStats(next.ambassadorDocId);
+
+        return res.json({
+          synced: true,
+          firestoreSynced: writeRes.ok,
+          status: next.status,
+          emailVerified: next.emailVerified,
+          profileCompleted: next.profileCompleted,
+          projectCompleted: next.projectCompleted,
+        });
+      });
+    } catch (err: any) {
+      console.error('[Ambassador][Referral] sync-status error:', err?.message || err);
+      return res.status(500).json({ error: err?.message || 'Unable to sync referral status.' });
     }
   });
 
@@ -3113,6 +3449,7 @@ export function registerAmbassadorRoutes(
     const [writeApp, writeAmb] = await Promise.all([
       mirror('ambassador_applications', application.id, updatedApp, bearerToken),
       mirror('ambassadors', ambassador.id, ambassador, bearerToken),
+      syncReferralCodeLookupRecord(ambassador, bearerToken),
     ]);
 
     // Auto-issue Appointment Certificate (idempotent — never duplicates)
@@ -3317,6 +3654,11 @@ export function registerAmbassadorRoutes(
       updated,
       bearerToken,
       nextAmbId !== amb.ambassadorId ? amb.ambassadorId : undefined
+    );
+    await syncReferralCodeLookupRecord(
+      updated,
+      bearerToken,
+      nextReferralCode !== amb.referralCode ? amb.referralCode : undefined
     );
 
     const changeNotes: string[] = [];
