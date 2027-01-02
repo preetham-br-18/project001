@@ -61,6 +61,18 @@ import type {
   IssuedDocumentType,
 } from './src/types.ts';
 import {
+  SUBMISSION_SUCCESS_MESSAGE,
+  computePercentage,
+  isEligibleForLeaderboard,
+  isEvaluationPublished,
+  resolveEvaluationSource,
+  sanitizeSubmissionForStudent,
+  validateManualMarks,
+  validateMaxMarks,
+  type EvaluationHistoryEntry,
+  type ManualEvaluationAction,
+} from './src/utils/manualEvaluation.ts';
+import {
   buildDefaultTemplateForDomain,
   seedDefaultDocumentTemplates,
 } from './src/utils/domainDocumentThemes.ts';
@@ -266,7 +278,16 @@ interface EvaluationStoreItem {
   confidence: number;
   status: 'passed' | 'revision_required';
   evaluatedAt: string;
-  evaluatorType: 'AI' | 'ADMIN_OVERRIDE';
+  evaluatorType: 'MANUAL' | 'ADMIN_OVERRIDE' | 'AI';
+  evaluationSource?: 'manual' | 'legacy_ai' | 'none';
+  evaluatorId?: string;
+  evaluatorName?: string;
+  evaluatorEmail?: string;
+  maxMarks?: number;
+  marksAwarded?: number;
+  percentage?: number;
+  isPublished?: boolean;
+  publishedAt?: string;
   earnedPoints: number;
   adminOverride?: {
     adminId: string;
@@ -298,7 +319,7 @@ interface SubmissionStoreItem {
   demoURL?: string;
   fileUrls: string[];
   attemptNumber: number;
-  status: 'pending_review' | 'submitted' | 'evaluated' | 'passed' | 'approved' | 'revision_required' | 'rejected';
+  status: 'draft' | 'pending_review' | 'under_review' | 'submitted' | 'evaluated' | 'passed' | 'approved' | 'revision_required' | 'rejected';
   evaluationId?: string;
   isSuspicious?: boolean;
   suspiciousReason?: string;
@@ -308,10 +329,32 @@ interface SubmissionStoreItem {
   offerLetterFileName?: string;
   socialProofUrl?: string;
   rubricScore?: number;
+  marksAwarded?: number;
+  maxMarks?: number;
+  percentage?: number;
+  isPublished?: boolean;
+  publishedAt?: string;
+  evaluationSource?: 'manual' | 'legacy_ai' | 'none';
+  evaluatorId?: string;
+  evaluatorName?: string;
+  evaluatorEmail?: string;
   adminFeedback?: string;
+  revisionInstructions?: string;
+  privateAdminNotes?: string;
+  draftMarks?: number;
+  draftMaxMarks?: number;
+  draftPercentage?: number;
+  draftFeedback?: string;
+  draftRevisionInstructions?: string;
+  draftDecision?: string;
+  draftUpdatedAt?: string;
+  draftUpdatedBy?: string;
+  evaluationHistory?: EvaluationHistoryEntry[];
   reviewedBy?: string;
   reviewedAt?: string;
   isManuallyVerified?: boolean;
+  aiFeedback?: string;
+  geminiEvaluation?: Record<string, any>;
 }
 
 interface LeaderboardStoreRecord {
@@ -1008,6 +1051,21 @@ function broadcastEvent(
         if (safeData?.companyId !== client.uid && safeData?.studentId !== client.uid) continue;
       } else if (inferredTargetUid && inferredTargetUid !== client.uid) {
         continue;
+      }
+      if (
+        (eventType === 'submission_created' || eventType === 'submission_updated') &&
+        clientData &&
+        typeof clientData === 'object'
+      ) {
+        clientData = sanitizeSubmissionForStudent(clientData);
+      } else if (eventType === 'submission_verified' && clientData && typeof clientData === 'object') {
+        if (!clientData.submission || !isEvaluationPublished(clientData.submission)) {
+          continue;
+        }
+        clientData = {
+          ...clientData,
+          submission: sanitizeSubmissionForStudent(clientData.submission, clientData.evaluation),
+        };
       }
     }
     const payload = `event: ${eventType}\ndata: ${JSON.stringify(clientData)}\n\n`;
@@ -2034,9 +2092,9 @@ function recalculateLeaderboard(): LeaderboardStoreRecord[] {
       continue;
     }
 
-    // Ensure backing submission wasn't later rejected or sent back for revision
+    // Ensure backing submission is published and approved (never draft/under_review/rejected/revision_required)
     const sub = submissionsStore.get(evalItem.submissionId);
-    if (sub && (sub.status === 'rejected' || sub.status === 'revision_required')) {
+    if (!isEligibleForLeaderboard(sub, evalItem)) {
       continue;
     }
 
@@ -2820,8 +2878,24 @@ app.post('/api/evaluations/submit-and-evaluate', requireAuth, async (req, res) =
       youtubeChannelChecked: submission.youtubeChannelChecked ?? true,
       level: submission.level || task.difficulty || 'Intermediate',
       isManuallyVerified: false,
+      isPublished: false,
+      publishedAt: undefined,
+      evaluationSource: 'none',
       rubricScore: undefined,
+      marksAwarded: undefined,
+      maxMarks: Number.isFinite(Number(task.maxMarks)) && Number(task.maxMarks) > 0 ? Number(task.maxMarks) : 100,
+      percentage: undefined,
       adminFeedback: undefined,
+      revisionInstructions: undefined,
+      privateAdminNotes: undefined,
+      draftMarks: undefined,
+      draftMaxMarks: undefined,
+      draftPercentage: undefined,
+      draftFeedback: undefined,
+      draftRevisionInstructions: undefined,
+      draftDecision: undefined,
+      draftUpdatedAt: undefined,
+      draftUpdatedBy: undefined,
       reviewedBy: undefined,
       reviewedAt: undefined
     } as any;
@@ -2905,46 +2979,28 @@ app.post('/api/evaluations/submit-and-evaluate', requireAuth, async (req, res) =
     broadcastEvent('submission_updated', subItem);
     broadcastEvent('internship_updated', existingInt);
 
-    // Idempotent enqueue + automatic worker execution for Multi-Provider AI advisory evaluation
-    // (Never alters manual admin 'submitted' status, exposes AI marks, or fails student submission.)
-    let aiEvaluationJob: {
-      jobId: string;
-      status: string;
-      duplicate: boolean;
-      processed: boolean;
-      finalStatus?: string;
-    } | null = null;
-    let aiEvaluationError: { queued: false; error: string; code: string } | null = null;
+    // Notify student that their submission has been received for manual review
     try {
-      aiEvaluationJob = await triggerAiEvaluationForSubmission({
-        task,
-        submission: {
-          ...submission,
-          ...subItem,
-          driveUrl: String(submission.driveURL || submission.driveUrl || ''),
-          codeSnippet: typeof submission.codeSnippet === 'string' ? submission.codeSnippet : undefined,
-        },
+      dispatchServerNotification({
+        userId: subItem.userId,
+        title: `Submission Received — Task ${taskNumber}`,
+        message: `${SUBMISSION_SUCCESS_MESSAGE} (${projectTitle})`,
+        type: 'submission_received',
+        eventKey: `sub_received_${subItem.submissionId}_a${subItem.attemptNumber || 1}`,
+        recipientRole: 'student',
+        link: '/dashboard',
       });
-    } catch (enqueueErr: any) {
-      const code = String(enqueueErr?.code || 'AI_EVAL_ENQUEUE_FAILED');
-      const errMsg = String(enqueueErr?.message || 'Unable to enqueue AI evaluation job.');
-      console.error('[ai-eval] Enqueue/trigger failed:', { code, error: errMsg });
-      aiEvaluationError = { queued: false, error: errMsg, code };
+    } catch (notifErr) {
+      console.warn('[submissions] Failed to send submission received notification:', notifErr);
     }
+
+    const responseSubmission = isAdminCaller ? subItem : sanitizeSubmissionForStudent(subItem);
 
     return res.json({
       success: true,
-      message: 'Submission successfully received and queued for manual admin verification.',
-      submission: subItem,
+      message: SUBMISSION_SUCCESS_MESSAGE,
+      submission: responseSubmission,
       internship: existingInt,
-      aiEvaluationJob: aiEvaluationJob
-        ? {
-            jobId: aiEvaluationJob.jobId,
-            status: aiEvaluationJob.finalStatus || aiEvaluationJob.status,
-            duplicate: aiEvaluationJob.duplicate,
-            queued: true,
-          }
-        : aiEvaluationError,
     });
   } catch (error: any) {
     console.error('Submit task error:', error);
@@ -2965,15 +3021,21 @@ app.get('/api/submissions', requireAuth, (req, res) => {
     let all = Array.from(submissionsStore.values()).map((s) => {
       const u = usersStore.get(s.userId);
       const id = (s as any).id || s.submissionId;
-      return {
+      const evalRec =
+        (s.evaluationId ? evaluationsStore.get(s.evaluationId) : undefined) ||
+        Array.from(evaluationsStore.values()).find((e) => e.submissionId === id);
+      const enriched = {
         ...s,
         id,
         submissionId: s.submissionId || id,
         userName: (s.userName && s.userName !== 'Intern') ? s.userName : (u?.name || s.userName || 'Intern'),
         userEmail: s.userEmail || u?.email || '',
         status: s.status || 'submitted',
-        taskNumber: Number(s.taskNumber || 1)
+        taskNumber: Number(s.taskNumber || 1),
+        evaluationSource: resolveEvaluationSource(s, evalRec),
+        isPublished: isEvaluationPublished(s),
       };
+      return isAdminCaller ? enriched : sanitizeSubmissionForStudent(enriched, evalRec);
     });
     if (!isAdminCaller) {
       all = all.filter((s) => s.userId === authUser.uid);
@@ -2987,13 +3049,16 @@ app.get('/api/submissions', requireAuth, (req, res) => {
   }
 });
 
-// Dedicated Admin Queue Submissions Endpoint
+// Dedicated Admin Queue Submissions Endpoint (includes private notes, draft fields, evaluation source, and audit history)
 app.get('/api/admin/submissions', requireAdmin, (_req, res) => {
   try {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     const all = Array.from(submissionsStore.values()).map((s) => {
       const u = usersStore.get(s.userId);
       const id = (s as any).id || s.submissionId;
+      const evalRec =
+        (s.evaluationId ? evaluationsStore.get(s.evaluationId) : undefined) ||
+        Array.from(evaluationsStore.values()).find((e) => e.submissionId === id);
       return {
         ...s,
         id,
@@ -3001,7 +3066,10 @@ app.get('/api/admin/submissions', requireAdmin, (_req, res) => {
         userName: (s.userName && s.userName !== 'Intern') ? s.userName : (u?.name || s.userName || 'Intern'),
         userEmail: s.userEmail || u?.email || '',
         status: s.status || 'submitted',
-        taskNumber: Number(s.taskNumber || 1)
+        taskNumber: Number(s.taskNumber || 1),
+        evaluationSource: resolveEvaluationSource(s, evalRec),
+        isPublished: isEvaluationPublished(s),
+        maxMarks: Number.isFinite(Number(s.maxMarks)) && Number(s.maxMarks) > 0 ? Number(s.maxMarks) : 100,
       };
     });
     all.sort((a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime());
@@ -3067,7 +3135,27 @@ app.post('/api/submissions', requireAuth, async (req, res) => {
       : (() => {
           const {
             rubricScore: _rs,
+            marksAwarded: _ma,
+            maxMarks: _mm,
+            percentage: _pct,
+            isPublished: _ip,
+            publishedAt: _pa,
+            evaluationSource: _es,
+            evaluatorId: _evid,
+            evaluatorName: _evn,
+            evaluatorEmail: _eve,
             adminFeedback: _af,
+            revisionInstructions: _ri,
+            privateAdminNotes: _pan,
+            draftMarks: _dm,
+            draftMaxMarks: _dmm,
+            draftPercentage: _dp,
+            draftFeedback: _df,
+            draftRevisionInstructions: _dri,
+            draftDecision: _dd,
+            draftUpdatedAt: _du,
+            draftUpdatedBy: _dub,
+            evaluationHistory: _eh,
             rubricFeedback: _rf,
             decisionReason: _dr,
             reviewedBy: _rb,
@@ -3151,47 +3239,26 @@ app.post('/api/submissions', requireAuth, async (req, res) => {
     broadcastEvent('submission_created', subItem);
     broadcastEvent('submission_updated', subItem);
 
-    // Ensure direct /api/submissions writes also idempotently enqueue & trigger AI evaluation
-    let aiEvaluationJob: {
-      jobId: string;
-      status: string;
-      duplicate: boolean;
-      processed: boolean;
-      finalStatus?: string;
-    } | null = null;
-    let aiEvaluationError: { queued: false; error: string; code: string } | null = null;
     if (subItem.status === 'submitted' || subItem.status === 'pending_review') {
       try {
-        aiEvaluationJob = await triggerAiEvaluationForSubmission({
-          task: {
-            taskId: subItem.taskId || `task-${subItem.taskNumber || 1}`,
-            taskNumber: subItem.taskNumber,
-            title: subItem.projectTitle || `Task ${subItem.taskNumber || 1}`,
-            domainId: subItem.domainId || 'general',
-            domainName: subItem.domainName || 'Virtual Internship',
-            difficulty: subItem.level || 'Intermediate',
-          },
-          submission: subItem,
+        dispatchServerNotification({
+          userId: subItem.userId,
+          title: `Submission Received — Task ${resolvedTaskNum}`,
+          message: `${SUBMISSION_SUCCESS_MESSAGE} (${subItem.projectTitle || `Task ${resolvedTaskNum}`})`,
+          type: 'submission_received',
+          eventKey: `sub_received_${subItem.submissionId}_a${subItem.attemptNumber || 1}`,
+          recipientRole: 'student',
+          link: '/dashboard',
         });
-      } catch (enqueueErr: any) {
-        const code = String(enqueueErr?.code || 'AI_EVAL_ENQUEUE_FAILED');
-        const errMsg = String(enqueueErr?.message || 'Unable to enqueue AI evaluation job.');
-        console.error('[ai-eval] Direct submission enqueue/trigger failed:', { code, error: errMsg });
-        aiEvaluationError = { queued: false, error: errMsg, code };
+      } catch (notifErr) {
+        console.warn('[submissions] Failed to send submission received notification:', notifErr);
       }
     }
 
     return res.json({
       success: true,
-      submission: subItem,
-      aiEvaluationJob: aiEvaluationJob
-        ? {
-            jobId: aiEvaluationJob.jobId,
-            status: aiEvaluationJob.finalStatus || aiEvaluationJob.status,
-            duplicate: aiEvaluationJob.duplicate,
-            queued: true,
-          }
-        : aiEvaluationError,
+      message: SUBMISSION_SUCCESS_MESSAGE,
+      submission: isAdminCaller ? subItem : sanitizeSubmissionForStudent(subItem),
     });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
@@ -3234,24 +3301,43 @@ app.post('/api/submissions/sync', requireAdmin, (req, res) => {
   }
 });
 
-// Admin Manual Task Verification & Score Assignment Route
-app.post('/api/admin/verify-submission', requireAdmin, (req, res) => {
+// Admin Manual Task Evaluation Handler (shared by /api/admin/verify-submission and /api/admin/submissions/:submissionId/evaluate)
+function handleAdminManualEvaluation(
+  req: express.Request,
+  res: express.Response,
+  forcedSubmissionId?: string
+) {
   try {
     const authUser = (req as AuthenticatedRequest).authUser!;
-    const {
-      adminName,
-      submissionId,
-      score,
-      status, // 'approved' | 'revision_required' | 'rejected'
-      feedback,
-      difficulty
-    } = req.body || {};
+    const body = req.body || {};
+    const submissionId = String(forcedSubmissionId || body.submissionId || '').trim();
+    const rawAction = String(body.action || body.status || '').trim().toLowerCase();
     const adminId = authUser.uid;
-    const verifiedAdminName = String(adminName || authUser.displayName || authUser.email || adminId);
+    const evaluatorEmail = String(authUser.email || '').trim();
+    const evaluatorName = String(body.adminName || authUser.displayName || evaluatorEmail || adminId);
 
-    if (!submissionId || score === undefined || !status) {
-      return res.status(400).json({ error: 'submissionId, score, and status are required.' });
+    const allowedActions = new Set<ManualEvaluationAction>([
+      'draft',
+      'under_review',
+      'pending_review',
+      'approved',
+      'revision_required',
+      'rejected',
+    ]);
+
+    if (!submissionId) {
+      return res.status(400).json({ error: 'submissionId is required.' });
     }
+    if (!allowedActions.has(rawAction as ManualEvaluationAction)) {
+      return res.status(400).json({
+        error: 'Invalid evaluation status. Allowed values: draft, under_review, pending_review, approved, revision_required, rejected.',
+      });
+    }
+    const action = rawAction as ManualEvaluationAction;
+    const shouldPublish =
+      body.publish === false
+        ? false
+        : action === 'approved' || action === 'revision_required' || action === 'rejected';
 
     let sub = submissionsStore.get(submissionId);
     if (!sub) {
@@ -3262,23 +3348,23 @@ app.post('/api/admin/verify-submission', requireAdmin, (req, res) => {
         }
       }
     }
-    if (!sub && req.body.userId && req.body.taskNumber) {
+    if (!sub && body.userId && body.taskNumber) {
       for (const item of submissionsStore.values()) {
         if (
-          item.userId === req.body.userId &&
-          Number(item.taskNumber) === Number(req.body.taskNumber) &&
-          (!req.body.domainId || serverIsSameDomain(item.domainId, req.body.domainId, item.domainName, req.body.domainId))
+          item.userId === body.userId &&
+          Number(item.taskNumber) === Number(body.taskNumber) &&
+          (!body.domainId || serverIsSameDomain(item.domainId, body.domainId, item.domainName, body.domainId))
         ) {
           sub = item;
           break;
         }
       }
     }
-    if (!sub && req.body.submission) {
+    if (!sub && body.submission) {
       sub = {
-        ...req.body.submission,
+        ...body.submission,
         submissionId,
-        id: submissionId
+        id: submissionId,
       } as SubmissionStoreItem;
       submissionsStore.set(submissionId, sub);
     }
@@ -3292,25 +3378,227 @@ app.post('/api/admin/verify-submission', requireAdmin, (req, res) => {
       sub.userName = storedUser.name;
     }
 
-    const finalScore = Math.max(0, Math.min(100, Number(score)));
-    const finalStatus: 'passed' | 'revision_required' = status === 'approved' ? 'passed' : 'revision_required';
-    const taskDiff = difficulty || (sub as any).level || 'Intermediate';
-    const earnedPoints = computeEarnedPoints(finalScore, taskDiff, status === 'approved');
+    const rawMarks = body.marksAwarded !== undefined ? body.marksAwarded : body.score;
+    const rawMaxMarks = body.maxMarks !== undefined ? body.maxMarks : sub.maxMarks ?? 100;
+    const hasMarksInput = rawMarks !== undefined && rawMarks !== null && String(rawMarks).trim() !== '';
 
-    // Create or update evaluation record
+    const maxCheck = validateMaxMarks(rawMaxMarks);
+    if (!maxCheck.valid || !maxCheck.maxMarks) {
+      return res.status(400).json({ error: maxCheck.error || 'Invalid maxMarks value.' });
+    }
+    const maxMarks = maxCheck.maxMarks;
+
+    let validatedMarks: number | undefined;
+    let validatedPercentage: number | undefined;
+    if (shouldPublish || hasMarksInput) {
+      if (!hasMarksInput && shouldPublish) {
+        return res.status(400).json({ error: 'Marks awarded are required when publishing an evaluation.' });
+      }
+      const marksCheck = validateManualMarks(rawMarks, maxMarks);
+      if (!marksCheck.valid || marksCheck.marks === undefined || marksCheck.percentage === undefined) {
+        return res.status(400).json({ error: marksCheck.error || 'Invalid marks value.' });
+      }
+      validatedMarks = marksCheck.marks;
+      validatedPercentage = marksCheck.percentage;
+    }
+
+    const feedbackText = typeof body.feedback === 'string' ? body.feedback.trim().slice(0, 5000) : undefined;
+    const revisionText =
+      typeof body.revisionInstructions === 'string'
+        ? body.revisionInstructions.trim().slice(0, 5000)
+        : undefined;
+    const privateNotesText =
+      typeof body.privateAdminNotes === 'string'
+        ? body.privateAdminNotes.trim().slice(0, 5000)
+        : undefined;
+    const evalNowIso = new Date().toISOString();
+    const taskDiff = String(body.difficulty || (sub as any).level || 'Intermediate');
+    const previousScore =
+      typeof sub.marksAwarded === 'number'
+        ? sub.marksAwarded
+        : typeof sub.rubricScore === 'number'
+        ? sub.rubricScore
+        : null;
+
+    const historyList: EvaluationHistoryEntry[] = Array.isArray(sub.evaluationHistory)
+      ? [...sub.evaluationHistory]
+      : [];
+
+    // -----------------------------------------------------------------------
+    // PATH A: SAVE AS DRAFT / UNDER REVIEW / PENDING REVIEW (UNPUBLISHED)
+    // Never exposes marks/feedback to student, never affects leaderboard,
+    // never unlocks tasks, never notifies student.
+    // -----------------------------------------------------------------------
+    if (!shouldPublish) {
+      if (action === 'under_review' || action === 'pending_review') {
+        sub.status = action;
+      } else if (!isEvaluationPublished(sub)) {
+        // Keep status as under_review or draft without publishing
+        sub.status = sub.status === 'under_review' ? 'under_review' : 'draft';
+      }
+      sub.maxMarks = maxMarks;
+      sub.isPublished = isEvaluationPublished(sub);
+      if (validatedMarks !== undefined) {
+        sub.draftMarks = validatedMarks;
+        sub.draftMaxMarks = maxMarks;
+        sub.draftPercentage = validatedPercentage;
+      }
+      if (feedbackText !== undefined) {
+        sub.draftFeedback = feedbackText;
+      }
+      if (revisionText !== undefined) {
+        sub.draftRevisionInstructions = revisionText;
+      }
+      if (privateNotesText !== undefined) {
+        sub.privateAdminNotes = privateNotesText;
+      }
+      sub.draftDecision = action;
+      sub.draftUpdatedAt = evalNowIso;
+      sub.draftUpdatedBy = evaluatorName;
+      (sub as any).id = canonicalSubId;
+      sub.submissionId = canonicalSubId;
+
+      const historyEntry: EvaluationHistoryEntry = {
+        id: `eh_${crypto.randomUUID()}`,
+        evaluatorId: adminId,
+        evaluatorName,
+        evaluatorEmail,
+        action,
+        status: sub.status,
+        isPublished: false,
+        previousScore,
+        newScore: validatedMarks ?? null,
+        maxMarks,
+        percentage: validatedPercentage ?? null,
+        feedback: feedbackText,
+        revisionInstructions: revisionText,
+        reason:
+          action === 'draft'
+            ? 'Saved evaluation draft (unpublished)'
+            : `Updated status to ${action}`,
+        hasPrivateNotes: Boolean(privateNotesText),
+        timestamp: evalNowIso,
+      };
+      historyList.unshift(historyEntry);
+      sub.evaluationHistory = historyList.slice(0, 100);
+
+      submissionsStore.set(canonicalSubId, sub);
+      saveJsonFile('submissions.json', Object.fromEntries(submissionsStore));
+
+      const auditLog: AuditLogStoreItem = {
+        id: `audit_${crypto.randomUUID()}`,
+        adminId,
+        action: action === 'draft' ? 'ADMIN_EVALUATION_DRAFT' : 'ADMIN_EVALUATION_STATUS_UPDATED',
+        targetType: 'SUBMISSION',
+        targetId: canonicalSubId,
+        previousScore: previousScore ?? undefined,
+        newScore: validatedMarks ?? undefined,
+        reason:
+          action === 'draft'
+            ? `Saved unpublished evaluation draft for Task ${sub.taskNumber}`
+            : `Marked submission as ${action}`,
+        timestamp: evalNowIso,
+        metadata: {
+          userId: sub.userId,
+          userName: sub.userName,
+          taskNumber: sub.taskNumber,
+          status: sub.status,
+          isPublished: false,
+          evaluatorName,
+          maxMarks,
+        },
+      };
+      auditLogsStore.unshift(auditLog);
+      saveJsonFile('audit_logs.json', auditLogsStore);
+
+      broadcastEvent('submission_updated', sub);
+
+      return res.json({
+        success: true,
+        published: false,
+        submission: sub,
+        auditLog,
+      });
+    }
+
+    // -----------------------------------------------------------------------
+    // PATH B: PUBLISH OFFICIAL MANUAL EVALUATION
+    // (approved | revision_required | rejected)
+    // -----------------------------------------------------------------------
+    const marksAwarded = validatedMarks!;
+    const percentage = validatedPercentage!;
+    const normalizedScore = Math.round(percentage);
+    const finalEvalStatus: 'passed' | 'revision_required' =
+      action === 'approved' ? 'passed' : 'revision_required';
+    const earnedPoints = computeEarnedPoints(normalizedScore, taskDiff, action === 'approved');
+    const resolvedFeedback =
+      feedbackText !== undefined && feedbackText.length > 0
+        ? feedbackText
+        : action === 'approved'
+        ? 'Approved after manual evaluation.'
+        : action === 'revision_required'
+        ? 'Revision requested by the VirIntern evaluation team.'
+        : 'Submission rejected after manual evaluation.';
+    const resolvedRevisionInstructions =
+      action === 'revision_required'
+        ? revisionText || resolvedFeedback
+        : revisionText || undefined;
+
     const evalId = sub.evaluationId || `eval_${canonicalSubId}`;
     sub.evaluationId = evalId;
-
-    // Update submission
-    sub.status = status;
-    sub.rubricScore = finalScore;
+    sub.status = action;
+    sub.marksAwarded = marksAwarded;
+    sub.maxMarks = maxMarks;
+    sub.percentage = percentage;
+    sub.rubricScore = normalizedScore;
     (sub as any).level = taskDiff;
-    sub.adminFeedback = feedback || (status === 'approved' ? 'Approved after manual admin verification.' : 'Revision required by admin mentor.');
-    sub.reviewedBy = verifiedAdminName;
-    sub.reviewedAt = new Date().toISOString();
+    sub.adminFeedback = resolvedFeedback;
+    sub.revisionInstructions = resolvedRevisionInstructions;
+    if (privateNotesText !== undefined) {
+      sub.privateAdminNotes = privateNotesText;
+    }
+    sub.isPublished = true;
+    sub.publishedAt = evalNowIso;
+    sub.evaluationSource = 'manual';
+    sub.evaluatorId = adminId;
+    sub.evaluatorName = evaluatorName;
+    sub.evaluatorEmail = evaluatorEmail;
+    sub.reviewedBy = evaluatorName;
+    sub.reviewedAt = evalNowIso;
     sub.isManuallyVerified = true;
+    // Clear unpublished draft fields now that evaluation is published
+    delete sub.draftMarks;
+    delete sub.draftMaxMarks;
+    delete sub.draftPercentage;
+    delete sub.draftFeedback;
+    delete sub.draftRevisionInstructions;
+    delete sub.draftDecision;
+    delete sub.draftUpdatedAt;
+    delete sub.draftUpdatedBy;
     (sub as any).id = canonicalSubId;
     sub.submissionId = canonicalSubId;
+
+    const historyEntry: EvaluationHistoryEntry = {
+      id: `eh_${crypto.randomUUID()}`,
+      evaluatorId: adminId,
+      evaluatorName,
+      evaluatorEmail,
+      action,
+      status: action,
+      isPublished: true,
+      previousScore,
+      newScore: marksAwarded,
+      maxMarks,
+      percentage,
+      feedback: resolvedFeedback,
+      revisionInstructions: resolvedRevisionInstructions,
+      reason: `Published manual evaluation: ${marksAwarded}/${maxMarks} (${percentage}%) — ${action}`,
+      hasPrivateNotes: Boolean(sub.privateAdminNotes),
+      timestamp: evalNowIso,
+    };
+    historyList.unshift(historyEntry);
+    sub.evaluationHistory = historyList.slice(0, 100);
+
     submissionsStore.set(canonicalSubId, sub);
     saveJsonFile('submissions.json', Object.fromEntries(submissionsStore));
 
@@ -3321,70 +3609,77 @@ app.post('/api/admin/verify-submission', requireAdmin, (req, res) => {
       userName: sub.userName,
       userEmail: sub.userEmail,
       taskId: sub.taskId,
+      taskTitle: sub.projectTitle,
       taskNumber: sub.taskNumber,
       domainId: sub.domainId,
       domainName: sub.domainName,
       difficulty: taskDiff,
-      totalScore: finalScore,
-      criteriaScores: {
-        functionality: Math.round(finalScore * 0.35),
-        requirements: Math.round(finalScore * 0.25),
-        quality: Math.round(finalScore * 0.20),
-        documentation: Math.round(finalScore * 0.10),
-        errorHandling: Math.round(finalScore * 0.05),
-        originality: Math.round(finalScore * 0.05)
-      },
+      totalScore: normalizedScore,
+      marksAwarded,
+      maxMarks,
+      percentage,
+      isPublished: true,
+      publishedAt: evalNowIso,
+      criteriaScores: {},
       requirementResults: [
         {
-          requirement: 'Manual Admin Verification',
-          status: status === 'approved' ? 'verified' : 'unmet',
-          feedback: sub.adminFeedback || 'Verified by admin'
-        }
+          requirement: 'Manual Evaluation',
+          status: action === 'approved' ? 'verified' : 'unmet',
+          feedback: resolvedFeedback,
+        },
       ],
-      strengths: status === 'approved' ? [sub.adminFeedback || 'All deliverables manually verified and accepted by administrator'] : [],
-      weaknesses: status !== 'approved' ? [sub.adminFeedback || 'Milestone revision required'] : [],
+      strengths: action === 'approved' ? [resolvedFeedback] : [],
+      weaknesses: action !== 'approved' ? [resolvedRevisionInstructions || resolvedFeedback] : [],
       detectedIssues: [],
-      improvementSuggestions: [sub.adminFeedback || 'Continue following internship milestones'],
+      improvementSuggestions: resolvedRevisionInstructions ? [resolvedRevisionInstructions] : [],
       confidence: 1.0,
-      status: finalStatus,
-      evaluatedAt: new Date().toISOString(),
-      evaluatorType: 'ADMIN_OVERRIDE',
+      status: finalEvalStatus,
+      evaluatedAt: evalNowIso,
+      evaluatorType: 'MANUAL',
+      evaluationSource: 'manual',
+      evaluatorId: adminId,
+      evaluatorName,
+      evaluatorEmail,
       earnedPoints,
       adminOverride: {
         adminId,
-        previousScore: 0,
-        newScore: finalScore,
-        reason: feedback || 'Manual verification by administrator',
-        overriddenAt: new Date().toISOString()
-      }
+        previousScore: previousScore ?? 0,
+        newScore: marksAwarded,
+        reason: resolvedFeedback,
+        overriddenAt: evalNowIso,
+      },
     };
 
     evaluationsStore.set(evalId, evaluationItem);
     saveJsonFile('evaluations.json', Object.fromEntries(evaluationsStore));
 
-    // Record Audit Log
+    // Immutable audit log
     const auditLog: AuditLogStoreItem = {
       id: `audit_${crypto.randomUUID()}`,
       adminId,
-      action: 'ADMIN_MANUAL_VERIFICATION',
+      action: previousScore !== null ? 'ADMIN_MANUAL_EVALUATION_UPDATED' : 'ADMIN_MANUAL_EVALUATION',
       targetType: 'SUBMISSION',
       targetId: canonicalSubId,
-      newScore: finalScore,
-      reason: feedback || `Admin manually marked as ${status} with score ${finalScore}/100`,
-      timestamp: new Date().toISOString(),
+      previousScore: previousScore ?? undefined,
+      newScore: marksAwarded,
+      reason: `Manual evaluation (${action}): ${marksAwarded}/${maxMarks} (${percentage}%)`,
+      timestamp: evalNowIso,
       metadata: {
         userId: sub.userId,
         userName: sub.userName,
         taskNumber: sub.taskNumber,
-        status,
-        earnedPoints
-      }
+        status: action,
+        maxMarks,
+        percentage,
+        earnedPoints,
+        evaluatorName,
+        evaluatorEmail,
+        isPublished: true,
+        evaluationSource: 'manual',
+      },
     };
     auditLogsStore.unshift(auditLog);
     saveJsonFile('audit_logs.json', auditLogsStore);
-
-    // Recalculate real users leaderboard
-    const updatedLeaderboard = recalculateLeaderboard();
 
     // Update persistent student internship progress strictly reconciled with approved submissions
     const intKey = `${sub.userId}_${sub.domainId || 'default'}`;
@@ -3395,23 +3690,21 @@ app.post('/api/admin/verify-submission', requireAdmin, (req, res) => {
         userId: sub.userId,
         domainId: sub.domainId || 'general',
         domainName: sub.domainName || 'Virtual Internship',
-        startDate: new Date().toISOString(),
+        startDate: evalNowIso,
         endDate: new Date(Date.now() + 30 * 86400000).toISOString(),
         status: 'active',
         progress: 0,
         currentTask: 1,
         completedTasks: [],
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString()
+        createdAt: evalNowIso,
+        updatedAt: evalNowIso,
       };
     }
-    const evalNowIso = new Date().toISOString();
     userInt = reconcileInternshipWithSubmissions({
       ...userInt,
-      updatedAt: evalNowIso
+      updatedAt: evalNowIso,
     });
 
-    // Server-controlled per-task assignment timestamps & deadlines (Task 1: 2d, Tasks 2-5: 7d)
     const nextTaskAssignedAt: Record<string, string> = {
       ...((userInt as any).taskAssignedAt || {}),
     };
@@ -3429,7 +3722,7 @@ app.post('/api/admin/verify-submission', requireAdmin, (req, res) => {
     }
 
     const evaluatedTaskNum = Number(sub.taskNumber || 1);
-    if (status === 'approved' && evaluatedTaskNum >= 1 && evaluatedTaskNum <= 5) {
+    if (action === 'approved' && evaluatedTaskNum >= 1 && evaluatedTaskNum <= 5) {
       nextTaskApprovedAt[String(evaluatedTaskNum)] = evalNowIso;
       if (evaluatedTaskNum < 5) {
         const nextNum = evaluatedTaskNum + 1;
@@ -3447,7 +3740,6 @@ app.post('/api/admin/verify-submission', requireAdmin, (req, res) => {
     (userInt as any).taskDueAt = nextTaskDueAt;
     (userInt as any).taskApprovedAt = nextTaskApprovedAt;
 
-    // Unlock Career Kit STRICTLY after Task 5 is verified/approved
     const userAllSubs = Array.from(submissionsStore.values()).filter((s) => s.userId === sub.userId);
     const unlockCheck = isCareerKitUnlockedFromRecords({
       internship: userInt,
@@ -3480,10 +3772,9 @@ app.post('/api/admin/verify-submission', requireAdmin, (req, res) => {
     saveJsonFile('internships.json', Object.fromEntries(internshipsStore));
     broadcastEvent('internship_updated', userInt);
 
-    // Ensure student exists in usersStore so leaderboard and roster stay complete across instances
+    // Ensure student exists in usersStore so leaderboard and roster stay complete
     let targetUser = usersStore.get(sub.userId);
     if (!targetUser && sub.userId && !isServerAuthorizedAdmin(sub.userId, sub.userEmail)) {
-      const nowIso = new Date().toISOString();
       targetUser = {
         uid: sub.userId,
         name: sub.userName || (sub.userEmail ? sub.userEmail.split('@')[0] : 'Intern'),
@@ -3493,8 +3784,8 @@ app.post('/api/admin/verify-submission', requireAdmin, (req, res) => {
         internshipStatus: userInt.progress >= 100 ? 'completed' : 'active',
         progress: userInt.progress,
         agreementAccepted: true,
-        createdAt: nowIso,
-        updatedAt: nowIso
+        createdAt: evalNowIso,
+        updatedAt: evalNowIso,
       };
       usersStore.set(sub.userId, targetUser);
       saveJsonFile('users.json', Object.fromEntries(usersStore));
@@ -3502,75 +3793,117 @@ app.post('/api/admin/verify-submission', requireAdmin, (req, res) => {
     } else if (targetUser) {
       targetUser.progress = userInt.progress;
       targetUser.internshipStatus = userInt.progress >= 100 ? 'completed' : 'active';
-      targetUser.updatedAt = new Date().toISOString();
+      targetUser.updatedAt = evalNowIso;
       usersStore.set(sub.userId, targetUser);
       saveJsonFile('users.json', Object.fromEntries(usersStore));
       broadcastEvent('user_updated', targetUser);
     }
 
-    // Recompute leaderboard AFTER targetUser is guaranteed up to date
+    // Recompute leaderboard strictly from published approved evaluations
     const refreshedLeaderboard = recalculateLeaderboard();
 
-    // Broadcast instant real-time events to all connected portals
+    // Notify student of published manual evaluation outcome
+    try {
+      if (action === 'approved') {
+        dispatchServerNotification({
+          userId: sub.userId,
+          title: `Evaluation Published — Task ${evaluatedTaskNum} Approved`,
+          message: `Your submission for ${sub.projectTitle || `Task ${evaluatedTaskNum}`} has been evaluated: ${marksAwarded}/${maxMarks} (${percentage}%). ${resolvedFeedback}`,
+          type: 'evaluation_completed',
+          eventKey: `sub_eval_approved_${canonicalSubId}_${evalNowIso}`,
+          recipientRole: 'student',
+          link: '/dashboard',
+        });
+      } else if (action === 'revision_required') {
+        dispatchServerNotification({
+          userId: sub.userId,
+          title: `Revision Requested — Task ${evaluatedTaskNum}`,
+          message: `Please revise and resubmit ${sub.projectTitle || `Task ${evaluatedTaskNum}`}. Instructions: ${resolvedRevisionInstructions || resolvedFeedback}`,
+          type: 'revision_requested',
+          eventKey: `sub_eval_rev_${canonicalSubId}_${evalNowIso}`,
+          recipientRole: 'student',
+          link: '/dashboard',
+        });
+      } else if (action === 'rejected') {
+        dispatchServerNotification({
+          userId: sub.userId,
+          title: `Evaluation Completed — Task ${evaluatedTaskNum} Rejected`,
+          message: `Your submission for ${sub.projectTitle || `Task ${evaluatedTaskNum}`} was rejected (${marksAwarded}/${maxMarks}). Feedback: ${resolvedFeedback}`,
+          type: 'submission_rejected',
+          eventKey: `sub_eval_rej_${canonicalSubId}_${evalNowIso}`,
+          recipientRole: 'student',
+          link: '/dashboard',
+        });
+      }
+    } catch (notifErr) {
+      console.warn('[submissions] Failed to send evaluation notification:', notifErr);
+    }
+
     broadcastEvent('submission_updated', sub);
-    broadcastEvent('submission_verified', { submission: sub, evaluation: evaluationItem, leaderboard: refreshedLeaderboard });
+    broadcastEvent('submission_verified', {
+      submission: sub,
+      evaluation: evaluationItem,
+      leaderboard: refreshedLeaderboard,
+    });
     broadcastEvent('leaderboard_updated', refreshedLeaderboard);
 
     return res.json({
       success: true,
+      published: true,
       submission: sub,
       evaluation: evaluationItem,
       auditLog,
       internship: userInt,
-      leaderboard: refreshedLeaderboard
+      leaderboard: refreshedLeaderboard,
     });
   } catch (error: any) {
-    console.error('Admin manual verification error:', error);
-    return res.status(500).json({ error: error.message || 'Manual verification failed' });
+    console.error('Admin manual evaluation error:', error);
+    return res.status(500).json({ error: error.message || 'Manual evaluation failed' });
   }
+}
+
+app.post('/api/admin/verify-submission', requireAdmin, (req, res) => {
+  return handleAdminManualEvaluation(req, res);
 });
 
-// Admin-only server-side task evaluation tool (students cannot request preliminary AI scores)
-app.post('/api/gemini/evaluate-task', evalRateLimiter, requireAdmin, async (req, res) => {
-  try {
-    const authUser = (req as AuthenticatedRequest).authUser!;
-    const { task, submission } = req.body || {};
-    if (!task) {
-      return res.status(400).json({ error: 'Task payload is required.' });
-    }
-    const scopedSubmission = {
-      ...(submission || {}),
-      userId: String(submission?.userId || authUser.uid),
-    };
-    const evaluation = await performEvaluation(task, scopedSubmission);
+app.post('/api/admin/submissions/:submissionId/evaluate', requireAdmin, (req, res) => {
+  return handleAdminManualEvaluation(req, res, String(req.params.submissionId || ''));
+});
 
-    return res.json({
-      success: true,
-      adminOnly: true,
-      previewOnly: true,
-      evaluation: {
-        ...evaluation,
-        score: evaluation.totalScore,
-        grade: evaluation.totalScore >= 90 ? 'A+' : evaluation.totalScore >= 80 ? 'A' : evaluation.totalScore >= 70 ? 'B+' : 'B',
-        summary: `Score: ${evaluation.totalScore}/100 • Status: ${evaluation.status.toUpperCase()} • Estimated Points: ${evaluation.earnedPoints}`,
-        breakdown: {
-          codeArchitecture: evaluation.criteriaScores?.quality || Math.round(evaluation.totalScore * 0.2),
-          deliverableCompleteness: evaluation.criteriaScores?.requirements || Math.round(evaluation.totalScore * 0.25),
-          practicalImplementation: evaluation.criteriaScores?.functionality || Math.round(evaluation.totalScore * 0.3),
-          documentationAndReadiness: evaluation.criteriaScores?.documentation || Math.round(evaluation.totalScore * 0.1)
-        },
-        recommendations: evaluation.improvementSuggestions
-      }
-    });
-  } catch (error: any) {
-    console.error('Task evaluation error:', error);
-    return res.status(500).json({ error: error.message || 'Evaluation process failed' });
-  }
+app.get('/api/admin/submissions/:submissionId/history', requireAdmin, (req, res) => {
+  const submissionId = String(req.params.submissionId || '').trim();
+  const sub =
+    submissionsStore.get(submissionId) ||
+    Array.from(submissionsStore.values()).find(
+      (s) => (s as any).id === submissionId || s.submissionId === submissionId
+    );
+  const embedded = Array.isArray(sub?.evaluationHistory) ? sub!.evaluationHistory : [];
+  const auditMatches = auditLogsStore.filter(
+    (entry) => entry.targetId === submissionId || (sub && entry.targetId === sub.submissionId)
+  );
+  return res.json({
+    success: true,
+    submissionId,
+    history: embedded,
+    auditLogs: auditMatches,
+  });
+});
+
+// Disabled legacy AI evaluation endpoint — task evaluation is now manual only
+app.post('/api/gemini/evaluate-task', evalRateLimiter, requireAdmin, (_req, res) => {
+  return res.status(410).json({
+    error: 'Automated AI task evaluation has been disabled. Please use the Manual Task Evaluation workflow in the admin dashboard.',
+    code: 'AI_EVALUATION_DISABLED',
+  });
 });
 
 // 2. Get All Evaluations (Admin) & Evaluations for a User (Owner or Admin)
 app.get('/api/evaluations', requireAdmin, (_req, res) => {
   const list = Array.from(evaluationsStore.values())
+    .map((e) => ({
+      ...e,
+      evaluationSource: resolveEvaluationSource(submissionsStore.get(e.submissionId), e),
+    }))
     .sort((a, b) => new Date(b.evaluatedAt).getTime() - new Date(a.evaluatedAt).getTime());
   return res.json({ success: true, evaluations: list });
 });
@@ -3584,6 +3917,15 @@ app.get('/api/evaluations/user/:userId', requireAuth, (req, res) => {
   }
   const list = Array.from(evaluationsStore.values())
     .filter((e) => e.userId === userId)
+    .filter((e) => {
+      if (isAdminCaller) return true;
+      const sub = submissionsStore.get(e.submissionId);
+      return e.isPublished !== false && (!sub || isEvaluationPublished(sub));
+    })
+    .map((e) => ({
+      ...e,
+      evaluationSource: resolveEvaluationSource(submissionsStore.get(e.submissionId), e),
+    }))
     .sort((a, b) => new Date(b.evaluatedAt).getTime() - new Date(a.evaluatedAt).getTime());
   return res.json({ success: true, evaluations: list });
 });
@@ -3600,7 +3942,17 @@ app.get('/api/evaluations/:evaluationId', requireAuth, (req, res) => {
   if (!isAdminCaller && evaluation.userId !== authUser.uid) {
     return res.status(403).json({ error: 'Unauthorized evaluation access.' });
   }
-  return res.json({ success: true, evaluation });
+  const sub = submissionsStore.get(evaluation.submissionId);
+  if (!isAdminCaller && (evaluation.isPublished === false || (sub && !isEvaluationPublished(sub)))) {
+    return res.status(404).json({ error: 'Evaluation has not been published yet.' });
+  }
+  return res.json({
+    success: true,
+    evaluation: {
+      ...evaluation,
+      evaluationSource: resolveEvaluationSource(sub, evaluation),
+    },
+  });
 });
 
 // 4. Get Evaluation by Submission ID (Owner or Admin)
@@ -3615,7 +3967,17 @@ app.get('/api/evaluations/submission/:submissionId', requireAuth, (req, res) => 
   if (!isAdminCaller && evaluation.userId !== authUser.uid) {
     return res.status(403).json({ error: 'Unauthorized evaluation access.' });
   }
-  return res.json({ success: true, evaluation });
+  const sub = submissionsStore.get(evaluation.submissionId);
+  if (!isAdminCaller && (evaluation.isPublished === false || (sub && !isEvaluationPublished(sub)))) {
+    return res.status(404).json({ error: 'Evaluation has not been published yet.' });
+  }
+  return res.json({
+    success: true,
+    evaluation: {
+      ...evaluation,
+      evaluationSource: resolveEvaluationSource(sub, evaluation),
+    },
+  });
 });
 
 // 5. Get Public Leaderboard with Filters (overall, weekly, monthly, domain — zero PII emails)
@@ -3678,10 +4040,13 @@ app.get('/api/domain-leaderboard', (req, res) => {
       domainName?: string;
     }>();
 
-    // Aggregate from approved submissions & matching evaluations
+    // Aggregate strictly from published, approved submissions & evaluations
     for (const sub of submissionsStore.values()) {
-      if (sub.status !== 'approved') continue;
       if (!serverIsSameDomain(sub.domainId, domainId, sub.domainName, domainId)) continue;
+
+      const evalRec = (sub.evaluationId ? evaluationsStore.get(sub.evaluationId) : undefined) ||
+        Array.from(evaluationsStore.values()).find(e => e.submissionId === sub.submissionId);
+      if (!isEligibleForLeaderboard(sub, evalRec)) continue;
 
       const regUser = usersStore.get(sub.userId);
       if (regUser?.role === 'admin' || regUser?.role === 'company' || isServerAuthorizedAdmin(sub.userId, sub.userEmail || regUser?.email)) {
@@ -3706,9 +4071,9 @@ app.get('/api/domain-leaderboard', (req, res) => {
       const tNum = Number(sub.taskNumber || 1);
       if (!stat.completedTasks.has(tNum)) {
         stat.completedTasks.add(tNum);
-        const evalRec = (sub.evaluationId ? evaluationsStore.get(sub.evaluationId) : undefined) ||
-          Array.from(evaluationsStore.values()).find(e => e.submissionId === sub.submissionId);
-        const score = Number(sub.rubricScore ?? evalRec?.totalScore ?? 85);
+        const score = Number(
+          sub.percentage ?? sub.rubricScore ?? evalRec?.percentage ?? evalRec?.totalScore ?? 0
+        );
         const pts = evalRec?.earnedPoints ?? computeEarnedPoints(score, (sub as any).level || 'Intermediate', true);
         stat.scores.push(score);
         stat.totalPoints += pts;
@@ -7306,120 +7671,14 @@ let vtuPaymentHooks: VtuPaymentHooks | null = null;
 let ambassadorPaymentHooks: AmbassadorPaymentHooks | null = null;
 let aiEvalHooks: AiEvalHooks | null = null;
 
-async function triggerAiEvaluationForSubmission(params: {
+// Automated AI evaluation for task submissions has been permanently disabled.
+// All task submissions are evaluated manually by authorized administrators.
+async function triggerAiEvaluationForSubmission(_params: {
   task: Record<string, any>;
   submission: SubmissionStoreItem | Record<string, any>;
   timeoutMs?: number;
-}): Promise<{
-  jobId: string;
-  status: string;
-  duplicate: boolean;
-  processed: boolean;
-  finalStatus?: string;
-} | null> {
-  if (!aiEvalHooks) return null;
-  const { task } = params;
-  const submission = params.submission as Record<string, any>;
-  const subStatus = String(submission.status || '').toLowerCase();
-  if (subStatus !== 'submitted' && subStatus !== 'pending_review') {
-    return null;
-  }
-  const submissionId = String(submission.submissionId || submission.id || '').trim();
-  const userId = String(submission.userId || '').trim();
-  if (!submissionId || !userId) return null;
-
-  const taskNumber = Number(task.taskNumber || submission.taskNumber || 1);
-  const taskId = String(task.taskId || task.id || submission.taskId || `task-${taskNumber}`);
-  const domainId = String(task.domainId || submission.domainId || 'general');
-  const domainName = String(
-    task.domain || task.domainName || submission.domainName || 'Virtual Internship'
-  );
-  const title = String(task.title || submission.projectTitle || `Task ${taskNumber}`);
-
-  const enq = await aiEvalHooks.enqueueSubmission({
-    task: {
-      taskId,
-      taskNumber,
-      title,
-      objective: typeof task.objective === 'string' ? task.objective : undefined,
-      description: typeof task.description === 'string' ? task.description : undefined,
-      domainId,
-      domainName,
-      difficulty: String(task.difficulty || submission.level || 'Intermediate'),
-      passingScore: Number(task.passingScore || 70),
-      requirements: Array.isArray(task.requirements)
-        ? task.requirements.map((r: unknown) => String(r))
-        : [],
-      learningOutcomes: Array.isArray(task.learningOutcomes)
-        ? task.learningOutcomes.map((l: unknown) => String(l))
-        : undefined,
-      referenceAnswer: typeof task.referenceAnswer === 'string' ? task.referenceAnswer : undefined,
-      question: typeof task.question === 'string' ? task.question : undefined,
-      rubricId: typeof task.rubricId === 'string' ? task.rubricId : undefined,
-      evaluationRubric: task.evaluationRubric,
-      rubricCriteria: Array.isArray(task.rubricCriteria) ? task.rubricCriteria : undefined,
-      submissionMode: task.submissionMode,
-    },
-    submission: {
-      submissionId,
-      userId,
-      userName: String(submission.userName || ''),
-      userEmail: String(submission.userEmail || ''),
-      attemptNumber: Number(submission.attemptNumber || 1),
-      content: String(submission.content || submission.textResponse || ''),
-      githubUrl: String(submission.githubUrl || submission.repositoryURL || ''),
-      projectUrl: String(submission.projectUrl || submission.demoURL || ''),
-      driveUrl: String(submission.driveURL || submission.driveUrl || ''),
-      fileUrls: Array.isArray(submission.fileUrls) ? submission.fileUrls : [],
-      notes: String(submission.notes || ''),
-      codeSnippet:
-        typeof submission.codeSnippet === 'string' ? submission.codeSnippet : undefined,
-      offerLetterFileName: String(submission.offerLetterFileName || ''),
-      youtubeProofText: String(
-        submission.youtubeProofText || submission.youtubeSubscribeProof || ''
-      ),
-      socialProofUrl: String(
-        submission.socialProofUrl || submission.linkedinProofUrl || ''
-      ),
-      submittedAt: String(submission.submittedAt || new Date().toISOString()),
-    },
-  });
-
-  if (!enq) return null;
-
-  // Idempotency: skip automatic re-run if job already exists and is no longer PENDING
-  const shouldProcess = !enq.duplicate || enq.status === 'PENDING';
-  if (!shouldProcess) {
-    return { ...enq, processed: false, finalStatus: enq.status };
-  }
-
-  if (isServerlessRuntime) {
-    // Vercel freezes serverless instances after the HTTP response ends,
-    // so run the worker inline with a safe timeout budget (< maxDuration 30s).
-    const inlineBudgetMs = params.timeoutMs ?? 18_000;
-    const outcome = await Promise.race([
-      aiEvalHooks.processJobNow(enq.jobId, 'vercel-inline-worker').catch((err) => {
-        console.error('[ai-eval] Inline worker execution failed:', err?.message || err);
-        return null;
-      }),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), inlineBudgetMs)),
-    ]);
-    return {
-      ...enq,
-      processed: Boolean(outcome),
-      finalStatus: outcome?.finalStatus || enq.status,
-    };
-  }
-
-  // Persistent Node/Express runtime: trigger immediately in the background
-  // while the 30s sweep timer handles any retries or missed jobs.
-  void aiEvalHooks
-    .processJobNow(enq.jobId, 'express-immediate-worker')
-    .catch((err) => {
-      console.error('[ai-eval] Immediate worker execution failed:', err?.message || err);
-    });
-
-  return { ...enq, processed: false, finalStatus: enq.status };
+}): Promise<null> {
+  return null;
 }
 
 // =========================================================================
@@ -9089,8 +9348,7 @@ function startServer() {
 
   const server = app.listen(port, '0.0.0.0', () => {
     console.log(`Server running at http://0.0.0.0:${port}`);
-    // Start durable AI evaluation background sweep on persistent Node/Express runtimes
-    aiEvalHooks?.startBackgroundWorker(30_000);
+    // Manual task evaluation mode: automated AI background evaluation worker is disabled.
   });
 
   server.on('error', (err) => {

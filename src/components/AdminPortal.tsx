@@ -44,12 +44,12 @@ import { VeieAdminPanel } from './VeieAdminPanel';
 import { AdminUsersPanel } from './AdminUsersPanel';
 import { AdminVtuStorePanel } from './AdminVtuStorePanel';
 import { AdminAmbassadorPanel } from './AdminAmbassadorPanel';
-import { AdminAiControlCenter } from './AdminAiControlCenter';
+import { AdminTaskEvaluationPanel } from './AdminTaskEvaluationPanel';
 import { AdminRubricManager } from './AdminRubricManager';
 import { UserAvatar } from './UserAvatar';
 import { AnimatedCounter, VIRINTERN_EASE } from './MotionPrimitives';
 
-type AdminSubTab = 'queue' | 'roster' | 'domains' | 'templates' | 'companies' | 'monetization' | 'vtu_store' | 'ambassadors' | 'veie' | 'ai_control' | 'rubrics' | 'admins' | 'settings' | 'audit';
+type AdminSubTab = 'queue' | 'roster' | 'domains' | 'templates' | 'companies' | 'monetization' | 'vtu_store' | 'ambassadors' | 'veie' | 'rubrics' | 'admins' | 'settings' | 'audit';
 
 export const AdminPortal: React.FC = () => {
   const { user, isAdmin, isSuperAdmin, loading, adminRecord } = useAuth();
@@ -128,6 +128,12 @@ export const AdminPortal: React.FC = () => {
     const unsubSubs = dataService.subscribeSubmissions(undefined, (list) => {
       if (active) setSubmissions(list);
     });
+    dataService
+      .getAdminSubmissions()
+      .then((list) => {
+        if (active && list.length > 0) setSubmissions(list);
+      })
+      .catch(() => {});
     const unsubUsers = dataService.subscribeAllUsers((list) => {
       if (active) setUsers(list);
     });
@@ -496,7 +502,7 @@ export const AdminPortal: React.FC = () => {
         <div className="flex flex-wrap gap-1.5">
           {(
             [
-              ['queue', `Verification Queue (${submissions.length})`],
+              ['queue', `Task Evaluation (${submissions.length})`],
               ['roster', `Student Roster (${users.length})`],
               ['domains', `Domains (${domains.length})`],
               ['templates', 'Doc Templates & Certs'],
@@ -510,7 +516,6 @@ export const AdminPortal: React.FC = () => {
               ['vtu_store', 'VTU Store Management'],
               ['ambassadors', 'Student Ambassadors'],
               ['veie', 'VEIE Integrity'],
-              ['ai_control', 'AI Control Center'],
               ['rubrics', 'Rubrics & Marking'],
               ...(isSuperAdmin ? ([['admins', 'Admins']] as [AdminSubTab, string][]) : []),
               ['settings', 'Website Settings'],
@@ -636,273 +641,25 @@ export const AdminPortal: React.FC = () => {
         </div>
       )}
 
-      {/* TAB 1: VERIFICATION QUEUE */}
+      {/* TAB 1: TASK SUBMISSION EVALUATION (MANUAL) */}
       {subTab === 'queue' && (
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          <div className="lg:col-span-2 vi-card rounded-2xl p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap gap-1.5">
-                {['all', 'pending', 'approved', 'revision_required', 'rejected'].map((st) => (
-                  <button
-                    key={st}
-                    type="button"
-                    onClick={() => setStatusFilter(st)}
-                    className={`px-3 py-1 rounded-full text-xs font-semibold capitalize cursor-pointer ${
-                      statusFilter === st
-                        ? 'bg-slate-900 text-white'
-                        : 'bg-slate-100 text-slate-600'
-                    }`}
-                  >
-                    {st.replace('_', ' ')}
-                  </button>
-                ))}
-              </div>
-              <button
-                type="button"
-                disabled={syncingQueue}
-                onClick={async () => {
-                  setSyncingQueue(true);
-                  try {
-                    const fresh = await dataService.getSubmissions();
-                    setSubmissions(fresh);
-                  } catch (err: any) {
-                    setQueueError(err?.message || 'Could not refresh verification queue.');
-                  } finally {
-                    setSyncingQueue(false);
-                  }
-                }}
-                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full border border-slate-200 text-xs font-semibold text-slate-900 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${syncingQueue ? 'animate-spin' : ''}`} />
-                {syncingQueue ? 'Syncing...' : 'Sync Live'}
-              </button>
-            </div>
-
-            <div className="relative">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
-              <input
-                type="text"
-                value={queueSearch}
-                onChange={(e) => setQueueSearch(e.target.value)}
-                placeholder="Search submissions by student name, email, domain, or task title..."
-                className="w-full pl-9 pr-3 py-2 rounded-full border border-slate-200 bg-white text-xs focus:outline-none focus:border-[#0A66C2]"
-              />
-            </div>
-
-            {filteredSubmissions.length === 0 ? (
-              <div className="p-10 text-center text-sm text-slate-500">
-                No submissions match this filter.
-              </div>
-            ) : (
-              <div className="space-y-3">
-                {filteredSubmissions.map((sub) => (
-                  <div
-                    key={sub.id}
-                    onClick={() => {
-                      setSelectedSub(sub);
-                      setReviewScore(sub.rubricScore ?? 90);
-                      setReviewFeedback(sub.adminFeedback || '');
-                    }}
-                    className={`rounded-xl border p-4 cursor-pointer transition-all ${
-                      selectedSub?.id === sub.id
-                        ? 'border-[#0A66C2] bg-blue-50/30 ring-2 ring-blue-100'
-                        : 'border-[#E0DFDC] hover:border-[#0A66C2]'
-                    }`}
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div>
-                        <p className="font-bold text-sm text-[#191919]">
-                          {sub.userName || 'Intern'} • Task {sub.taskNumber}
-                        </p>
-                        <p className="text-xs text-[#666666]">
-                          {sub.userEmail} • {sub.domainName || sub.domainId}
-                        </p>
-                      </div>
-                      <span
-                        className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase ${
-                          sub.status === 'approved'
-                            ? 'bg-emerald-100 text-[#057642]'
-                            : sub.status === 'revision_required' || sub.status === 'rejected'
-                            ? 'bg-amber-100 text-amber-800'
-                            : 'bg-blue-100 text-[#0A66C2]'
-                        }`}
-                      >
-                        {sub.status.replace('_', ' ')}
-                      </span>
-                    </div>
-                    <div className="mt-2 flex flex-wrap gap-3 text-xs text-slate-600">
-                      {(sub.githubUrl || sub.repositoryURL) && (
-                        <a
-                          href={sub.githubUrl || sub.repositoryURL}
-                          target="_blank"
-                          rel="noreferrer"
-                          onClick={(e) => e.stopPropagation()}
-                          className="text-[#0A66C2] hover:underline inline-flex items-center gap-1"
-                        >
-                          GitHub <ExternalLink className="w-3 h-3" />
-                        </a>
-                      )}
-                      {(sub.projectUrl || sub.demoURL) && (
-                        <a
-                          href={sub.projectUrl || sub.demoURL}
-                          target="_blank"
-                          rel="noreferrer"
-                          onClick={(e) => e.stopPropagation()}
-                          className="text-[#0A66C2] hover:underline inline-flex items-center gap-1"
-                        >
-                          Live Demo <ExternalLink className="w-3 h-3" />
-                        </a>
-                      )}
-                      {sub.socialProofUrl && (
-                        <a
-                          href={sub.socialProofUrl}
-                          target="_blank"
-                          rel="noreferrer"
-                          onClick={(e) => e.stopPropagation()}
-                          className="text-[#0A66C2] hover:underline inline-flex items-center gap-1"
-                        >
-                          LinkedIn Proof <ExternalLink className="w-3 h-3" />
-                        </a>
-                      )}
-                      {sub.youtubeProofText && (
-                        <span>YT: {sub.youtubeProofText}</span>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-
-          {/* Review Panel */}
-          <div className="bg-white rounded-2xl border border-[#E0DFDC] p-5 space-y-4 h-fit sticky top-20">
-            <h2 className="font-bold text-base text-[#191919]">Manual Verification Panel</h2>
-            <AnimatePresence mode="wait">
-              {!selectedSub ? (
-                <motion.p
-                  key="empty-review"
-                  initial={{ opacity: 0 }}
-                  animate={{ opacity: 1 }}
-                  exit={{ opacity: 0 }}
-                  className="text-xs text-[#666666]"
-                >
-                  Select any submission from the queue to inspect deliverables, assign a score, and
-                  approve or request revision.
-                </motion.p>
-              ) : (
-                <motion.div
-                  key={selectedSub.id}
-                  initial={{ opacity: 0, y: 8 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0, y: -6 }}
-                  transition={{ duration: 0.2, ease: VIRINTERN_EASE }}
-                  className="space-y-4 text-xs"
-                >
-                <div className="p-3 rounded-xl bg-slate-50 border border-[#E0DFDC] space-y-1.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <p className="font-bold text-sm text-[#191919]">{selectedSub.userName}</p>
-                    {selectedSub.attemptNumber && (
-                      <span className="px-2 py-0.5 rounded-full bg-slate-200 text-slate-700 text-[10px] font-bold">
-                        Attempt #{selectedSub.attemptNumber}
-                      </span>
-                    )}
-                  </div>
-                  <p className="text-[#666666]">
-                    Task {selectedSub.taskNumber} — {selectedSub.projectTitle}
-                  </p>
-                  {selectedSub.offerLetterFileName && (
-                    <p className="text-[11px] text-emerald-700 font-semibold">
-                      Offer Letter: {selectedSub.offerLetterFileName}
-                    </p>
-                  )}
-                  {selectedSub.youtubeProofText && (
-                    <p className="text-[11px] text-slate-700">
-                      <span className="font-semibold">YouTube Handle:</span>{' '}
-                      {selectedSub.youtubeProofText}
-                    </p>
-                  )}
-                  {selectedSub.socialProofUrl && (
-                    <a
-                      href={selectedSub.socialProofUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="text-[11px] text-[#0A66C2] hover:underline inline-flex items-center gap-1 break-all"
-                    >
-                      LinkedIn Commencement Post <ExternalLink className="w-3 h-3 shrink-0" />
-                    </a>
-                  )}
-                  {selectedSub.content && (
-                    <p className="pt-1.5 border-t border-slate-200 text-slate-700 whitespace-pre-wrap">
-                      {selectedSub.content}
-                    </p>
-                  )}
-                </div>
-
-                <div>
-                  <label className="block font-bold text-[#191919] mb-1">
-                    Rubric Score (0 - 100)
-                  </label>
-                  <input
-                    type="number"
-                    min={0}
-                    max={100}
-                    value={reviewScore}
-                    onChange={(e) => setReviewScore(Number(e.target.value))}
-                    className="w-full px-3 py-2 rounded-xl border border-[#E0DFDC] text-sm font-bold"
-                  />
-                </div>
-
-                <div>
-                  <label className="block font-bold text-[#191919] mb-1">
-                    Mentor Feedback
-                  </label>
-                  <textarea
-                    rows={3}
-                    value={reviewFeedback}
-                    onChange={(e) => setReviewFeedback(e.target.value)}
-                    placeholder="Write constructive feedback..."
-                    className="w-full px-3 py-2 rounded-xl border border-[#E0DFDC] text-xs"
-                  />
-                </div>
-
-                <div className="grid grid-cols-1 gap-2">
-                  <button
-                    type="button"
-                    disabled={reviewing}
-                    onClick={() => handleReviewDecision('approved')}
-                    className="w-full py-2.5 rounded-full bg-[#057642] hover:bg-emerald-800 text-white font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                  >
-                    <CheckCircle2 className="w-4 h-4" /> Approve (+20% Progress)
-                  </button>
-                  <button
-                    type="button"
-                    disabled={reviewing}
-                    onClick={() => handleReviewDecision('revision_required')}
-                    className="w-full py-2 rounded-full bg-amber-500 hover:bg-amber-600 text-white font-semibold cursor-pointer"
-                  >
-                    Request Revision
-                  </button>
-                  <button
-                    type="button"
-                    disabled={reviewing}
-                    onClick={() => handleReviewDecision('rejected')}
-                    className="w-full py-2 rounded-full bg-red-600 hover:bg-red-700 text-white font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                  >
-                    <XCircle className="w-4 h-4" /> Reject
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleFlag(selectedSub)}
-                    className="w-full py-2 rounded-full border border-[#E0DFDC] text-slate-600 hover:bg-slate-50 font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                  >
-                    <Flag className="w-3.5 h-3.5" /> Flag Suspicious
-                  </button>
-                  </div>
-                </motion.div>
-              )}
-            </AnimatePresence>
-          </div>
-        </div>
+        <AdminTaskEvaluationPanel
+          submissions={submissions}
+          domains={domains}
+          adminName={user?.name || user?.email || 'Admin'}
+          onRefresh={async () => {
+            const fresh = await dataService.getAdminSubmissions();
+            setSubmissions(fresh);
+          }}
+          onFlagSuspicious={handleFlag}
+          onSubmissionUpdated={(updated) => {
+            setSubmissions((prev) =>
+              prev.map((s) =>
+                (s.id || s.submissionId) === (updated.id || updated.submissionId) ? updated : s
+              )
+            );
+          }}
+        />
       )}
 
       {/* TAB 2: STUDENT ROSTER */}
@@ -1732,10 +1489,7 @@ export const AdminPortal: React.FC = () => {
       {/* TAB 6: VEIE CRYPTOGRAPHIC EVIDENCE & BENCHMARKS */}
       {subTab === 'veie' && <VeieAdminPanel />}
 
-      {/* TAB 6a: MULTI-PROVIDER AI EVALUATION CONTROL CENTER */}
-      {subTab === 'ai_control' && <AdminAiControlCenter />}
-
-      {/* TAB 6a2: CONFIGURABLE RUBRIC MARKING ENGINE */}
+      {/* TAB 6a: CONFIGURABLE RUBRIC MARKING ENGINE */}
       {subTab === 'rubrics' && <AdminRubricManager />}
 
       {/* TAB 6b: SUPER ADMIN MANAGEMENT */}

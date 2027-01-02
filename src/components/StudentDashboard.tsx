@@ -75,6 +75,14 @@ import {
 } from '../utils/razorpayClient';
 import { UserAvatar } from './UserAvatar';
 import { RubricEvaluationBreakdown } from './RubricEvaluationBreakdown';
+import {
+  SUBMISSION_SUCCESS_MESSAGE,
+  computePercentage,
+  getEvaluationSourceBadge,
+  getEvaluationStatusMeta,
+  isEvaluationPublished,
+  resolveEvaluationSource,
+} from '../utils/manualEvaluation';
 import { VirInternLogo } from './VirInternLogo';
 import { AnimatedCounter, VIRINTERN_EASE } from './MotionPrimitives';
 import { LazyBoundary, lazyWithRetry } from './ResilientLazy';
@@ -147,17 +155,8 @@ function formatShortDateTime(iso?: string): string {
 }
 
 function getSubmissionStatusMeta(status?: string): { label: string; className: string } {
-  const s = String(status || '').toLowerCase();
-  if (s === 'approved' || s === 'passed') {
-    return { label: 'Verified', className: 'bg-emerald-50 text-emerald-700 border-emerald-200' };
-  }
-  if (s === 'revision_required' || s === 'rejected') {
-    return { label: 'Revision Needed', className: 'bg-amber-50 text-amber-800 border-amber-200' };
-  }
-  if (s === 'submitted' || s === 'pending' || s === 'pending_review' || s === 'under_review') {
-    return { label: 'In Review', className: 'bg-blue-50 text-[#0A66C2] border-blue-200' };
-  }
-  return { label: 'Not Submitted', className: 'bg-slate-50 text-slate-600 border-slate-200' };
+  const meta = getEvaluationStatusMeta(status);
+  return { label: meta.label, className: meta.badgeClass };
 }
 
 export const StudentDashboard: React.FC<StudentDashboardProps> = ({
@@ -501,11 +500,19 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
           isSameDomain(s.domainId, internship.domainId, s.domainName, internship.domainName)
         )
       : submissions;
-    const graded = domainSubs.filter((s) => typeof s.rubricScore === 'number');
+    const graded = domainSubs.filter(
+      (s) => isEvaluationPublished(s) && typeof (s.percentage ?? s.rubricScore) === 'number'
+    );
     const avgScore = graded.length
-      ? Math.round(graded.reduce((acc, s) => acc + Number(s.rubricScore || 0), 0) / graded.length)
+      ? Math.round(
+          graded.reduce((acc, s) => acc + Number(s.percentage ?? s.rubricScore ?? 0), 0) /
+            graded.length
+        )
       : 0;
-    const totalPoints = graded.reduce((acc, s) => acc + Number(s.rubricScore || 0), 0);
+    const totalPoints = graded.reduce(
+      (acc, s) => acc + Number(s.percentage ?? s.rubricScore ?? 0),
+      0
+    );
     const onTimeCount = domainSubs.filter((s) => s.wasLateSubmission === false).length;
     const myRankEntry = cohortLeaderboard.find((e) => e.isCurrentUser);
     return {
@@ -974,9 +981,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         activeTask
       );
       formDirtyRef.current = false;
-      setSubmitSuccess(
-        `Task ${activeTask.taskNumber} submitted and queued for verification by the VirIntern Admin team.`
-      );
+      setSubmitSuccess(SUBMISSION_SUCCESS_MESSAGE);
       void syncServerClockAndCareerKit();
     } catch (err: any) {
       setSubmitError(err?.message || 'Submission could not be saved.');
@@ -2010,14 +2015,20 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                                 </span>
                               </div>
                             )}
-                            {typeof sub?.rubricScore === 'number' && (
+                            {isEvaluationPublished(sub) &&
+                            typeof (sub?.marksAwarded ?? sub?.rubricScore) === 'number' ? (
                               <div className="flex items-center justify-between gap-2 tabular-nums">
-                                <span className="text-slate-500">Score</span>
+                                <span className="text-slate-500">Marks</span>
                                 <span className="font-semibold text-emerald-700">
-                                  {sub.rubricScore}/100
+                                  {sub?.marksAwarded ?? sub?.rubricScore}/{sub?.maxMarks || 100}
                                 </span>
                               </div>
-                            )}
+                            ) : sub?.submittedAt ? (
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-slate-500">Evaluation</span>
+                                <span className="text-slate-600 font-medium">Pending Manual Review</span>
+                              </div>
+                            ) : null}
                           </div>
                         </button>
                       );
@@ -2099,29 +2110,96 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                             </div>
                           </div>
 
-                          {activeSub?.adminFeedback && (
-                            <div className="rounded-xl border border-blue-200 bg-[#F0F7FF] p-4 space-y-1">
-                              <p className="text-xs font-bold text-slate-900">
-                                Evaluation Feedback
-                                {typeof activeSub.rubricScore === 'number'
-                                  ? ` · ${activeSub.rubricScore}/100`
-                                  : ''}
-                              </p>
-                              <p className="text-xs text-slate-700">{activeSub.adminFeedback}</p>
+                          {activeSub && isEvaluationPublished(activeSub) ? (
+                            <div className="rounded-xl border border-blue-200 bg-[#F0F7FF] p-4 space-y-2.5">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <p className="text-xs font-bold text-slate-900">
+                                  Evaluation Result
+                                </p>
+                                {(() => {
+                                  const badge = getEvaluationSourceBadge(
+                                    resolveEvaluationSource(activeSub)
+                                  );
+                                  return badge ? (
+                                    <span
+                                      className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${badge.badgeClass}`}
+                                    >
+                                      {badge.label}
+                                    </span>
+                                  ) : null;
+                                })()}
+                              </div>
+
+                              <div className="grid grid-cols-2 gap-2 text-xs">
+                                <div className="rounded-lg bg-white border border-blue-100 p-2">
+                                  <span className="block text-[10px] text-slate-500">Status</span>
+                                  <span className="font-bold text-slate-900">
+                                    {getSubmissionStatusMeta(activeSub.status).label}
+                                  </span>
+                                </div>
+                                {typeof (activeSub.marksAwarded ?? activeSub.rubricScore) === 'number' && (
+                                  <div className="rounded-lg bg-white border border-blue-100 p-2 tabular-nums">
+                                    <span className="block text-[10px] text-slate-500">Marks Awarded</span>
+                                    <span className="font-bold text-[#0A66C2]">
+                                      {activeSub.marksAwarded ?? activeSub.rubricScore} /{' '}
+                                      {activeSub.maxMarks || 100} (
+                                      {typeof activeSub.percentage === 'number'
+                                        ? activeSub.percentage
+                                        : computePercentage(
+                                            Number(activeSub.marksAwarded ?? activeSub.rubricScore ?? 0),
+                                            Number(activeSub.maxMarks || 100)
+                                          )}
+                                      %)
+                                    </span>
+                                  </div>
+                                )}
+                              </div>
+
+                              {activeSub.adminFeedback && (
+                                <div className="text-xs text-slate-700 leading-relaxed">
+                                  <span className="font-bold text-slate-900">Admin Feedback: </span>
+                                  {activeSub.adminFeedback}
+                                </div>
+                              )}
+
+                              {activeSub.status === 'revision_required' &&
+                                activeSub.revisionInstructions && (
+                                  <div className="rounded-lg bg-amber-50 border border-amber-200 p-2.5 text-xs text-amber-900">
+                                    <span className="font-bold block mb-0.5">
+                                      Revision Instructions
+                                    </span>
+                                    {activeSub.revisionInstructions}
+                                  </div>
+                                )}
+
                               {activeSub.reviewedBy && (
                                 <p className="text-[11px] text-slate-500">
-                                  Reviewed by {activeSub.reviewedBy}
+                                  Evaluated by {activeSub.reviewedBy}
+                                  {activeSub.reviewedAt
+                                    ? ` · ${formatShortDateTime(activeSub.reviewedAt)}`
+                                    : ''}
                                 </p>
                               )}
                             </div>
-                          )}
+                          ) : activeSub?.submittedAt ? (
+                            <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 text-xs text-slate-600 space-y-1">
+                              <p className="font-bold text-slate-800">
+                                Pending Manual Review
+                              </p>
+                              <p>
+                                Your work has been submitted for manual review by the VirIntern evaluation team. Marks and feedback will appear here once published.
+                              </p>
+                            </div>
+                          ) : null}
 
-                          {activeSub && (
+                          {activeSub && isEvaluationPublished(activeSub) && (
                             <RubricEvaluationBreakdown
                               submissionId={activeSub.submissionId || activeSub.id}
                               fallbackCriteria={activeSub.rubricEvaluations}
                               fallbackFeedback={activeSub.rubricFeedback}
                               fallbackScore={activeSub.rubricScore}
+                              maxMarks={activeSub.maxMarks || 100}
+                              isPublished={true}
                             />
                           )}
                         </div>
@@ -2388,10 +2466,11 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                       {tasks.map((task) => {
                         const sub = getTaskSubmission(task.taskNumber);
                         const ev = taskDeadlines[task.taskNumber as 1 | 2 | 3 | 4 | 5];
+                        const published = isEvaluationPublished(sub);
                         const pct =
                           ev.status === 'completed'
-                            ? typeof sub?.rubricScore === 'number'
-                              ? sub.rubricScore
+                            ? published && typeof (sub?.percentage ?? sub?.rubricScore) === 'number'
+                              ? Number(sub?.percentage ?? sub?.rubricScore ?? 0)
                               : 100
                             : ev.status === 'submitted'
                             ? 60
@@ -2404,11 +2483,12 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                               </span>
                               <span className="text-slate-600 tabular-nums shrink-0">
                                 {ev.status === 'completed'
-                                  ? typeof sub?.rubricScore === 'number'
-                                    ? `${sub.rubricScore}/100`
-                                    : 'Verified'
+                                  ? published &&
+                                    typeof (sub?.marksAwarded ?? sub?.rubricScore) === 'number'
+                                    ? `${sub?.marksAwarded ?? sub?.rubricScore}/${sub?.maxMarks || 100}`
+                                    : 'Approved'
                                   : ev.status === 'submitted'
-                                  ? 'In Review'
+                                  ? 'Pending Manual Review'
                                   : ev.status === 'overdue'
                                   ? 'Overdue'
                                   : ev.status === 'locked'

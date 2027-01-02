@@ -693,37 +693,32 @@ export function registerAiEvaluationRoutes(
     };
   }
 
-  app.post('/api/ai-eval/admin/queue/process-batch', deps.requireAdmin, async (req, res) => {
-    try {
-      const batch = await drainBatch(Number(req.body?.maxJobs || 5), 'admin-batch-worker');
-      return res.json({ success: true, ...batch, overview: await buildOverview() });
-    } catch (err: any) {
-      return res.status(500).json({ error: err?.message || 'Batch processing failed.' });
-    }
+  app.post('/api/ai-eval/admin/queue/process-batch', deps.requireAdmin, async (_req, res) => {
+    return res.status(410).json({
+      error: 'Automated AI task evaluation is disabled. Use the Manual Task Evaluation panel.',
+      code: 'AI_EVALUATION_DISABLED',
+    });
   });
 
-  // ---- Internal Worker Endpoints (used by optional Firebase Functions v2 blueprint) ----
+  // ---- Disabled Internal Worker Endpoints (manual evaluation mode active) ----
   app.post('/api/ai-eval/internal/process-job', async (req, res) => {
     if (!isInternalWorkerAuthorized(req)) {
       return res.status(401).json({ error: 'Unauthorized internal worker trigger.' });
     }
-    const jobId = String(req.body?.jobId || '').trim();
-    if (!jobId) return res.status(400).json({ error: 'jobId is required.' });
-    const existing = await store.getJob(jobId);
-    if (!existing) return res.status(404).json({ error: 'Job not found.' });
-    const outcome = await processJobNow(jobId, 'functions-v2-worker');
-    if (!outcome) {
-      return res.json({ success: true, skipped: true, status: existing.status });
-    }
-    return res.json({ success: true, outcome });
+    return res.status(410).json({
+      error: 'Automated AI task evaluation worker is disabled. Task evaluation is manual only.',
+      code: 'AI_EVALUATION_DISABLED',
+    });
   });
 
   app.post('/api/ai-eval/internal/process-batch', async (req, res) => {
     if (!isInternalWorkerAuthorized(req)) {
       return res.status(401).json({ error: 'Unauthorized internal worker trigger.' });
     }
-    const batch = await drainBatch(Number(req.body?.maxJobs || 10), 'functions-v2-sweep');
-    return res.json({ success: true, ...batch });
+    return res.status(410).json({
+      error: 'Automated AI task evaluation worker is disabled. Task evaluation is manual only.',
+      code: 'AI_EVALUATION_DISABLED',
+    });
   });
 
   // ---- Submission Advisory AI Result Reader (owner or admin only) ----

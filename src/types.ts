@@ -151,7 +151,16 @@ export interface TaskEvaluationRecord {
   confidence: number;
   status: 'passed' | 'revision_required';
   evaluatedAt: string;
-  evaluatorType: 'AI' | 'ADMIN_OVERRIDE';
+  evaluatorType: 'MANUAL' | 'ADMIN_OVERRIDE' | 'AI';
+  evaluationSource?: 'manual' | 'legacy_ai' | 'none';
+  evaluatorId?: string;
+  evaluatorName?: string;
+  evaluatorEmail?: string;
+  maxMarks?: number;
+  marksAwarded?: number;
+  percentage?: number;
+  isPublished?: boolean;
+  publishedAt?: string;
   earnedPoints?: number;
   adminOverride?: {
     adminId: string;
@@ -279,11 +288,49 @@ export interface TaskSubmission {
   verifiedByAdminName?: string;
   verifiedByAdminId?: string;
   status: SubmissionStatus;
-  rubricScore?: number; // 0 to 100, passing >= 70
+  rubricScore?: number; // 0 to 100 normalized score, passing >= 70
+  marksAwarded?: number;
+  maxMarks?: number;
+  percentage?: number;
+  isPublished?: boolean;
+  publishedAt?: string;
+  evaluationSource?: 'manual' | 'legacy_ai' | 'none';
+  evaluatorId?: string;
+  evaluatorName?: string;
+  evaluatorEmail?: string;
   rubricFeedback?: string;
   rubricEvaluations?: RubricCriterion[];
   geminiEvaluation?: GeminiTaskEvaluation;
+  aiFeedback?: string;
   adminFeedback?: string;
+  revisionInstructions?: string;
+  privateAdminNotes?: string; // Admin-only, never exposed to students
+  draftMarks?: number;
+  draftMaxMarks?: number;
+  draftPercentage?: number;
+  draftFeedback?: string;
+  draftRevisionInstructions?: string;
+  draftDecision?: SubmissionStatus;
+  draftUpdatedAt?: string;
+  draftUpdatedBy?: string;
+  evaluationHistory?: Array<{
+    id: string;
+    evaluatorId: string;
+    evaluatorName: string;
+    evaluatorEmail?: string;
+    action: string;
+    status: string;
+    isPublished: boolean;
+    previousScore?: number | null;
+    newScore?: number | null;
+    maxMarks?: number;
+    percentage?: number | null;
+    feedback?: string;
+    revisionInstructions?: string;
+    reason?: string;
+    hasPrivateNotes?: boolean;
+    timestamp: string;
+  }>;
   decisionReason?: string;
   submittedAt: string;
   deadlineAt?: string;

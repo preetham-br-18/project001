@@ -1277,11 +1277,7 @@ class DataService {
         window.dispatchEvent(new CustomEvent('virintern_leaderboard_updated', { detail: payload }));
       });
 
-      es.addEventListener('ai_eval_updated', (evt) => {
-        const payload = parsePayload(evt as MessageEvent);
-        this.emitLocal('ai_eval_updated', payload);
-        window.dispatchEvent(new CustomEvent('virintern_ai_eval_updated', { detail: payload }));
-      });
+      // Manual evaluation mode: automated ai_eval_updated SSE listener removed.
 
       es.addEventListener('leaderboard_updated', (evt) => {
         const payload = parsePayload(evt as MessageEvent);
@@ -3406,41 +3402,28 @@ class DataService {
     filteredAll.unshift(authoritativeSub);
     this.setLocal('submissions', filteredAll);
 
-    // Trigger backend submission mirror + idempotent AI evaluation queue with full task metadata.
-    // Avoid racing /api/submissions against /api/evaluations/submit-and-evaluate so the job receives
-    // the full task description, requirements, and rubric metadata on first enqueue.
-    const evalPayload = {
-      task: {
-        taskId: taskDetails?.taskId || taskDetails?.id || authoritativeSub.taskId,
-        domainId: taskDetails?.domainId || authoritativeSub.domainId,
-        domain: taskDetails?.domain || authoritativeSub.domainName,
-        taskNumber: taskNum,
-        title: taskDetails?.title || authoritativeSub.projectTitle,
-        objective: (taskDetails as any)?.objective,
-        description: taskDetails?.description,
-        difficulty: taskDetails?.difficulty || authoritativeSub.level || 'Intermediate',
-        passingScore: (taskDetails as any)?.passingScore,
-        requirements: Array.isArray(taskDetails?.requirements) ? taskDetails.requirements : [],
-        rubricCriteria: Array.isArray((taskDetails as any)?.rubricCriteria)
-          ? (taskDetails as any).rubricCriteria
-          : undefined,
-        evaluationRubric: (taskDetails as any)?.evaluationRubric,
-        submissionMode: (taskDetails as any)?.submissionMode,
-      },
-      submission: authoritativeSub,
-    };
-
-    const syncSubmissionAndAiQueue = async () => {
+    // Sync submission directly to the backend for manual administrator review (no AI evaluation trigger).
+    const syncSubmissionToBackend = async () => {
+      const submissionBody = {
+        ...authoritativeSub,
+        status: 'submitted',
+        isManuallyVerified: false,
+        maxMarks:
+          Number.isFinite(Number((taskDetails as any)?.maxMarks)) &&
+          Number((taskDetails as any)?.maxMarks) > 0
+            ? Number((taskDetails as any).maxMarks)
+            : 100,
+      };
       const attemptSync = async () => {
         const headers = await this.getAuthHeaders();
         const resp = await fetchWithTimeout(
-          '/api/evaluations/submit-and-evaluate',
+          '/api/submissions',
           {
             method: 'POST',
             headers,
-            body: JSON.stringify(evalPayload),
+            body: JSON.stringify(submissionBody),
           },
-          20000
+          15000
         );
         if (!resp.ok) {
           throw new Error(`HTTP ${resp.status}`);
@@ -3452,7 +3435,7 @@ class DataService {
         await attemptSync();
         return;
       } catch (firstErr) {
-        console.warn('[SUBMISSION][ai-eval] Primary enqueue sync failed, retrying once:', {
+        console.warn('[SUBMISSION] Primary backend sync failed, retrying once:', {
           submissionId: authoritativeSub.id,
           error: (firstErr as Error)?.message || String(firstErr),
         });
@@ -3462,36 +3445,15 @@ class DataService {
 
       try {
         await attemptSync();
-        return;
       } catch (retryErr) {
-        console.warn('[SUBMISSION][ai-eval] Retry enqueue sync failed:', {
+        console.warn('[SUBMISSION] Retry backend sync failed:', {
           submissionId: authoritativeSub.id,
           error: (retryErr as Error)?.message || String(retryErr),
         });
       }
-
-      if (savedInFirestore) {
-        try {
-          const headers = await this.getAuthHeaders();
-          await fetchWithTimeout(
-            '/api/submissions',
-            {
-              method: 'POST',
-              headers,
-              body: JSON.stringify(authoritativeSub),
-            },
-            10000
-          );
-        } catch (mirrorErr) {
-          console.warn('[SUBMISSION] Fallback /api/submissions mirror failed:', {
-            submissionId: authoritativeSub.id,
-            error: (mirrorErr as Error)?.message || String(mirrorErr),
-          });
-        }
-      }
     };
 
-    void syncSubmissionAndAiQueue();
+    void syncSubmissionToBackend();
 
     this.emit(`submissions_${authoritativeSub.userId}`, filteredUserSubs);
     this.emit('submissions', filteredAll);
@@ -4795,6 +4757,186 @@ class DataService {
       this.emit(`user_${target.userId}`, userProfile);
       this.emit('all_users', this.getLocal<UserProfile[]>('all_users', []));
     }
+  }
+
+  /**
+   * Fetch all submissions via the admin-only endpoint so private notes,
+   * unpublished drafts, and legacy AI vs manual evaluation metadata are preserved.
+   */
+  async getAdminSubmissions(): Promise<TaskSubmission[]> {
+    const headers = await this.getAuthHeaders();
+    const res = await fetchWithTimeout('/api/admin/submissions', { headers, cache: 'no-store' }, 12000);
+    const json = await res.json().catch(() => ({}));
+    if (res.ok && Array.isArray(json?.submissions)) {
+      const normalized = json.submissions.map((s: any) => this.normalizeSubmission(s));
+      const existing = this.getLocal<TaskSubmission[]>('submissions', []);
+      const merged = this.mergeSubmissionsList(normalized, existing);
+      this.setLocal('submissions', merged);
+      return merged;
+    }
+    return this.getSubmissions();
+  }
+
+  /**
+   * Dedicated manual task evaluation API used by the Admin Task Submission Evaluation panel.
+   * Supports saving drafts / marking under_review WITHOUT exposing marks to students or leaderboard,
+   * as well as publishing official approved / revision_required / rejected evaluations.
+   */
+  async evaluateSubmissionManually(params: {
+    submission: TaskSubmission;
+    action: 'draft' | 'under_review' | 'pending_review' | 'approved' | 'revision_required' | 'rejected';
+    marksAwarded?: number | string;
+    maxMarks?: number;
+    feedback?: string;
+    revisionInstructions?: string;
+    privateAdminNotes?: string;
+    adminName?: string;
+    publish?: boolean;
+  }): Promise<{
+    success: boolean;
+    published: boolean;
+    submission: TaskSubmission;
+    auditLog?: AuditLogRecord;
+  }> {
+    const {
+      submission,
+      action,
+      marksAwarded,
+      maxMarks = 100,
+      feedback,
+      revisionInstructions,
+      privateAdminNotes,
+      adminName,
+      publish,
+    } = params;
+    const subId = submission.id || submission.submissionId || '';
+    if (!subId) {
+      throw new Error('Submission ID is required.');
+    }
+    const headers = await this.getAuthHeaders();
+    const res = await fetchWithTimeout(
+      `/api/admin/submissions/${encodeURIComponent(subId)}/evaluate`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          submissionId: subId,
+          action,
+          status: action,
+          marksAwarded,
+          maxMarks,
+          feedback,
+          revisionInstructions,
+          privateAdminNotes,
+          adminName,
+          publish,
+          difficulty: submission.level,
+          userId: submission.userId,
+          taskNumber: submission.taskNumber,
+          domainId: submission.domainId,
+          submission,
+        }),
+      },
+      12000
+    );
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok || !json?.success) {
+      throw new Error(json?.error || 'Could not save manual evaluation.');
+    }
+
+    const updatedSub = this.normalizeSubmission(json.submission);
+    const allSubs = this.getLocal<TaskSubmission[]>('submissions', []);
+    const merged = this.mergeSubmissionsList([updatedSub], allSubs);
+    this.setLocal('submissions', merged);
+    this.emit('submissions', merged);
+    this.emit(`submissions_${updatedSub.userId}`, merged.filter((s) => s.userId === updatedSub.userId));
+    this.emit('submission_updated', updatedSub);
+
+    // Sync strictly student-safe published fields to Firestore (NEVER write privateAdminNotes or unpublished drafts)
+    if (json.published && (action === 'approved' || action === 'revision_required' || action === 'rejected')) {
+      try {
+        const fsAvail = await checkFirestoreServiceAvailability();
+        if (fsAvail.available) {
+          const allowedSafeFsFields = [
+            'id', 'submissionId', 'assignmentId', 'userId', 'userEmail', 'userName',
+            'domainId', 'domainName', 'taskId', 'taskNumber', 'projectId', 'projectTitle',
+            'level', 'progressionLevel', 'version', 'attemptNumber', 'submissionType',
+            'content', 'githubUrl', 'projectUrl', 'fileUrls', 'evaluationId',
+            'isSuspicious', 'suspiciousReason', 'repositoryURL', 'driveURL', 'pdfUrl',
+            'imageUrl', 'demoURL', 'textResponse', 'codeSnippet', 'fileName',
+            'fileDataUri', 'fileType', 'notes', 'offerLetterFileName',
+            'offerLetterFileUrl', 'offerLetterVerified', 'youtubeSubscribeProof',
+            'youtubeProofText', 'youtubeSubscribedVerified', 'socialProofUrl',
+            'socialShareVerified', 'status', 'rubricScore', 'adminFeedback',
+            'rubricFeedback', 'decisionReason', 'reviewedBy', 'reviewedAt',
+            'verifiedByAdminName', 'verifiedByAdminId', 'isManuallyVerified',
+            'aiFeedback', 'submittedAt', 'updatedAt',
+          ];
+          const safePayload: Record<string, any> = {};
+          const sourceObj = {
+            ...updatedSub,
+            verifiedByAdminId: updatedSub.evaluatorId || updatedSub.verifiedByAdminId,
+            verifiedByAdminName: updatedSub.evaluatorName || updatedSub.reviewedBy,
+            updatedAt: new Date().toISOString(),
+          } as Record<string, any>;
+          for (const key of allowedSafeFsFields) {
+            const val = sourceObj[key];
+            if (val !== undefined && val !== null) {
+              if (key === 'notes' || key === 'adminFeedback') {
+                safePayload[key] = String(val).slice(0, 5000);
+              } else if (key === 'content' || key === 'textResponse') {
+                safePayload[key] = String(val).slice(0, 50000);
+              } else if (key === 'fileUrls' && Array.isArray(val)) {
+                safePayload[key] = val.filter((u) => typeof u === 'string').slice(0, 20);
+              } else {
+                safePayload[key] = val;
+              }
+            }
+          }
+          const subRef = safeDoc('submissions', subId);
+          if (subRef) {
+            await withTimeout(setDoc(subRef, cleanFirestoreData(safePayload)), 8000);
+          }
+        }
+      } catch {
+        // Express backend store remains authoritative if Firestore is unavailable in container
+      }
+
+      this.emit('leaderboard_updated', json.leaderboard || null);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('virintern_leaderboard_updated', { detail: updatedSub }));
+      }
+      if (json.internship) {
+        this.emit(`internship_${updatedSub.userId}`, json.internship);
+      }
+    }
+
+    return {
+      success: true,
+      published: Boolean(json.published),
+      submission: updatedSub,
+      auditLog: json.auditLog,
+    };
+  }
+
+  async getSubmissionAuditHistory(submissionId: string): Promise<{
+    history: NonNullable<TaskSubmission['evaluationHistory']>;
+    auditLogs: AuditLogRecord[];
+  }> {
+    const headers = await this.getAuthHeaders();
+    const res = await fetchWithTimeout(
+      `/api/admin/submissions/${encodeURIComponent(submissionId)}/history`,
+      { headers, cache: 'no-store' },
+      10000
+    );
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(json?.error || 'Could not load evaluation audit history.');
+    }
+    return {
+      history: Array.isArray(json?.history) ? json.history : [],
+      auditLogs: Array.isArray(json?.auditLogs) ? json.auditLogs : [],
+    };
   }
 
   // CERTIFICATES (Strictly unlocked at 100% completion, routed through domain-matched snapshot issuance)
