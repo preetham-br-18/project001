@@ -33,6 +33,14 @@ import {
   registerAiEvaluationRoutes,
   type AiEvalHooks,
 } from './src/server/ai/routes.ts';
+import {
+  registerSmartSubmissionRoutes,
+  type SmartSubmissionHooks,
+} from './src/server/smartSubmissionRoutes.ts';
+import {
+  extractLegacyUrlFields,
+  validateDomainSubmission,
+} from './src/utils/domainSubmissionConfig.ts';
 import { isVtuProductVisibleToStudents } from './src/utils/vtuStoreUtils.ts';
 import {
   buildServerTaskSchedule,
@@ -3024,13 +3032,17 @@ app.get('/api/submissions', requireAuth, (req, res) => {
       const evalRec =
         (s.evaluationId ? evaluationsStore.get(s.evaluationId) : undefined) ||
         Array.from(evaluationsStore.values()).find((e) => e.submissionId === id);
+      const resolvedStatus = s.status || 'submitted';
       const enriched = {
         ...s,
         id,
         submissionId: s.submissionId || id,
+        studentId: (s as any).studentId || s.userId,
         userName: (s.userName && s.userName !== 'Intern') ? s.userName : (u?.name || s.userName || 'Intern'),
         userEmail: s.userEmail || u?.email || '',
-        status: s.status || 'submitted',
+        status: resolvedStatus,
+        submissionStatus: (s as any).submissionStatus || resolvedStatus,
+        evaluationStatus: (s as any).evaluationStatus || resolvedStatus,
         taskNumber: Number(s.taskNumber || 1),
         evaluationSource: resolveEvaluationSource(s, evalRec),
         isPublished: isEvaluationPublished(s),
@@ -3059,13 +3071,17 @@ app.get('/api/admin/submissions', requireAdmin, (_req, res) => {
       const evalRec =
         (s.evaluationId ? evaluationsStore.get(s.evaluationId) : undefined) ||
         Array.from(evaluationsStore.values()).find((e) => e.submissionId === id);
+      const resolvedStatus = s.status || 'submitted';
       return {
         ...s,
         id,
         submissionId: s.submissionId || id,
+        studentId: (s as any).studentId || s.userId,
         userName: (s.userName && s.userName !== 'Intern') ? s.userName : (u?.name || s.userName || 'Intern'),
         userEmail: s.userEmail || u?.email || '',
-        status: s.status || 'submitted',
+        status: resolvedStatus,
+        submissionStatus: (s as any).submissionStatus || resolvedStatus,
+        evaluationStatus: (s as any).evaluationStatus || resolvedStatus,
         taskNumber: Number(s.taskNumber || 1),
         evaluationSource: resolveEvaluationSource(s, evalRec),
         isPublished: isEvaluationPublished(s),
@@ -3094,6 +3110,21 @@ app.post('/api/submissions', requireAuth, async (req, res) => {
     }
     if (!isAdminCaller && submission.status && !['draft', 'submitted', 'pending_review'].includes(String(submission.status))) {
       return res.status(403).json({ error: 'Students cannot self-assign review or approval status.' });
+    }
+    if (
+      !isAdminCaller &&
+      submission.submissionStatus &&
+      !['draft', 'submitted', 'pending_review'].includes(String(submission.submissionStatus))
+    ) {
+      return res.status(403).json({ error: 'Students cannot self-assign review or approval status.' });
+    }
+    if (
+      !isAdminCaller &&
+      (submission.marksAwarded !== undefined ||
+        submission.evaluationStatus !== undefined ||
+        submission.rubricScore !== undefined)
+    ) {
+      return res.status(403).json({ error: 'Students cannot supply marks or evaluation status.' });
     }
 
     const rawSubId = String(submission.submissionId || submission.id || '').trim();
@@ -3166,6 +3197,8 @@ app.post('/api/submissions', requireAuth, async (req, res) => {
             isSuspicious: _isS,
             suspiciousReason: _sr,
             isManuallyVerified: _imv,
+            evaluationStatus: _evSt,
+            submissionStatus: _subSt,
             ...allowed
           } = submission;
           return allowed;
@@ -3193,19 +3226,86 @@ app.post('/api/submissions', requireAuth, async (req, res) => {
     const wasLateSubmission =
       Boolean(deadlineAt && Date.parse(serverNowIso) > Date.parse(deadlineAt));
 
+    // Server-side domain-specific validation for Tasks 2+ when smart submission payload is sent
+    const hasSmartPayload =
+      sanitizedIncoming.submittedLinks !== undefined ||
+      sanitizedIncoming.uploadedFiles !== undefined;
+    let smartConfigMeta: {
+      mandatoryFields?: string[];
+      optionalFields?: string[];
+      submittedLinks?: Record<string, string>;
+      uploadedFiles?: any[];
+      legacyUrls?: Record<string, string>;
+      maxMarks?: number;
+    } = {};
+
+    if (
+      resolvedTaskNum >= 2 &&
+      hasSmartPayload &&
+      sanitizedIncoming.status !== 'draft' &&
+      smartSubmissionHooks
+    ) {
+      const effectiveCfg = smartSubmissionHooks.resolveEffectiveConfig({
+        domainId: sanitizedIncoming.domainId || existing?.domainId,
+        domainName: sanitizedIncoming.domainName || existing?.domainName,
+        taskNumber: resolvedTaskNum,
+        assignmentId: sanitizedIncoming.assignmentId || (existing as any)?.assignmentId,
+      });
+      const incomingLinks =
+        sanitizedIncoming.submittedLinks && typeof sanitizedIncoming.submittedLinks === 'object'
+          ? (sanitizedIncoming.submittedLinks as Record<string, string>)
+          : {};
+      const incomingFiles = Array.isArray(sanitizedIncoming.uploadedFiles)
+        ? sanitizedIncoming.uploadedFiles
+        : [];
+      const domainValidation = validateDomainSubmission({
+        config: effectiveCfg,
+        submittedLinks: incomingLinks,
+        uploadedFiles: incomingFiles,
+        notes: sanitizedIncoming.notes || sanitizedIncoming.content,
+      });
+      if (!domainValidation.valid) {
+        return res.status(400).json({
+          error: domainValidation.summaryError || 'Please complete all required domain submission fields.',
+          fieldErrors: domainValidation.errors,
+        });
+      }
+      smartConfigMeta = {
+        mandatoryFields: [...effectiveCfg.mandatoryFields],
+        optionalFields: [...effectiveCfg.optionalFields],
+        submittedLinks: domainValidation.cleanedLinks,
+        uploadedFiles: incomingFiles.slice(0, 20),
+        legacyUrls: extractLegacyUrlFields(domainValidation.cleanedLinks) as Record<string, string>,
+        maxMarks: effectiveCfg.maxMarks,
+      };
+    }
+
+    const finalStatus = isAdminCaller
+      ? (isResubmitting ? (sanitizedIncoming.status || 'submitted') : (sanitizedIncoming.status || existing?.status || 'submitted'))
+      : (sanitizedIncoming.status === 'draft' ? 'draft' : 'submitted');
+
     const subItem: any = {
       ...(existing || {}),
       ...sanitizedIncoming,
+      ...(smartConfigMeta.legacyUrls || {}),
       userId: targetUserId,
+      studentId: targetUserId,
       id: submissionId,
       submissionId,
       userName: resolvedName,
       userEmail: resolvedEmail,
       taskNumber: resolvedTaskNum,
       attemptNumber: nextAttempt,
-      status: isAdminCaller
-        ? (isResubmitting ? (sanitizedIncoming.status || 'submitted') : (sanitizedIncoming.status || existing?.status || 'submitted'))
-        : (sanitizedIncoming.status === 'draft' ? 'draft' : 'submitted'),
+      status: finalStatus,
+      submissionStatus: finalStatus,
+      evaluationStatus: isAdminCaller
+        ? (sanitizedIncoming.evaluationStatus || (existing as any)?.evaluationStatus || finalStatus)
+        : (isResubmitting ? 'pending_review' : ((existing as any)?.evaluationStatus || 'pending_review')),
+      ...(smartConfigMeta.mandatoryFields ? { mandatoryFields: smartConfigMeta.mandatoryFields } : {}),
+      ...(smartConfigMeta.optionalFields ? { optionalFields: smartConfigMeta.optionalFields } : {}),
+      ...(smartConfigMeta.submittedLinks ? { submittedLinks: smartConfigMeta.submittedLinks } : {}),
+      ...(smartConfigMeta.uploadedFiles ? { uploadedFiles: smartConfigMeta.uploadedFiles } : {}),
+      ...(smartConfigMeta.maxMarks && !existing?.maxMarks ? { maxMarks: smartConfigMeta.maxMarks } : {}),
       submittedAt: isAdminCaller ? (sanitizedIncoming.submittedAt || existing?.submittedAt || serverNowIso) : serverNowIso,
       deadlineAt: deadlineAt || existing?.deadlineAt,
       wasLateSubmission: isAdminCaller ? (existing?.wasLateSubmission ?? wasLateSubmission) : wasLateSubmission,
@@ -7670,6 +7770,7 @@ app.get('/api/purchases', async (req, res) => {
 let vtuPaymentHooks: VtuPaymentHooks | null = null;
 let ambassadorPaymentHooks: AmbassadorPaymentHooks | null = null;
 let aiEvalHooks: AiEvalHooks | null = null;
+let smartSubmissionHooks: SmartSubmissionHooks | null = null;
 
 // Automated AI evaluation for task submissions has been permanently disabled.
 // All task submissions are evaluated manually by authorized administrators.
@@ -9207,6 +9308,17 @@ ambassadorPaymentHooks = registerAmbassadorRoutes(app, {
       recipientRole: 'student',
     });
   },
+});
+
+// Domain-Specific Smart Submission System API (presets, assignment overrides, SSRF-safe URL checks, secure file uploads)
+smartSubmissionHooks = registerSmartSubmissionRoutes(app, {
+  dataDir: DATA_DIR,
+  loadJsonFile,
+  saveJsonFile,
+  requireAuth,
+  requireAdmin,
+  rateLimiter: lookupRateLimiter,
+  firestoreAdapter: defaultVeieFirestoreAdapter,
 });
 
 // Multi-Provider Free-First AI Evaluation Infrastructure API

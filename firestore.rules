@@ -168,7 +168,7 @@ service cloud.firestore {
     function isValidSubmission(data, submissionId) {
       return data.keys().hasAll(['id', 'userId', 'taskNumber', 'status']) &&
         data.keys().hasOnly([
-          'id', 'submissionId', 'assignmentId', 'userId', 'userEmail', 'userName',
+          'id', 'submissionId', 'assignmentId', 'userId', 'studentId', 'userEmail', 'userName',
           'domainId', 'domainName', 'taskId', 'taskNumber', 'projectId', 'projectTitle',
           'level', 'progressionLevel', 'version', 'attemptNumber', 'submissionType',
           'content', 'githubUrl', 'projectUrl', 'fileUrls', 'evaluationId',
@@ -177,18 +177,31 @@ service cloud.firestore {
           'fileDataUri', 'fileType', 'notes', 'offerLetterFileName',
           'offerLetterFileUrl', 'offerLetterVerified', 'youtubeSubscribeProof',
           'youtubeProofText', 'youtubeSubscribedVerified', 'socialProofUrl',
-          'socialShareVerified', 'status', 'rubricScore', 'adminFeedback',
+          'socialShareVerified', 'mandatoryFields', 'optionalFields', 'submittedLinks',
+          'uploadedFiles', 'submissionStatus', 'evaluationStatus', 'status',
+          'rubricScore', 'marksAwarded', 'maxMarks', 'percentage', 'isPublished',
+          'publishedAt', 'evaluationSource', 'evaluatorId', 'evaluatorName',
+          'evaluatorEmail', 'adminFeedback', 'revisionInstructions',
           'rubricFeedback', 'decisionReason', 'reviewedBy', 'reviewedAt',
           'verifiedByAdminName', 'verifiedByAdminId', 'isManuallyVerified',
           'aiFeedback', 'submittedAt', 'updatedAt'
         ]) &&
         data.id is string && data.id == submissionId && data.id.size() <= 128 &&
         data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+        (!('studentId' in data) || (data.studentId is string && data.studentId.size() >= 1 && data.studentId.size() <= 128)) &&
         data.taskNumber is number && data.taskNumber >= 1 && data.taskNumber <= 10 &&
         data.status is string && data.status in [
           'draft', 'submitted', 'pending_review', 'under_review',
           'evaluated', 'passed', 'approved', 'revision_required', 'rejected'
         ] &&
+        (!('submissionStatus' in data) || (data.submissionStatus is string && data.submissionStatus in [
+          'draft', 'submitted', 'pending_review', 'under_review',
+          'evaluated', 'passed', 'approved', 'revision_required', 'rejected'
+        ])) &&
+        (!('evaluationStatus' in data) || (data.evaluationStatus is string && data.evaluationStatus in [
+          'draft', 'submitted', 'pending_review', 'under_review',
+          'evaluated', 'passed', 'approved', 'revision_required', 'rejected'
+        ])) &&
         (!('userEmail' in data) || (data.userEmail is string && data.userEmail.size() <= 254)) &&
         (!('userName' in data) || (data.userName is string && data.userName.size() <= 150)) &&
         (!('domainId' in data) || (data.domainId is string && data.domainId.size() <= 128)) &&
@@ -200,7 +213,15 @@ service cloud.firestore {
         (!('content' in data) || (data.content is string && data.content.size() <= 50000)) &&
         (!('notes' in data) || (data.notes is string && data.notes.size() <= 5000)) &&
         (!('fileUrls' in data) || (data.fileUrls is list && data.fileUrls.size() <= 20 && (data.fileUrls.size() == 0 || data.fileUrls[0] is string))) &&
+        (!('mandatoryFields' in data) || (data.mandatoryFields is list && data.mandatoryFields.size() <= 30)) &&
+        (!('optionalFields' in data) || (data.optionalFields is list && data.optionalFields.size() <= 30)) &&
+        (!('submittedLinks' in data) || (data.submittedLinks is map && data.submittedLinks.size() <= 30)) &&
+        (!('uploadedFiles' in data) || (data.uploadedFiles is list && data.uploadedFiles.size() <= 20)) &&
         (!('rubricScore' in data) || (data.rubricScore is number && data.rubricScore >= 0 && data.rubricScore <= 100)) &&
+        (!('marksAwarded' in data) || (data.marksAwarded is number && data.marksAwarded >= 0 && data.marksAwarded <= 1000)) &&
+        (!('maxMarks' in data) || (data.maxMarks is number && data.maxMarks > 0 && data.maxMarks <= 1000)) &&
+        (!('percentage' in data) || (data.percentage is number && data.percentage >= 0 && data.percentage <= 100)) &&
+        (!('isPublished' in data) || data.isPublished is bool) &&
         (!('adminFeedback' in data) || (data.adminFeedback is string && data.adminFeedback.size() <= 5000)) &&
         (!('isManuallyVerified' in data) || data.isManuallyVerified is bool) &&
         (!('isSuspicious' in data) || data.isSuspicious is bool) &&
@@ -1060,10 +1081,23 @@ service cloud.firestore {
         isAdmin() ||
         (
           incoming().userId == request.auth.uid &&
+          (!('studentId' in incoming()) || incoming().studentId == request.auth.uid) &&
           incoming().status in ['submitted', 'pending_review', 'draft'] &&
+          (!('submissionStatus' in incoming()) || incoming().submissionStatus in ['submitted', 'pending_review', 'draft']) &&
           (!('isManuallyVerified' in incoming()) || incoming().isManuallyVerified == false) &&
           !('rubricScore' in incoming()) &&
+          !('marksAwarded' in incoming()) &&
+          !('maxMarks' in incoming()) &&
+          !('percentage' in incoming()) &&
+          !('isPublished' in incoming()) &&
+          !('publishedAt' in incoming()) &&
+          !('evaluationSource' in incoming()) &&
+          !('evaluatorId' in incoming()) &&
+          !('evaluatorName' in incoming()) &&
+          !('evaluatorEmail' in incoming()) &&
+          !('evaluationStatus' in incoming()) &&
           !('adminFeedback' in incoming()) &&
+          !('revisionInstructions' in incoming()) &&
           !('rubricFeedback' in incoming()) &&
           !('decisionReason' in incoming()) &&
           !('reviewedBy' in incoming()) &&
@@ -1082,11 +1116,13 @@ service cloud.firestore {
           incoming().userId == existing().userId &&
           !(existing().status in ['approved', 'passed']) &&
           incoming().status in ['submitted', 'pending_review', 'draft'] &&
+          (!('submissionStatus' in incoming()) || incoming().submissionStatus in ['submitted', 'pending_review', 'draft']) &&
           incoming().diff(existing()).affectedKeys().hasOnly([
             'content', 'githubUrl', 'projectUrl', 'repositoryURL', 'demoURL',
             'driveURL', 'pdfUrl', 'imageUrl', 'textResponse', 'codeSnippet',
             'fileName', 'fileDataUri', 'fileType', 'fileUrls', 'notes',
-            'status', 'submittedAt', 'updatedAt', 'attemptNumber', 'version',
+            'mandatoryFields', 'optionalFields', 'submittedLinks', 'uploadedFiles',
+            'status', 'submissionStatus', 'submittedAt', 'updatedAt', 'attemptNumber', 'version',
             'youtubeProofText', 'youtubeSubscribeProof', 'youtubeSubscribedVerified',
             'socialProofUrl', 'socialShareVerified',
             'offerLetterFileName', 'offerLetterVerified'
@@ -1094,6 +1130,11 @@ service cloud.firestore {
         )
       );
       allow delete: if isAdmin() && isValidId(submissionId);
+    }
+
+    match /assignment_submission_configs/{configId} {
+      allow get, list: if isAuthenticated();
+      allow create, update, delete: if isAdmin() && isValidId(configId);
     }
 
     match /evaluations/{evaluationId} {

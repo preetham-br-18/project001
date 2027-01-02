@@ -2983,7 +2983,9 @@ class DataService {
       id: subId,
       submissionId: subId,
       taskNumber: taskNum,
+      studentId: submission.userId,
       status: 'submitted',
+      submissionStatus: 'submitted',
       isManuallyVerified: false,
       submittedAt: nowIso,
       updatedAt: nowIso,
@@ -2996,16 +2998,17 @@ class DataService {
 
     // Strict create payload matching firestore.rules isValidSubmission & allow create
     const allowedCreateFields = [
-      'id', 'submissionId', 'assignmentId', 'userId', 'userEmail', 'userName',
+      'id', 'submissionId', 'assignmentId', 'userId', 'studentId', 'userEmail', 'userName',
       'domainId', 'domainName', 'taskId', 'projectId', 'projectTitle',
       'taskNumber', 'level', 'progressionLevel', 'version', 'attemptNumber',
       'submissionType', 'content', 'textResponse', 'codeSnippet', 'githubUrl',
       'repositoryURL', 'projectUrl', 'demoURL', 'driveURL', 'pdfUrl', 'imageUrl',
       'fileUrls', 'fileName', 'fileDataUri', 'fileType', 'notes',
+      'mandatoryFields', 'optionalFields', 'submittedLinks', 'uploadedFiles',
       'offerLetterFileName', 'offerLetterFileUrl', 'offerLetterVerified',
       'youtubeSubscribeProof', 'youtubeProofText', 'youtubeSubscribedVerified',
       'socialProofUrl', 'socialShareVerified',
-      'status', 'isManuallyVerified', 'submittedAt', 'updatedAt',
+      'status', 'submissionStatus', 'isManuallyVerified', 'submittedAt', 'updatedAt',
     ];
 
     // Strict update payload matching firestore.rules allow update affectedKeys().hasOnly(...)
@@ -3013,7 +3016,8 @@ class DataService {
       'content', 'githubUrl', 'projectUrl', 'repositoryURL', 'demoURL',
       'driveURL', 'pdfUrl', 'imageUrl', 'textResponse', 'codeSnippet',
       'fileName', 'fileDataUri', 'fileType', 'fileUrls', 'notes',
-      'status', 'submittedAt', 'updatedAt', 'attemptNumber', 'version',
+      'mandatoryFields', 'optionalFields', 'submittedLinks', 'uploadedFiles',
+      'status', 'submissionStatus', 'submittedAt', 'updatedAt', 'attemptNumber', 'version',
       'youtubeProofText', 'youtubeSubscribeProof', 'youtubeSubscribedVerified',
       'socialProofUrl', 'socialShareVerified',
       'offerLetterFileName', 'offerLetterVerified',

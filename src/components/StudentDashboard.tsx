@@ -56,6 +56,15 @@ import { CertificateModal, OfferLetterModal, TasksGuideModal } from './OfferLett
 import { CareerKitUnlockModal } from './CareerKitUnlockModal';
 import { MyStudyMaterialsSection } from './MyStudyMaterialsSection';
 import { validateTaskSubmissionInput } from '../utils/submissionValidation';
+import {
+  type AssignmentSubmissionConfig,
+  type SubmissionFieldKey,
+  type UploadedSubmissionFileMeta,
+  extractLegacyUrlFields,
+  resolveAssignmentSubmissionConfig,
+  validateDomainSubmission,
+} from '../utils/domainSubmissionConfig';
+import { DomainSmartSubmissionForm } from './DomainSmartSubmissionForm';
 import { downloadVirInternDocumentPdf } from '../utils/documentPdfGenerator';
 import { getDocumentTypeLabel } from '../utils/documentSecurity';
 import {
@@ -211,6 +220,10 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   const [submittingTask, setSubmittingTask] = useState(false);
   const [submitError, setSubmitError] = useState('');
   const [submitSuccess, setSubmitSuccess] = useState('');
+  const [smartLinks, setSmartLinks] = useState<Record<string, string>>({});
+  const [smartFiles, setSmartFiles] = useState<UploadedSubmissionFileMeta[]>([]);
+  const [smartFieldErrors, setSmartFieldErrors] = useState<Record<string, string>>({});
+  const [smartConfig, setSmartConfig] = useState<AssignmentSubmissionConfig | null>(null);
   const formDirtyRef = useRef(false);
   const hydratedKeyRef = useRef('');
 
@@ -635,6 +648,23 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
       setDriveUrl(existing?.driveURL || '');
       setNotes(existing?.content || existing?.notes || '');
       setLinkedinUrl(existing?.socialProofUrl || existing?.linkedinProofUrl || '');
+      const hydratedLinks: Record<string, string> = {};
+      if (existing?.submittedLinks && typeof existing.submittedLinks === 'object') {
+        Object.assign(hydratedLinks, existing.submittedLinks);
+      } else if (taskNum >= 2) {
+        if (existing?.githubUrl || existing?.repositoryURL) {
+          hydratedLinks.github_repo = existing.githubUrl || existing.repositoryURL || '';
+        }
+        if (existing?.projectUrl || existing?.demoURL) {
+          hydratedLinks.live_url = existing.projectUrl || existing.demoURL || '';
+        }
+        if (existing?.driveURL) {
+          hydratedLinks.documentation_url = existing.driveURL;
+        }
+      }
+      setSmartLinks(hydratedLinks);
+      setSmartFiles(Array.isArray(existing?.uploadedFiles) ? existing.uploadedFiles : []);
+      setSmartFieldErrors({});
       const savedYtHandle = existing?.youtubeProofText || existing?.youtubeSubscribeProof || '';
       setYtHandle(savedYtHandle);
       if (taskNum === 1 && existing?.youtubeSubscribedVerified) {
@@ -673,6 +703,40 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
       hydratedKeyRef.current = `${selectedTaskNum}:${existing.id}:${existing.updatedAt || existing.submittedAt || ''}`;
     }
   }, [selectedTaskNum, internship?.domainId]);
+
+  // Resolve effective domain-specific submission config for Tasks 2–5 (instant preset fallback + server override)
+  useEffect(() => {
+    if (!internship?.domainId || selectedTaskNum < 2) {
+      setSmartConfig(null);
+      return;
+    }
+    const fallback = resolveAssignmentSubmissionConfig(
+      internship.domainId,
+      internship.domainName,
+      selectedTaskNum
+    );
+    setSmartConfig(fallback);
+    let cancelled = false;
+    const params = new URLSearchParams({
+      domainId: internship.domainId,
+      domainName: internship.domainName || '',
+      taskNumber: String(selectedTaskNum),
+      assignmentId: `${internship.id}_t${selectedTaskNum}`,
+    });
+    fetch(`/api/submission-configs/resolve?${params.toString()}`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && data?.config) {
+          setSmartConfig(data.config as AssignmentSubmissionConfig);
+        }
+      })
+      .catch(() => {
+        // Preset fallback already applied
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [internship?.id, internship?.domainId, internship?.domainName, selectedTaskNum]);
 
   useEffect(() => {
     if (formDirtyRef.current) return;
@@ -911,34 +975,81 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
       return;
     }
 
-    const validation = validateTaskSubmissionInput({
-      taskNumber: activeTask.taskNumber,
-      ytHandle,
-      ytVerified: Boolean(ytVerified?.verified),
-      existingYtVerified: Boolean(
-        existing?.youtubeSubscribedVerified || existing?.youtubeProofText || existing?.youtubeSubscribeProof
-      ),
-      existingOfferLetter: Boolean(existing?.offerLetterFileName || existing?.offerLetterVerified),
-      linkedinUrl,
-      githubUrl,
-      projectUrl,
-      driveUrl,
-      notes,
-    });
-
-    if (!validation.valid) {
-      setSubmitError(validation.error || 'Please complete all required submission fields.');
-      return;
-    }
-
-    const { cleaned } = validation;
     const isTask1 = activeTask.taskNumber === 1;
-    const ytProofValue =
-      cleaned.ytHandle ||
-      existing?.youtubeProofText ||
-      existing?.youtubeSubscribeProof ||
-      ytVerified?.subscriberName ||
-      undefined;
+    let payloadGithubUrl = '';
+    let payloadProjectUrl = '';
+    let payloadDriveUrl = '';
+    let payloadNotes = notes.trim();
+    let payloadLinkedinUrl = '';
+    let ytProofValue: string | undefined = undefined;
+    let payloadSubmittedLinks: Record<string, string> | undefined = undefined;
+    let payloadUploadedFiles: UploadedSubmissionFileMeta[] | undefined = undefined;
+    let payloadMandatoryFields: string[] | undefined = undefined;
+    let payloadOptionalFields: string[] | undefined = undefined;
+
+    if (isTask1) {
+      const validation = validateTaskSubmissionInput({
+        taskNumber: activeTask.taskNumber,
+        ytHandle,
+        ytVerified: Boolean(ytVerified?.verified),
+        existingYtVerified: Boolean(
+          existing?.youtubeSubscribedVerified || existing?.youtubeProofText || existing?.youtubeSubscribeProof
+        ),
+        existingOfferLetter: Boolean(existing?.offerLetterFileName || existing?.offerLetterVerified),
+        linkedinUrl,
+        githubUrl,
+        projectUrl,
+        driveUrl,
+        notes,
+      });
+
+      if (!validation.valid) {
+        setSubmitError(validation.error || 'Please complete all required submission fields.');
+        return;
+      }
+
+      const { cleaned } = validation;
+      payloadGithubUrl = cleaned.githubUrl || '';
+      payloadProjectUrl = cleaned.projectUrl || '';
+      payloadDriveUrl = cleaned.driveUrl || '';
+      payloadNotes = cleaned.notes || '';
+      payloadLinkedinUrl = cleaned.linkedinUrl || '';
+      ytProofValue =
+        cleaned.ytHandle ||
+        existing?.youtubeProofText ||
+        existing?.youtubeSubscribeProof ||
+        ytVerified?.subscriberName ||
+        undefined;
+    } else {
+      const activeConfig =
+        smartConfig ||
+        resolveAssignmentSubmissionConfig(
+          internship.domainId,
+          internship.domainName,
+          activeTask.taskNumber
+        );
+      const domainValidation = validateDomainSubmission({
+        config: activeConfig,
+        submittedLinks: smartLinks,
+        uploadedFiles: smartFiles,
+        notes,
+      });
+      setSmartFieldErrors(domainValidation.errors);
+      if (!domainValidation.valid) {
+        setSubmitError(
+          domainValidation.summaryError || 'Please complete all required submission fields for your domain.'
+        );
+        return;
+      }
+      const legacy = extractLegacyUrlFields(domainValidation.cleanedLinks);
+      payloadGithubUrl = legacy.githubUrl || '';
+      payloadProjectUrl = legacy.projectUrl || '';
+      payloadDriveUrl = legacy.driveURL || '';
+      payloadSubmittedLinks = domainValidation.cleanedLinks;
+      payloadUploadedFiles = smartFiles;
+      payloadMandatoryFields = [...activeConfig.mandatoryFields];
+      payloadOptionalFields = [...activeConfig.optionalFields];
+    }
 
     setSubmittingTask(true);
     try {
@@ -947,6 +1058,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
           submissionId: existing?.id,
           assignmentId: `${internship.id}_t${activeTask.taskNumber}`,
           userId: user.uid,
+          studentId: user.uid,
           userEmail: user.email,
           userName: user.name,
           domainId: internship.domainId,
@@ -958,19 +1070,23 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
           level: activeTask.difficulty === 'Beginner' ? 'Easy' : (activeTask.difficulty as any),
           attemptNumber: (existing?.attemptNumber || 0) + 1,
           submissionType: activeTask.submissionType,
-          content: cleaned.notes,
-          textResponse: cleaned.notes,
-          githubUrl: cleaned.githubUrl || undefined,
-          repositoryURL: cleaned.githubUrl || undefined,
-          projectUrl: cleaned.projectUrl || undefined,
-          demoURL: cleaned.projectUrl || undefined,
-          driveURL: cleaned.driveUrl || undefined,
-          notes: cleaned.notes || undefined,
+          content: payloadNotes,
+          textResponse: payloadNotes,
+          githubUrl: payloadGithubUrl || undefined,
+          repositoryURL: payloadGithubUrl || undefined,
+          projectUrl: payloadProjectUrl || undefined,
+          demoURL: payloadProjectUrl || undefined,
+          driveURL: payloadDriveUrl || undefined,
+          notes: payloadNotes || undefined,
+          mandatoryFields: payloadMandatoryFields,
+          optionalFields: payloadOptionalFields,
+          submittedLinks: payloadSubmittedLinks,
+          uploadedFiles: payloadUploadedFiles,
           offerLetterFileName: isTask1
             ? existing?.offerLetterFileName || 'VirIntern_Official_Offer_Letter.pdf'
             : undefined,
           offerLetterVerified: isTask1 ? true : undefined,
-          socialProofUrl: cleaned.linkedinUrl || undefined,
+          socialProofUrl: payloadLinkedinUrl || undefined,
           socialShareVerified: isTask1 ? Boolean(existing?.socialShareVerified) : undefined,
           youtubeProofText: ytProofValue,
           youtubeSubscribeProof: ytProofValue,
@@ -981,6 +1097,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         activeTask
       );
       formDirtyRef.current = false;
+      setSmartFieldErrors({});
       setSubmitSuccess(SUBMISSION_SUCCESS_MESSAGE);
       void syncServerClockAndCareerKit();
     } catch (err: any) {
@@ -2320,56 +2437,54 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                                   </div>
                                 </>
                               ) : (
-                                <>
-                                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                                    <div>
-                                      <label className="text-xs font-semibold text-slate-900 mb-1 flex items-center gap-1.5">
-                                        <Github className="w-3.5 h-3.5" /> GitHub Repository URL
-                                      </label>
-                                      <input
-                                        type="url"
-                                        value={githubUrl}
-                                        onChange={(e) => {
-                                          formDirtyRef.current = true;
-                                          setGithubUrl(e.target.value);
-                                        }}
-                                        placeholder="https://github.com/username/project"
-                                        className="w-full min-h-[40px] px-3 py-2 rounded-lg border border-slate-200 text-xs focus:outline-none focus:border-[#0A66C2]"
-                                      />
-                                    </div>
-                                    <div>
-                                      <label className="text-xs font-semibold text-slate-900 mb-1 flex items-center gap-1.5">
-                                        <Globe className="w-3.5 h-3.5" /> Live Demo / Deployment URL
-                                      </label>
-                                      <input
-                                        type="url"
-                                        value={projectUrl}
-                                        onChange={(e) => {
-                                          formDirtyRef.current = true;
-                                          setProjectUrl(e.target.value);
-                                        }}
-                                        placeholder="https://your-demo.vercel.app"
-                                        className="w-full min-h-[40px] px-3 py-2 rounded-lg border border-slate-200 text-xs focus:outline-none focus:border-[#0A66C2]"
-                                      />
-                                    </div>
-                                  </div>
-
-                                  <div>
-                                    <label className="block text-xs font-semibold text-slate-900 mb-1">
-                                      Documentation / Video Walkthrough / Drive URL (Optional)
-                                    </label>
-                                    <input
-                                      type="url"
-                                      value={driveUrl}
-                                      onChange={(e) => {
-                                        formDirtyRef.current = true;
-                                        setDriveUrl(e.target.value);
-                                      }}
-                                      placeholder="https://drive.google.com/... or Loom link"
-                                      className="w-full min-h-[40px] px-3 py-2 rounded-lg border border-slate-200 text-xs focus:outline-none focus:border-[#0A66C2]"
-                                    />
-                                  </div>
-                                </>
+                                <DomainSmartSubmissionForm
+                                  config={
+                                    smartConfig ||
+                                    resolveAssignmentSubmissionConfig(
+                                      internship.domainId,
+                                      internship.domainName,
+                                      activeTask.taskNumber
+                                    )
+                                  }
+                                  domainName={internship.domainName}
+                                  taskNumber={activeTask.taskNumber}
+                                  deadlineLabel={
+                                    activeDeadline?.dueAt
+                                      ? `Due ${new Date(activeDeadline.dueAt).toLocaleDateString()}`
+                                      : undefined
+                                  }
+                                  submittedLinks={smartLinks}
+                                  uploadedFiles={smartFiles}
+                                  fieldErrors={smartFieldErrors}
+                                  disabled={
+                                    submittingTask ||
+                                    activeSub?.status === 'approved' ||
+                                    activeSub?.status === 'passed'
+                                  }
+                                  onChangeLink={(fieldKey: SubmissionFieldKey, val: string) => {
+                                    formDirtyRef.current = true;
+                                    setSmartLinks((prev) => ({ ...prev, [fieldKey]: val }));
+                                    setSmartFieldErrors((prev) => {
+                                      if (!prev[fieldKey]) return prev;
+                                      const next = { ...prev };
+                                      delete next[fieldKey];
+                                      return next;
+                                    });
+                                  }}
+                                  onAddFile={(file) => {
+                                    formDirtyRef.current = true;
+                                    setSmartFiles((prev) => [...prev, file]);
+                                    setSmartFieldErrors((prev) => {
+                                      const next = { ...prev };
+                                      delete next[file.fieldKey];
+                                      return next;
+                                    });
+                                  }}
+                                  onRemoveFile={(fileId) => {
+                                    formDirtyRef.current = true;
+                                    setSmartFiles((prev) => prev.filter((f) => f.fileId !== fileId));
+                                  }}
+                                />
                               )}
 
                               <div>

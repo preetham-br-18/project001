@@ -46,10 +46,11 @@ import { AdminVtuStorePanel } from './AdminVtuStorePanel';
 import { AdminAmbassadorPanel } from './AdminAmbassadorPanel';
 import { AdminTaskEvaluationPanel } from './AdminTaskEvaluationPanel';
 import { AdminRubricManager } from './AdminRubricManager';
+import { AdminAssignmentConfigPanel } from './AdminAssignmentConfigPanel';
 import { UserAvatar } from './UserAvatar';
 import { AnimatedCounter, VIRINTERN_EASE } from './MotionPrimitives';
 
-type AdminSubTab = 'queue' | 'roster' | 'domains' | 'templates' | 'companies' | 'monetization' | 'vtu_store' | 'ambassadors' | 'veie' | 'rubrics' | 'admins' | 'settings' | 'audit';
+type AdminSubTab = 'queue' | 'roster' | 'domains' | 'submission_configs' | 'templates' | 'companies' | 'monetization' | 'vtu_store' | 'ambassadors' | 'veie' | 'rubrics' | 'admins' | 'settings' | 'audit';
 
 export const AdminPortal: React.FC = () => {
   const { user, isAdmin, isSuperAdmin, loading, adminRecord } = useAuth();
@@ -505,6 +506,7 @@ export const AdminPortal: React.FC = () => {
               ['queue', `Task Evaluation (${submissions.length})`],
               ['roster', `Student Roster (${users.length})`],
               ['domains', `Domains (${domains.length})`],
+              ['submission_configs', 'Submission Rules'],
               ['templates', 'Doc Templates & Certs'],
               [
                 'companies',
@@ -1490,6 +1492,7 @@ export const AdminPortal: React.FC = () => {
       {subTab === 'veie' && <VeieAdminPanel />}
 
       {/* TAB 6a: CONFIGURABLE RUBRIC MARKING ENGINE */}
+      {subTab === 'submission_configs' && <AdminAssignmentConfigPanel domains={domains} />}
       {subTab === 'rubrics' && <AdminRubricManager />}
 
       {/* TAB 6b: SUPER ADMIN MANAGEMENT */}

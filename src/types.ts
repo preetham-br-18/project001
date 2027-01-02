@@ -266,6 +266,22 @@ export interface TaskSubmission {
   fileDataUri?: string;
   fileType?: string;
   notes?: string;
+  // Domain-specific smart submission fields
+  studentId?: string;
+  mandatoryFields?: string[];
+  optionalFields?: string[];
+  submittedLinks?: Record<string, string>;
+  uploadedFiles?: Array<{
+    fileId: string;
+    fieldKey: string;
+    fileName: string;
+    mimeType: string;
+    sizeBytes: number;
+    downloadUrl: string;
+    uploadedAt: string;
+  }>;
+  submissionStatus?: SubmissionStatus;
+  evaluationStatus?: 'not_evaluated' | 'under_review' | 'approved' | 'rejected' | 'revision_required';
   // Task 1 special verification & offer letter fields
   task1VerificationType?: 'letter' | 'social' | 'offer_letter';
   offerLetterUrl?: string;

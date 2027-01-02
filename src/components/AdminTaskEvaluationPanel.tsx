@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   ClipboardCheck,
   Clock,
+  Download,
   ExternalLink,
   Eye,
   FileText,
@@ -20,6 +21,11 @@ import type { AuditLogRecord, DomainItem, TaskSubmission } from '../types';
 import { dataService } from '../services/dataService';
 import { generateStudentTasks } from '../services/domainProjectsService';
 import { getSafeExternalHref } from '../utils/urlValidation';
+import { formatSubmittedLinksForDisplay } from '../utils/domainSubmissionConfig';
+import {
+  downloadAuthenticatedSubmissionFile,
+  formatFileSize,
+} from '../utils/submissionFileClient';
 import {
   computePercentage,
   getEvaluationSourceBadge,
@@ -301,11 +307,37 @@ export const AdminTaskEvaluationPanel: React.FC<AdminTaskEvaluationPanelProps> =
     }
   };
 
+  const [downloadingFileId, setDownloadingFileId] = useState<string | null>(null);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
+
+  const getQuickActionLabel = (fieldKey: string, fallback: string) => {
+    if (fieldKey === 'github_repo') return 'Open Repository';
+    if (fieldKey === 'live_url') return 'Visit Live Website';
+    if (fieldKey === 'figma_url') return 'Open Figma Design';
+    if (fieldKey === 'colab_notebook') return 'Open Notebook';
+    if (fieldKey === 'demo_video' || fieldKey === 'pitch_video') return 'Watch Video';
+    return fallback;
+  };
+
   const renderLinks = (sub: TaskSubmission) => {
     const links: { label: string; href: string }[] = [];
+    const seen = new Set<string>();
+    const pushUnique = (label: string, raw?: string) => {
+      const safe = getSafeExternalHref(raw);
+      if (!safe) return;
+      const norm = safe.replace(/\/+$/, '').toLowerCase();
+      if (seen.has(norm)) return;
+      seen.add(norm);
+      links.push({ label, href: safe });
+    };
+
+    for (const item of formatSubmittedLinksForDisplay(sub.submittedLinks)) {
+      pushUnique(`${getQuickActionLabel(item.fieldKey, item.label)}`, item.url);
+    }
+
     const candidates: Array<[string, string | undefined]> = [
-      ['GitHub Repository', sub.githubUrl || sub.repositoryURL],
-      ['Live Project / Demo', sub.projectUrl || sub.demoURL],
+      ['Open Repository', sub.githubUrl || sub.repositoryURL],
+      ['Visit Live Website', sub.projectUrl || sub.demoURL],
       ['Google Drive', sub.driveURL],
       ['LinkedIn / Social Proof', sub.socialProofUrl || sub.linkedinProofUrl],
       ['Offer Letter File', sub.offerLetterFileUrl || sub.offerLetterUrl || sub.letterFileUrl],
@@ -313,13 +345,11 @@ export const AdminTaskEvaluationPanel: React.FC<AdminTaskEvaluationPanelProps> =
       ['Image Deliverable', sub.imageUrl],
     ];
     for (const [label, raw] of candidates) {
-      const safe = getSafeExternalHref(raw);
-      if (safe) links.push({ label, href: safe });
+      pushUnique(label, raw);
     }
     if (Array.isArray(sub.fileUrls)) {
       sub.fileUrls.forEach((u, idx) => {
-        const safe = getSafeExternalHref(u);
-        if (safe) links.push({ label: `Attachment ${idx + 1}`, href: safe });
+        pushUnique(`Attachment ${idx + 1}`, u);
       });
     }
     return links;
@@ -515,8 +545,15 @@ export const AdminTaskEvaluationPanel: React.FC<AdminTaskEvaluationPanelProps> =
               {/* Student & Status Header */}
               <div className="flex items-start justify-between gap-3 pb-3 border-b border-slate-200">
                 <div className="space-y-1 min-w-0">
-                  <div className="text-[11px] font-semibold uppercase tracking-wider text-[#0A66C2]">
-                    Manual Evaluation Panel · Task {selectedSub.taskNumber}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-[#0A66C2]">
+                      Manual Evaluation Panel · Task {selectedSub.taskNumber}
+                    </span>
+                    {(selectedSub.domainName || selectedSub.domainId) && (
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-[#F0F7FF] text-[#0A66C2] border border-blue-200">
+                        {selectedSub.domainName || selectedSub.domainId}
+                      </span>
+                    )}
                   </div>
                   <h3 className="text-base font-bold text-slate-900">
                     {selectedSub.projectTitle || `Task ${selectedSub.taskNumber}`}
@@ -598,7 +635,7 @@ export const AdminTaskEvaluationPanel: React.FC<AdminTaskEvaluationPanelProps> =
                         href={link.href}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-50 border border-blue-200 text-[#0A66C2] text-xs font-semibold hover:bg-blue-100"
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-blue-50 border border-blue-200 text-[#0A66C2] text-xs font-semibold hover:bg-blue-100"
                       >
                         <ExternalLink className="w-3 h-3" />
                         {link.label}
@@ -607,6 +644,44 @@ export const AdminTaskEvaluationPanel: React.FC<AdminTaskEvaluationPanelProps> =
                   </div>
                 ) : (
                   <p className="text-xs text-slate-500 italic">No external URLs attached.</p>
+                )}
+
+                {Array.isArray(selectedSub.uploadedFiles) && selectedSub.uploadedFiles.length > 0 && (
+                  <div className="space-y-2 pt-2 border-t border-slate-100">
+                    <div className="text-[10px] font-semibold uppercase text-slate-500">
+                      Uploaded Attachments ({selectedSub.uploadedFiles.length})
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      {selectedSub.uploadedFiles.map((file) => (
+                        <button
+                          key={file.fileId}
+                          type="button"
+                          disabled={downloadingFileId === file.fileId}
+                          onClick={async () => {
+                            setDownloadError(null);
+                            setDownloadingFileId(file.fileId);
+                            try {
+                              await downloadAuthenticatedSubmissionFile(file);
+                            } catch (err: any) {
+                              setDownloadError(err?.message || 'Failed to download attachment.');
+                            } finally {
+                              setDownloadingFileId(null);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-200 text-slate-800 text-xs font-semibold hover:bg-slate-100 cursor-pointer disabled:opacity-50"
+                        >
+                          <Download className="w-3.5 h-3.5 text-[#0A66C2]" />
+                          <span className="max-w-[200px] truncate">{file.fileName}</span>
+                          <span className="text-[10px] font-normal text-slate-500 tabular-nums">
+                            {formatFileSize(file.sizeBytes)}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                    {downloadError && (
+                      <p className="text-[11px] text-red-600">{downloadError}</p>
+                    )}
+                  </div>
                 )}
 
                 {(selectedSub.content || selectedSub.textResponse || selectedSub.notes) && (
