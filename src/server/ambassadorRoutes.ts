@@ -1,14 +1,24 @@
 import type express from 'express';
 import crypto from 'crypto';
 import type {
+  AmbassadorActivityRecord,
+  AmbassadorActivityStatus,
+  AmbassadorActivityType,
   AmbassadorApplication,
+  AmbassadorAuditLogEntry,
   AmbassadorCertificate,
+  AmbassadorCertificateType,
   AmbassadorCommissionRecord,
   AmbassadorCompetition,
+  AmbassadorCompletionStatus,
+  AmbassadorDesignation,
+  AmbassadorLeaderboardEntry,
   AmbassadorLedgerEntry,
   AmbassadorLedgerEntryType,
   AmbassadorMonthlySaleRow,
   AmbassadorPayoutMethod,
+  AmbassadorPointActionType,
+  AmbassadorPointEntry,
   AmbassadorProgramSettings,
   AmbassadorRecord,
   AmbassadorReferralRecord,
@@ -18,20 +28,27 @@ import type {
   AmbassadorWithdrawalRecord,
 } from '../types.ts';
 import {
+  CERTIFICATE_TYPE_META,
   DEFAULT_AMBASSADOR_SETTINGS,
+  RECOGNITION_TIER_META,
   buildPublicAmbassadorLeaderboard,
   checkReferralFraudGuard,
   computeAchievementLevel,
+  computeAmbassadorAchievements,
   computeAmbassadorBadges,
   computeAmbassadorWallet,
   computePurchaseCommission,
+  computeRecognitionTier,
   generateAmbassadorCode,
   generateAmbassadorId,
+  generateCertificateVerificationUrl,
+  getActivityPoints,
   getMonthKey,
   maskEmailForPrivacy,
   maskPayoutDetails,
   roundInr,
   sanitizeReferralCode,
+  validateActivitySubmission,
   validateAmbassadorApplication,
   validateWithdrawalRequest,
 } from '../utils/ambassadorUtils.ts';
@@ -41,6 +58,16 @@ export interface AmbassadorAuthUser {
   email?: string;
   displayName?: string;
   emailVerified?: boolean;
+}
+
+export interface FirestoreOpResult {
+  ok: boolean;
+  status?: number;
+  error?: string;
+}
+
+export interface FirestoreListResult<T> extends FirestoreOpResult {
+  docs: Array<{ id: string; data: T }>;
 }
 
 export interface AmbassadorRoutesDeps {
@@ -55,9 +82,52 @@ export interface AmbassadorRoutesDeps {
   paymentRateLimiter: express.RequestHandler;
   firestoreAdapter: {
     isConfigured: () => boolean;
-    getDocument: <T>(collection: string, docId: string) => Promise<T | null>;
-    saveDocument: (collection: string, docId: string, data: Record<string, any>) => Promise<boolean>;
+    getDocument: <T>(
+      collection: string,
+      docId: string,
+      opts?: { bearerToken?: string }
+    ) => Promise<T | null>;
+    saveDocument: (
+      collection: string,
+      docId: string,
+      data: Record<string, any>,
+      opts?: { bearerToken?: string }
+    ) => Promise<boolean>;
+    saveDocumentWithResult?: (
+      collection: string,
+      docId: string,
+      data: Record<string, any>,
+      opts?: { bearerToken?: string }
+    ) => Promise<FirestoreOpResult>;
+    deleteDocument?: (
+      collection: string,
+      docId: string,
+      opts?: { bearerToken?: string }
+    ) => Promise<boolean>;
+    deleteDocumentWithResult?: (
+      collection: string,
+      docId: string,
+      opts?: { bearerToken?: string }
+    ) => Promise<FirestoreOpResult>;
+    listDocuments?: <T>(
+      collection: string,
+      opts?: { bearerToken?: string; pageSize?: number; maxDocs?: number }
+    ) => Promise<FirestoreListResult<T>>;
+    queryByField?: <T>(
+      collection: string,
+      fieldPath: string,
+      value: string | number | boolean,
+      opts?: { bearerToken?: string; limit?: number }
+    ) => Promise<FirestoreListResult<T>>;
   };
+  dispatchNotification?: (input: {
+    userId: string;
+    title: string;
+    message: string;
+    type?: string;
+    eventKey: string;
+    link?: string;
+  }) => void;
 }
 
 export interface AmbassadorPaymentHooks {
@@ -75,6 +145,14 @@ export interface AmbassadorPaymentHooks {
   }) => Promise<AmbassadorReferralRecord | null>;
 }
 
+export interface AmbassadorStorageStatus {
+  mode: 'firestore_service_account' | 'firestore_user_token' | 'local_ephemeral';
+  firestoreConfigured: boolean;
+  lastSyncOk: boolean;
+  lastSyncAt: string | null;
+  lastSyncError: string | null;
+}
+
 function sanitizeDocId(raw?: string | null, prefix = 'amb'): string {
   const cleaned = String(raw || '')
     .trim()
@@ -84,6 +162,13 @@ function sanitizeDocId(raw?: string | null, prefix = 'amb'): string {
     .slice(0, 100);
   if (cleaned && /^[a-z0-9_-]{1,100}$/.test(cleaned)) return cleaned;
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function extractBearerToken(req: express.Request): string | undefined {
+  const raw = String(req.headers?.authorization || '').trim();
+  if (!raw.toLowerCase().startsWith('bearer ')) return undefined;
+  const token = raw.slice(7).trim();
+  return token || undefined;
 }
 
 function sanitizeReferralForAmbassador(r: AmbassadorReferralRecord): AmbassadorReferralRecord {
@@ -103,40 +188,105 @@ function sanitizeWithdrawalForAmbassador(w: AmbassadorWithdrawalRecord): Ambassa
   };
 }
 
-function normalizeSettings(raw: Partial<AmbassadorProgramSettings> & Record<string, any>): AmbassadorProgramSettings {
+function parseIsoMs(iso?: string | null): number {
+  if (!iso) return 0;
+  const ms = Date.parse(String(iso));
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function recordFreshnessMs(rec: Record<string, any> | undefined | null): number {
+  if (!rec) return 0;
+  return Math.max(
+    parseIsoMs(rec.updatedAt),
+    parseIsoMs(rec.reviewedAt),
+    parseIsoMs(rec.paidAt),
+    parseIsoMs(rec.convertedAt),
+    parseIsoMs(rec.awardedAt),
+    parseIsoMs(rec.issuedAt),
+    parseIsoMs(rec.createdAt)
+  );
+}
+
+function normalizeSettings(
+  raw: Partial<AmbassadorProgramSettings> & Record<string, any>
+): AmbassadorProgramSettings {
+  const numOr = (val: any, fallback: number, min = 0, max = 100000) => {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, Math.floor(n)));
+  };
   // Intentionally strip any legacy registration cash reward field (e.g. rewardPerVerifiedInr)
   return {
     id: 'default',
-    programOpen: typeof raw.programOpen === 'boolean' ? raw.programOpen : DEFAULT_AMBASSADOR_SETTINGS.programOpen,
+    programName:
+      typeof raw.programName === 'string' && raw.programName.trim()
+        ? raw.programName.trim().slice(0, 140)
+        : DEFAULT_AMBASSADOR_SETTINGS.programName,
+    programModel:
+      typeof raw.programModel === 'string' && raw.programModel.trim()
+        ? raw.programModel.trim().slice(0, 60)
+        : DEFAULT_AMBASSADOR_SETTINGS.programModel,
+    cohortName:
+      typeof raw.cohortName === 'string' && raw.cohortName.trim()
+        ? raw.cohortName.trim().slice(0, 100)
+        : DEFAULT_AMBASSADOR_SETTINGS.cohortName,
+    cohortStartDate:
+      typeof raw.cohortStartDate === 'string' && !Number.isNaN(Date.parse(raw.cohortStartDate))
+        ? raw.cohortStartDate.slice(0, 10)
+        : DEFAULT_AMBASSADOR_SETTINGS.cohortStartDate,
+    cohortEndDate:
+      typeof raw.cohortEndDate === 'string' && !Number.isNaN(Date.parse(raw.cohortEndDate))
+        ? raw.cohortEndDate.slice(0, 10)
+        : DEFAULT_AMBASSADOR_SETTINGS.cohortEndDate,
+    durationMonths: numOr(raw.durationMonths, 3, 1, 24),
+    programAnnouncement:
+      typeof raw.programAnnouncement === 'string'
+        ? raw.programAnnouncement.trim().slice(0, 600)
+        : DEFAULT_AMBASSADOR_SETTINGS.programAnnouncement,
+    incentiveEligibilityNote:
+      typeof raw.incentiveEligibilityNote === 'string'
+        ? raw.incentiveEligibilityNote.trim().slice(0, 600)
+        : DEFAULT_AMBASSADOR_SETTINGS.incentiveEligibilityNote,
+    programOpen:
+      typeof raw.programOpen === 'boolean'
+        ? raw.programOpen
+        : DEFAULT_AMBASSADOR_SETTINGS.programOpen,
     leaderboardPublic:
       typeof raw.leaderboardPublic === 'boolean'
         ? raw.leaderboardPublic
         : DEFAULT_AMBASSADOR_SETTINGS.leaderboardPublic,
-    minVerifiedBronze: Math.max(1, Number(raw.minVerifiedBronze ?? DEFAULT_AMBASSADOR_SETTINGS.minVerifiedBronze) || 5),
-    minVerifiedSilver: Math.max(1, Number(raw.minVerifiedSilver ?? DEFAULT_AMBASSADOR_SETTINGS.minVerifiedSilver) || 15),
-    minVerifiedGold: Math.max(1, Number(raw.minVerifiedGold ?? DEFAULT_AMBASSADOR_SETTINGS.minVerifiedGold) || 30),
-    minVerifiedPlatinum: Math.max(
-      1,
-      Number(raw.minVerifiedPlatinum ?? DEFAULT_AMBASSADOR_SETTINGS.minVerifiedPlatinum) || 60
-    ),
+    minVerifiedBronze: numOr(raw.minVerifiedBronze, DEFAULT_AMBASSADOR_SETTINGS.minVerifiedBronze, 1),
+    minVerifiedSilver: numOr(raw.minVerifiedSilver, DEFAULT_AMBASSADOR_SETTINGS.minVerifiedSilver, 1),
+    minVerifiedGold: numOr(raw.minVerifiedGold, DEFAULT_AMBASSADOR_SETTINGS.minVerifiedGold, 1),
+    minVerifiedPlatinum: numOr(raw.minVerifiedPlatinum, DEFAULT_AMBASSADOR_SETTINGS.minVerifiedPlatinum, 1),
     commissionPercent: Math.min(
       50,
       Math.max(0, Number(raw.commissionPercent ?? DEFAULT_AMBASSADOR_SETTINGS.commissionPercent) || 0)
     ),
-    minWithdrawalInr: Math.max(
-      1,
-      Number(raw.minWithdrawalInr ?? DEFAULT_AMBASSADOR_SETTINGS.minWithdrawalInr) || 500
-    ),
-    commissionHoldDays: Math.min(
-      90,
-      Math.max(0, Math.floor(Number(raw.commissionHoldDays ?? DEFAULT_AMBASSADOR_SETTINGS.commissionHoldDays) || 0))
-    ),
-    certificateThreshold: Math.max(
-      1,
-      Number(raw.certificateThreshold ?? DEFAULT_AMBASSADOR_SETTINGS.certificateThreshold) || 10
-    ),
+    minWithdrawalInr: numOr(raw.minWithdrawalInr, DEFAULT_AMBASSADOR_SETTINGS.minWithdrawalInr, 1),
+    commissionHoldDays: numOr(raw.commissionHoldDays, DEFAULT_AMBASSADOR_SETTINGS.commissionHoldDays, 0, 90),
+    certificateThreshold: numOr(raw.certificateThreshold, DEFAULT_AMBASSADOR_SETTINGS.certificateThreshold, 1),
+    pointsVerifiedRegistration: numOr(raw.pointsVerifiedRegistration, 5, 0, 500),
+    pointsProfileComplete: numOr(raw.pointsProfileComplete, 5, 0, 500),
+    pointsEligibleProject: numOr(raw.pointsEligibleProject, 10, 0, 500),
+    pointsAwarenessActivity: numOr(raw.pointsAwarenessActivity, 15, 0, 500),
+    pointsCampusEvent: numOr(raw.pointsCampusEvent, 20, 0, 500),
+    pointsQualityFeedback: numOr(raw.pointsQualityFeedback, 10, 0, 500),
+    tierActiveMinPoints: numOr(raw.tierActiveMinPoints, 20, 1, 100000),
+    tierOutstandingMinPoints: numOr(raw.tierOutstandingMinPoints, 75, 1, 100000),
+    tierStarMinPoints: numOr(raw.tierStarMinPoints, 150, 1, 100000),
+    completionMinPoints: numOr(raw.completionMinPoints, 60, 1, 100000),
+    completionMinActivities: numOr(raw.completionMinActivities, 2, 0, 1000),
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : new Date().toISOString(),
   };
+}
+
+function stripUndefined<T extends Record<string, any>>(obj: T): Record<string, any> {
+  const out: Record<string, any> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== undefined) out[k] = v;
+  }
+  return out;
 }
 
 export function registerAmbassadorRoutes(
@@ -182,14 +332,347 @@ export function registerAmbassadorRoutes(
   const rewardsStore = new Map<string, AmbassadorRewardAward>(
     Object.entries(deps.loadJsonFile<Record<string, AmbassadorRewardAward>>('ambassador_rewards.json', {}))
   );
+  const activitiesStore = new Map<string, AmbassadorActivityRecord>(
+    Object.entries(
+      deps.loadJsonFile<Record<string, AmbassadorActivityRecord>>('ambassador_activities.json', {})
+    )
+  );
+  const pointsStore = new Map<string, AmbassadorPointEntry>(
+    Object.entries(deps.loadJsonFile<Record<string, AmbassadorPointEntry>>('ambassador_points.json', {}))
+  );
+  const auditLogsStore = new Map<string, AmbassadorAuditLogEntry>(
+    Object.entries(
+      deps.loadJsonFile<Record<string, AmbassadorAuditLogEntry>>('ambassador_audit_logs.json', {})
+    )
+  );
 
   let settings: AmbassadorProgramSettings = normalizeSettings(
     deps.loadJsonFile<Partial<AmbassadorProgramSettings>>('ambassador_settings.json', {})
   );
 
-  const mirror = async (col: string, id: string, data: Record<string, any>) => {
-    if (!deps.firestoreAdapter.isConfigured()) return;
-    await deps.firestoreAdapter.saveDocument(col, id, data).catch(() => {});
+  const storageState: AmbassadorStorageStatus = {
+    mode: deps.firestoreAdapter.isConfigured() ? 'firestore_service_account' : 'local_ephemeral',
+    firestoreConfigured: deps.firestoreAdapter.isConfigured(),
+    lastSyncOk: false,
+    lastSyncAt: null,
+    lastSyncError: null,
+  };
+
+  const getCurrentStorageStatus = (bearerToken?: string): AmbassadorStorageStatus => {
+    const hasSa = deps.firestoreAdapter.isConfigured();
+    const mode: AmbassadorStorageStatus['mode'] = hasSa
+      ? 'firestore_service_account'
+      : bearerToken
+      ? 'firestore_user_token'
+      : 'local_ephemeral';
+    return {
+      ...storageState,
+      mode,
+      firestoreConfigured: hasSa,
+    };
+  };
+
+  const canAttemptFirestore = (bearerToken?: string): boolean =>
+    deps.firestoreAdapter.isConfigured() || Boolean(bearerToken);
+
+  const mirror = async (
+    col: string,
+    id: string,
+    data: Record<string, any>,
+    bearerToken?: string
+  ): Promise<FirestoreOpResult> => {
+    if (!canAttemptFirestore(bearerToken)) {
+      return {
+        ok: false,
+        error: 'Firestore credentials unavailable (saved to local cache only).',
+      };
+    }
+    const cleanData = stripUndefined(data);
+    let result: FirestoreOpResult;
+    if (typeof deps.firestoreAdapter.saveDocumentWithResult === 'function') {
+      result = await deps.firestoreAdapter.saveDocumentWithResult(col, id, cleanData, {
+        bearerToken,
+      });
+    } else {
+      const ok = await deps.firestoreAdapter
+        .saveDocument(col, id, cleanData, { bearerToken })
+        .catch(() => false);
+      result = ok ? { ok: true } : { ok: false, error: `Firestore write failed for ${col}/${id}` };
+    }
+    if (!result.ok) {
+      storageState.lastSyncOk = false;
+      storageState.lastSyncError = result.error || `Failed writing ${col}/${id}`;
+      console.warn(`[Ambassador][Firestore] Write failed for ${col}/${id}: ${storageState.lastSyncError}`);
+    }
+    return result;
+  };
+
+  const mirrorDelete = async (
+    col: string,
+    id: string,
+    bearerToken?: string
+  ): Promise<FirestoreOpResult> => {
+    if (!canAttemptFirestore(bearerToken)) {
+      return { ok: false, error: 'Firestore credentials unavailable.' };
+    }
+    if (typeof deps.firestoreAdapter.deleteDocumentWithResult === 'function') {
+      const res = await deps.firestoreAdapter.deleteDocumentWithResult(col, id, { bearerToken });
+      if (!res.ok) {
+        console.warn(`[Ambassador][Firestore] Delete failed for ${col}/${id}: ${res.error}`);
+      }
+      return res;
+    }
+    if (typeof deps.firestoreAdapter.deleteDocument === 'function') {
+      const ok = await deps.firestoreAdapter
+        .deleteDocument(col, id, { bearerToken })
+        .catch(() => false);
+      return ok ? { ok: true } : { ok: false, error: `Firestore delete failed for ${col}/${id}` };
+    }
+    return { ok: false, error: 'Firestore delete not supported by adapter.' };
+  };
+
+  const mergeRemoteDocs = <T extends Record<string, any>>(
+    store: Map<string, T>,
+    docs: Array<{ id: string; data: T }>,
+    filename: string
+  ): boolean => {
+    let changed = false;
+    for (const { id, data } of docs) {
+      if (!id || !data) continue;
+      const docRecord = { ...data, id } as T;
+      const existing = store.get(id);
+      if (!existing || recordFreshnessMs(docRecord) >= recordFreshnessMs(existing)) {
+        store.set(id, docRecord);
+        changed = true;
+      }
+    }
+    if (changed) {
+      deps.saveJsonFile(filename, Object.fromEntries(store));
+    }
+    return changed;
+  };
+
+  const syncCollectionFromFirestore = async <T extends Record<string, any>>(
+    col: string,
+    store: Map<string, T>,
+    filename: string,
+    bearerToken?: string
+  ): Promise<FirestoreOpResult> => {
+    if (!canAttemptFirestore(bearerToken) || typeof deps.firestoreAdapter.listDocuments !== 'function') {
+      return { ok: false, error: 'Firestore list sync unavailable.' };
+    }
+    const res = await deps.firestoreAdapter.listDocuments<T>(col, { bearerToken });
+    if (!res.ok) {
+      storageState.lastSyncOk = false;
+      storageState.lastSyncError = res.error || `Failed listing ${col}`;
+      console.warn(`[Ambassador][Firestore] List failed for ${col}: ${storageState.lastSyncError}`);
+      return { ok: false, status: res.status, error: res.error };
+    }
+    mergeRemoteDocs(store, res.docs, filename);
+    return { ok: true };
+  };
+
+  const syncSettingsFromFirestore = async (bearerToken?: string): Promise<FirestoreOpResult> => {
+    if (!canAttemptFirestore(bearerToken)) {
+      return { ok: false, error: 'Firestore credentials unavailable.' };
+    }
+    try {
+      const remote = await deps.firestoreAdapter.getDocument<Partial<AmbassadorProgramSettings>>(
+        'ambassador_settings',
+        'default',
+        { bearerToken }
+      );
+      if (remote && recordFreshnessMs(remote) >= recordFreshnessMs(settings)) {
+        settings = normalizeSettings(remote);
+        deps.saveJsonFile('ambassador_settings.json', settings);
+      }
+      return { ok: true };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || 'Failed loading ambassador settings.' };
+    }
+  };
+
+  const syncAllFromFirestore = async (bearerToken?: string): Promise<AmbassadorStorageStatus> => {
+    if (!canAttemptFirestore(bearerToken)) {
+      storageState.firestoreConfigured = deps.firestoreAdapter.isConfigured();
+      storageState.mode = 'local_ephemeral';
+      return getCurrentStorageStatus(bearerToken);
+    }
+
+    const results = await Promise.all([
+      syncCollectionFromFirestore(
+        'ambassador_applications',
+        applicationsStore,
+        'ambassador_applications.json',
+        bearerToken
+      ),
+      syncCollectionFromFirestore('ambassadors', ambassadorsStore, 'ambassadors.json', bearerToken),
+      syncCollectionFromFirestore(
+        'ambassador_referrals',
+        referralsStore,
+        'ambassador_referrals.json',
+        bearerToken
+      ),
+      syncCollectionFromFirestore(
+        'ambassador_certificates',
+        certificatesStore,
+        'ambassador_certificates.json',
+        bearerToken
+      ),
+      syncCollectionFromFirestore(
+        'ambassador_commissions',
+        commissionsStore,
+        'ambassador_commissions.json',
+        bearerToken
+      ),
+      syncCollectionFromFirestore(
+        'ambassador_withdrawals',
+        withdrawalsStore,
+        'ambassador_withdrawals.json',
+        bearerToken
+      ),
+      syncCollectionFromFirestore(
+        'ambassador_ledger',
+        ledgerStore,
+        'ambassador_ledger.json',
+        bearerToken
+      ),
+      syncCollectionFromFirestore(
+        'ambassador_competitions',
+        competitionsStore,
+        'ambassador_competitions.json',
+        bearerToken
+      ),
+      syncCollectionFromFirestore(
+        'ambassador_rewards',
+        rewardsStore,
+        'ambassador_rewards.json',
+        bearerToken
+      ),
+      syncCollectionFromFirestore(
+        'ambassador_activities',
+        activitiesStore,
+        'ambassador_activities.json',
+        bearerToken
+      ),
+      syncCollectionFromFirestore(
+        'ambassador_points',
+        pointsStore,
+        'ambassador_points.json',
+        bearerToken
+      ),
+      syncCollectionFromFirestore(
+        'ambassador_audit_logs',
+        auditLogsStore,
+        'ambassador_audit_logs.json',
+        bearerToken
+      ),
+      syncSettingsFromFirestore(bearerToken),
+    ]);
+
+    const firstFailure = results.find((r) => !r.ok);
+    storageState.firestoreConfigured = deps.firestoreAdapter.isConfigured();
+    storageState.lastSyncAt = new Date().toISOString();
+    if (firstFailure) {
+      storageState.lastSyncOk = false;
+      storageState.lastSyncError = firstFailure.error || 'One or more collections failed to sync.';
+    } else {
+      storageState.lastSyncOk = true;
+      storageState.lastSyncError = null;
+    }
+    return getCurrentStorageStatus(bearerToken);
+  };
+
+  const syncUserScopeFromFirestore = async (
+    authUser: AmbassadorAuthUser,
+    bearerToken?: string
+  ): Promise<void> => {
+    if (!canAttemptFirestore(bearerToken)) return;
+    if (deps.firestoreAdapter.isConfigured()) {
+      await syncAllFromFirestore(bearerToken);
+      return;
+    }
+    if (typeof deps.firestoreAdapter.queryByField !== 'function' || !bearerToken) return;
+
+    const uid = authUser.uid;
+    const [appsRes, ambRes, refRes, commRes, wdRes, ledRes, rwdRes, certRes, actRes, ptsRes, compRes] =
+      await Promise.all([
+        deps.firestoreAdapter.queryByField<AmbassadorApplication>(
+          'ambassador_applications',
+          'applicantUid',
+          uid,
+          { bearerToken }
+        ),
+        deps.firestoreAdapter.queryByField<AmbassadorRecord>('ambassadors', 'userId', uid, {
+          bearerToken,
+        }),
+        deps.firestoreAdapter.queryByField<AmbassadorReferralRecord>(
+          'ambassador_referrals',
+          'ambassadorUid',
+          uid,
+          { bearerToken }
+        ),
+        deps.firestoreAdapter.queryByField<AmbassadorCommissionRecord>(
+          'ambassador_commissions',
+          'ambassadorUid',
+          uid,
+          { bearerToken }
+        ),
+        deps.firestoreAdapter.queryByField<AmbassadorWithdrawalRecord>(
+          'ambassador_withdrawals',
+          'ambassadorUid',
+          uid,
+          { bearerToken }
+        ),
+        deps.firestoreAdapter.queryByField<AmbassadorLedgerEntry>(
+          'ambassador_ledger',
+          'ambassadorUid',
+          uid,
+          { bearerToken }
+        ),
+        deps.firestoreAdapter.queryByField<AmbassadorRewardAward>(
+          'ambassador_rewards',
+          'ambassadorUid',
+          uid,
+          { bearerToken }
+        ),
+        deps.firestoreAdapter.queryByField<AmbassadorCertificate>(
+          'ambassador_certificates',
+          'userId',
+          uid,
+          { bearerToken }
+        ),
+        deps.firestoreAdapter.queryByField<AmbassadorActivityRecord>(
+          'ambassador_activities',
+          'ambassadorUid',
+          uid,
+          { bearerToken }
+        ),
+        deps.firestoreAdapter.queryByField<AmbassadorPointEntry>(
+          'ambassador_points',
+          'ambassadorUid',
+          uid,
+          { bearerToken }
+        ),
+        typeof deps.firestoreAdapter.listDocuments === 'function'
+          ? deps.firestoreAdapter.listDocuments<AmbassadorCompetition>('ambassador_competitions', {
+              bearerToken,
+            })
+          : Promise.resolve({ ok: false, docs: [] }),
+        syncSettingsFromFirestore(bearerToken),
+      ]);
+
+    if (appsRes.ok) mergeRemoteDocs(applicationsStore, appsRes.docs, 'ambassador_applications.json');
+    if (ambRes.ok) mergeRemoteDocs(ambassadorsStore, ambRes.docs, 'ambassadors.json');
+    if (refRes.ok) mergeRemoteDocs(referralsStore, refRes.docs, 'ambassador_referrals.json');
+    if (commRes.ok) mergeRemoteDocs(commissionsStore, commRes.docs, 'ambassador_commissions.json');
+    if (wdRes.ok) mergeRemoteDocs(withdrawalsStore, wdRes.docs, 'ambassador_withdrawals.json');
+    if (ledRes.ok) mergeRemoteDocs(ledgerStore, ledRes.docs, 'ambassador_ledger.json');
+    if (rwdRes.ok) mergeRemoteDocs(rewardsStore, rwdRes.docs, 'ambassador_rewards.json');
+    if (certRes.ok) mergeRemoteDocs(certificatesStore, certRes.docs, 'ambassador_certificates.json');
+    if (actRes.ok) mergeRemoteDocs(activitiesStore, actRes.docs, 'ambassador_activities.json');
+    if (ptsRes.ok) mergeRemoteDocs(pointsStore, ptsRes.docs, 'ambassador_points.json');
+    if (compRes.ok) mergeRemoteDocs(competitionsStore, compRes.docs, 'ambassador_competitions.json');
   };
 
   const persistAll = () => {
@@ -202,7 +685,308 @@ export function registerAmbassadorRoutes(
     deps.saveJsonFile('ambassador_ledger.json', Object.fromEntries(ledgerStore));
     deps.saveJsonFile('ambassador_competitions.json', Object.fromEntries(competitionsStore));
     deps.saveJsonFile('ambassador_rewards.json', Object.fromEntries(rewardsStore));
+    deps.saveJsonFile('ambassador_activities.json', Object.fromEntries(activitiesStore));
+    deps.saveJsonFile('ambassador_points.json', Object.fromEntries(pointsStore));
+    deps.saveJsonFile('ambassador_audit_logs.json', Object.fromEntries(auditLogsStore));
     deps.saveJsonFile('ambassador_settings.json', settings);
+  };
+
+  const notifyAmbassador = (params: {
+    userId?: string | null;
+    eventKey: string;
+    title: string;
+    message: string;
+    type?: string;
+    link?: string;
+  }) => {
+    const uid = String(params.userId || '').trim();
+    if (!uid || typeof deps.dispatchNotification !== 'function') return;
+    try {
+      deps.dispatchNotification({
+        userId: uid,
+        eventKey: params.eventKey,
+        title: params.title,
+        message: params.message,
+        type: params.type || 'reward',
+        link: params.link || '/ambassador',
+      });
+    } catch (err: any) {
+      console.warn('[Ambassador][Notify] Dispatch failed:', err?.message || err);
+    }
+  };
+
+  const appendAuditLog = async (params: {
+    action: string;
+    actor: AmbassadorAuthUser | { uid: string; email?: string };
+    targetType: AmbassadorAuditLogEntry['targetType'];
+    targetId: string;
+    ambassadorDocId?: string;
+    ambassadorId?: string;
+    summary: string;
+    reason?: string;
+    bearerToken?: string;
+  }): Promise<AmbassadorAuditLogEntry> => {
+    const id = `aud_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+    const entry: AmbassadorAuditLogEntry = {
+      id,
+      action: params.action,
+      actorId: params.actor.uid,
+      actorEmail: params.actor.email,
+      targetType: params.targetType,
+      targetId: params.targetId,
+      ambassadorDocId: params.ambassadorDocId,
+      ambassadorId: params.ambassadorId,
+      summary: params.summary.slice(0, 500),
+      reason: params.reason ? String(params.reason).trim().slice(0, 300) : undefined,
+      createdAt: new Date().toISOString(),
+    };
+    auditLogsStore.set(id, entry);
+    deps.saveJsonFile('ambassador_audit_logs.json', Object.fromEntries(auditLogsStore));
+    await mirror('ambassador_audit_logs', id, entry, params.bearerToken);
+    return entry;
+  };
+
+  const getPointsBalance = (ambassadorDocId: string): number => {
+    let total = 0;
+    for (const entry of pointsStore.values()) {
+      if (entry.ambassadorDocId === ambassadorDocId) {
+        total += Number(entry.points) || 0;
+      }
+    }
+    return Math.max(0, Math.round(total));
+  };
+
+  const awardPointsIdempotent = async (params: {
+    ambassador: AmbassadorRecord;
+    pointKey: string;
+    actionType: AmbassadorPointActionType;
+    points: number;
+    referenceId?: string;
+    description: string;
+    createdBy: string;
+    monthKey?: string;
+    bearerToken?: string;
+    skipNotification?: boolean;
+  }): Promise<{ entry: AmbassadorPointEntry; created: boolean }> => {
+    const cleanKey = String(params.pointKey || '').trim();
+    const existing = Array.from(pointsStore.values()).find(
+      (p) => p.pointKey && p.pointKey === cleanKey
+    );
+    if (existing) {
+      return { entry: existing, created: false };
+    }
+    const pts = Math.round(Number(params.points) || 0);
+    const now = new Date().toISOString();
+    const id = `pts_${sanitizeDocId(cleanKey, 'p')}_${crypto.randomBytes(2).toString('hex')}`;
+    const balanceAfter = Math.max(0, getPointsBalance(params.ambassador.id) + pts);
+    const entry: AmbassadorPointEntry = {
+      id,
+      pointKey: cleanKey,
+      ambassadorDocId: params.ambassador.id,
+      ambassadorId: params.ambassador.ambassadorId,
+      ambassadorUid: params.ambassador.userId,
+      actionType: params.actionType,
+      points: pts,
+      balanceAfter,
+      referenceId: params.referenceId,
+      description: params.description.slice(0, 400),
+      monthKey: params.monthKey || getMonthKey(now),
+      cohortName: params.ambassador.cohortName || settings.cohortName,
+      createdBy: params.createdBy,
+      createdAt: now,
+    };
+    pointsStore.set(id, entry);
+    deps.saveJsonFile('ambassador_points.json', Object.fromEntries(pointsStore));
+    await mirror('ambassador_points', id, entry, params.bearerToken);
+
+    if (!params.skipNotification && pts > 0 && params.ambassador.userId) {
+      notifyAmbassador({
+        userId: params.ambassador.userId,
+        eventKey: `amb_pts_${cleanKey}`,
+        title: `+${pts} Ambassador Points Awarded`,
+        message: `${params.description} Your total is now ${balanceAfter} points.`,
+        type: 'reward',
+        link: '/ambassador',
+      });
+    }
+    return { entry, created: true };
+  };
+
+  const issueCertificateRecord = async (params: {
+    ambassador: AmbassadorRecord;
+    certificateType: AmbassadorCertificateType;
+    issuedBy: string;
+    bearerToken?: string;
+    origin?: string;
+  }): Promise<{ certificate: AmbassadorCertificate; created: boolean; writeOk: boolean }> => {
+    const existingActive = Array.from(certificatesStore.values()).find(
+      (c) =>
+        c.ambassadorDocId === params.ambassador.id &&
+        (c.certificateType || 'appointment') === params.certificateType &&
+        c.status === 'active'
+    );
+    if (existingActive) {
+      return { certificate: existingActive, created: false, writeOk: true };
+    }
+    const now = new Date().toISOString();
+    const year = new Date().getFullYear();
+    const meta = CERTIFICATE_TYPE_META[params.certificateType] || CERTIFICATE_TYPE_META.appointment;
+    let serial = `VIR-AMB-${meta.serialCode}-${year}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+    const existingSerials = new Set(
+      Array.from(certificatesStore.values()).map((c) => c.certificateId.toUpperCase())
+    );
+    while (existingSerials.has(serial.toUpperCase())) {
+      serial = `VIR-AMB-${meta.serialCode}-${year}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+    }
+    const certDocId = sanitizeDocId(serial, 'cert');
+    const currentPoints = getPointsBalance(params.ambassador.id);
+    const currentTier = computeRecognitionTier(currentPoints, settings);
+    const cert: AmbassadorCertificate = {
+      id: certDocId,
+      certificateId: serial,
+      certificateType: params.certificateType,
+      ambassadorId: params.ambassador.ambassadorId,
+      ambassadorDocId: params.ambassador.id,
+      userId: params.ambassador.userId,
+      name: params.ambassador.name,
+      college: params.ambassador.college,
+      university: params.ambassador.university,
+      cohortName: params.ambassador.cohortName || settings.cohortName,
+      designation: params.ambassador.designation || 'Student Ambassador',
+      performancePoints: currentPoints,
+      achievementLevel: params.ambassador.achievementLevel,
+      recognitionTier: currentTier,
+      verifiedRegistrations: params.ambassador.verifiedRegistrations,
+      verificationUrl: generateCertificateVerificationUrl(serial, params.origin || 'https://virintern.in'),
+      issuerName: 'VirIntern Program Office',
+      issuerTitle: 'Authorized Signatory · VirIntern',
+      status: 'active',
+      issuedBy: params.issuedBy,
+      issuedAt: now,
+      updatedAt: now,
+    };
+
+    certificatesStore.set(certDocId, cert);
+    deps.saveJsonFile('ambassador_certificates.json', Object.fromEntries(certificatesStore));
+    const writeCert = await mirror('ambassador_certificates', certDocId, cert, params.bearerToken);
+
+    const updatedAmb: AmbassadorRecord = {
+      ...params.ambassador,
+      certificateId: cert.certificateId,
+      certificateIssuedAt: now,
+      updatedAt: now,
+    };
+    ambassadorsStore.set(params.ambassador.id, updatedAmb);
+    deps.saveJsonFile('ambassadors.json', Object.fromEntries(ambassadorsStore));
+    const writeAmb = await mirror('ambassadors', updatedAmb.id, updatedAmb, params.bearerToken);
+
+    notifyAmbassador({
+      userId: params.ambassador.userId,
+      eventKey: `amb_cert_${cert.certificateId}`,
+      title: `Certificate Issued: ${meta.shortLabel}`,
+      message: `Your ${meta.title} (${cert.certificateId}) is now ready to view, download, and verify.`,
+      type: 'certificate',
+      link: `/ambassador?verifyCert=${encodeURIComponent(cert.certificateId)}`,
+    });
+
+    return { certificate: cert, created: true, writeOk: writeCert.ok && writeAmb.ok };
+  };
+
+  const resolveAmbassadorByAnyId = (
+    rawId?: string | null
+  ): { ambassador: AmbassadorRecord; matchedBy: string } | null => {
+    const clean = String(rawId || '').trim();
+    if (!clean) return null;
+
+    // 1. Exact Firestore doc ID / store key
+    const direct = ambassadorsStore.get(clean);
+    if (direct) return { ambassador: direct, matchedBy: 'docId' };
+
+    const lower = clean.toLowerCase();
+    const upper = clean.toUpperCase();
+    const all = Array.from(ambassadorsStore.values());
+
+    // 2. Case-insensitive doc ID match
+    const byDocIdLower = all.find((a) => String(a.id || '').toLowerCase() === lower);
+    if (byDocIdLower) return { ambassador: byDocIdLower, matchedBy: 'docId_ci' };
+
+    // 3. Custom Ambassador ID (e.g. VA-2026-0001)
+    const byCustomId = all.find((a) => String(a.ambassadorId || '').toUpperCase() === upper);
+    if (byCustomId) return { ambassador: byCustomId, matchedBy: 'ambassadorId' };
+
+    // 4. Firebase Auth UID (userId)
+    const byUid = all.find((a) => a.userId && a.userId === clean);
+    if (byUid) return { ambassador: byUid, matchedBy: 'userId' };
+
+    // 5. Linked application ID
+    const byAppId = all.find((a) => a.applicationId && a.applicationId === clean);
+    if (byAppId) return { ambassador: byAppId, matchedBy: 'applicationId' };
+
+    // 6. Referral code match
+    const code = sanitizeReferralCode(clean);
+    if (code) {
+      const byCode = all.find((a) => sanitizeReferralCode(a.referralCode) === code);
+      if (byCode) return { ambassador: byCode, matchedBy: 'referralCode' };
+    }
+
+    return null;
+  };
+
+  const findApplicationByAnyId = (rawId?: string | null): AmbassadorApplication | undefined => {
+    const clean = String(rawId || '').trim();
+    if (!clean) return undefined;
+    const direct = applicationsStore.get(clean);
+    if (direct) return direct;
+    const lower = clean.toLowerCase();
+    return Array.from(applicationsStore.values()).find(
+      (a) => String(a.id || '').toLowerCase() === lower
+    );
+  };
+
+  const findExistingAmbassadorForApplication = (
+    app: AmbassadorApplication
+  ): AmbassadorRecord | undefined => {
+    const emailLower = String(app.email || '').trim().toLowerCase();
+    const all = Array.from(ambassadorsStore.values());
+    return (
+      all.find((a) => a.applicationId && a.applicationId === app.id) ||
+      all.find((a) => app.applicantUid && a.userId && a.userId === app.applicantUid) ||
+      all.find((a) => emailLower && String(a.email || '').trim().toLowerCase() === emailLower)
+    );
+  };
+
+  const generateNextAmbassadorId = (): string => {
+    const year = new Date().getFullYear();
+    const pattern = new RegExp(`^VA-${year}-(\\d+)$`, 'i');
+    let maxSeq = 0;
+    for (const amb of ambassadorsStore.values()) {
+      const m = String(amb.ambassadorId || '').trim().match(pattern);
+      if (m) {
+        const n = Number(m[1]);
+        if (Number.isFinite(n) && n > maxSeq) maxSeq = n;
+      }
+    }
+    let nextSeq = Math.max(maxSeq + 1, ambassadorsStore.size + 1);
+    let candidate = generateAmbassadorId(nextSeq, year);
+    const existingIds = new Set(
+      Array.from(ambassadorsStore.values()).map((a) => String(a.ambassadorId || '').toUpperCase())
+    );
+    while (existingIds.has(candidate.toUpperCase())) {
+      nextSeq += 1;
+      candidate = generateAmbassadorId(nextSeq, year);
+    }
+    return candidate;
+  };
+
+  const findAmbassadorByCode = (
+    code: string,
+    excludeDocId?: string
+  ): AmbassadorRecord | undefined => {
+    const clean = sanitizeReferralCode(code);
+    if (!clean) return undefined;
+    return Array.from(ambassadorsStore.values()).find(
+      (a) => a.id !== excludeDocId && sanitizeReferralCode(a.referralCode) === clean
+    );
   };
 
   const getWalletForAmbassador = (ambassadorDocId: string): AmbassadorWalletSummary => {
@@ -225,6 +1009,7 @@ export function registerAmbassadorRoutes(
     referenceId?: string;
     description: string;
     createdBy: string;
+    bearerToken?: string;
   }): Promise<AmbassadorLedgerEntry> => {
     const wallet = getWalletForAmbassador(params.ambassador.id);
     const id = `led_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
@@ -243,11 +1028,34 @@ export function registerAmbassadorRoutes(
     };
     ledgerStore.set(id, entry);
     deps.saveJsonFile('ambassador_ledger.json', Object.fromEntries(ledgerStore));
-    await mirror('ambassador_ledger', id, entry);
+    await mirror('ambassador_ledger', id, entry, params.bearerToken);
     return entry;
   };
 
-  const releaseMaturedCommissions = async (ambassadorDocId?: string) => {
+  const syncLeaderboardEntry = async (
+    amb: AmbassadorRecord,
+    bearerToken?: string
+  ): Promise<void> => {
+    const lbDocId = sanitizeDocId(amb.id, 'lb');
+    const legacyLbDocId = sanitizeDocId(amb.ambassadorId, 'lb');
+    if (amb.status !== 'active') {
+      await mirrorDelete('ambassador_leaderboard_public', lbDocId, bearerToken);
+      if (legacyLbDocId !== lbDocId) {
+        await mirrorDelete('ambassador_leaderboard_public', legacyLbDocId, bearerToken);
+      }
+      return;
+    }
+    const board = buildPublicAmbassadorLeaderboard(Array.from(ambassadorsStore.values()), settings);
+    const entry = board.find((b) => b.ambassadorId === amb.ambassadorId);
+    if (entry) {
+      await mirror('ambassador_leaderboard_public', lbDocId, entry, bearerToken);
+      if (legacyLbDocId !== lbDocId) {
+        await mirrorDelete('ambassador_leaderboard_public', legacyLbDocId, bearerToken);
+      }
+    }
+  };
+
+  const releaseMaturedCommissions = async (ambassadorDocId?: string, bearerToken?: string) => {
     const nowMs = Date.now();
     let changed = false;
     for (const comm of commissionsStore.values()) {
@@ -262,7 +1070,7 @@ export function registerAmbassadorRoutes(
         };
         commissionsStore.set(comm.id, updated);
         changed = true;
-        await mirror('ambassador_commissions', updated.id, updated);
+        await mirror('ambassador_commissions', updated.id, updated, bearerToken);
         const amb = ambassadorsStore.get(updated.ambassadorDocId);
         if (amb) {
           await appendLedger({
@@ -272,6 +1080,7 @@ export function registerAmbassadorRoutes(
             referenceId: updated.purchaseId,
             description: `Commission released to available balance for order ${updated.purchaseId}.`,
             createdBy: 'system',
+            bearerToken,
           });
         }
       }
@@ -281,11 +1090,14 @@ export function registerAmbassadorRoutes(
     }
   };
 
-  const recomputeAmbassadorStats = async (ambassadorDocId: string): Promise<AmbassadorRecord | null> => {
+  const recomputeAmbassadorStats = async (
+    ambassadorDocId: string,
+    bearerToken?: string
+  ): Promise<AmbassadorRecord | null> => {
     const amb = ambassadorsStore.get(ambassadorDocId);
     if (!amb) return null;
 
-    await releaseMaturedCommissions(ambassadorDocId);
+    await releaseMaturedCommissions(ambassadorDocId, bearerToken);
 
     const refs = Array.from(referralsStore.values()).filter(
       (r) => r.ambassadorDocId === ambassadorDocId
@@ -307,11 +1119,40 @@ export function registerAmbassadorRoutes(
     // Strictly purchase-based commissions + awarded cash prizes (ZERO registration rewards)
     const totalRewards = roundInr(wallet.totalLifetimeEarnings);
     const achievementLevel = computeAchievementLevel(verifiedRefs.length, settings);
+    const approvedActsCount = Array.from(activitiesStore.values()).filter(
+      (a) => a.ambassadorDocId === ambassadorDocId && a.status === 'approved'
+    ).length;
+    const completedProjectsCount = verifiedRefs.filter((r) => Boolean(r.projectCompleted)).length;
+    const activeReferredStudents = verifiedRefs.filter(
+      (r) => Boolean(r.profileCompleted) || Boolean(r.projectCompleted) || r.status === 'converted'
+    ).length;
+    const performancePoints = getPointsBalance(ambassadorDocId);
+    const prevTier = amb.recognitionTier || 'member';
+    const recognitionTier = computeRecognitionTier(performancePoints, settings);
+    const minPts = Number(settings.completionMinPoints ?? 60);
+    const minActs = Number(settings.completionMinActivities ?? 2);
+    const computedCompletion: AmbassadorCompletionStatus =
+      amb.completionStatus === 'completed' || amb.completionStatus === 'incomplete'
+        ? amb.completionStatus
+        : performancePoints >= minPts && approvedActsCount >= minActs
+        ? 'eligible'
+        : 'in_progress';
 
     const updated: AmbassadorRecord = {
       ...amb,
+      cohortName: amb.cohortName || settings.cohortName,
+      joiningDate: amb.joiningDate || amb.createdAt,
+      programStartDate: amb.programStartDate || settings.cohortStartDate,
+      programEndDate: amb.programEndDate || settings.cohortEndDate,
+      designation: amb.designation || 'Student Ambassador',
+      completionStatus: computedCompletion,
+      recognitionTier,
       totalReferrals: eligibleRefs.length,
       verifiedRegistrations: verifiedRefs.length,
+      activeReferredStudents,
+      completedProjectsCount,
+      verifiedActivitiesCount: approvedActsCount,
+      performancePoints,
       successfulPaidConversions: eligibleComms.length,
       totalConversionRevenue: conversionRevenue,
       rewardsEarned: totalRewards,
@@ -328,16 +1169,85 @@ export function registerAmbassadorRoutes(
       updatedAt: new Date().toISOString(),
     };
 
+    const tierRank: Record<string, number> = { member: 0, active: 1, outstanding: 2, star: 3 };
+    if ((tierRank[recognitionTier] || 0) > (tierRank[prevTier] || 0) && updated.userId) {
+      notifyAmbassador({
+        userId: updated.userId,
+        eventKey: `amb_tier_${updated.id}_${recognitionTier}`,
+        title: `Recognition Tier Achieved: ${RECOGNITION_TIER_META[recognitionTier].label}`,
+        message: `Congratulations! With ${performancePoints} verified points, you have unlocked the ${RECOGNITION_TIER_META[recognitionTier].label} tier.`,
+        type: 'reward',
+        link: '/ambassador',
+      });
+    }
+
     ambassadorsStore.set(amb.id, updated);
     deps.saveJsonFile('ambassadors.json', Object.fromEntries(ambassadorsStore));
-    await mirror('ambassadors', updated.id, updated);
-
-    const board = buildPublicAmbassadorLeaderboard(Array.from(ambassadorsStore.values()), settings);
-    const entry = board.find((b) => b.ambassadorId === updated.ambassadorId);
-    if (entry && updated.status === 'active') {
-      await mirror('ambassador_leaderboard_public', sanitizeDocId(updated.ambassadorId, 'lb'), entry);
-    }
+    await mirror('ambassadors', updated.id, updated, bearerToken);
+    await syncLeaderboardEntry(updated, bearerToken);
     return updated;
+  };
+
+  // Backfill UID linkage on child records when an ambassador signs in later
+  const propagateAmbassadorUid = async (
+    amb: AmbassadorRecord,
+    uid: string,
+    bearerToken?: string
+  ) => {
+    const writes: Promise<any>[] = [];
+    for (const r of referralsStore.values()) {
+      if (r.ambassadorDocId === amb.id && !r.ambassadorUid) {
+        const updated = { ...r, ambassadorUid: uid, updatedAt: new Date().toISOString() };
+        referralsStore.set(r.id, updated);
+        writes.push(mirror('ambassador_referrals', r.id, updated, bearerToken));
+      }
+    }
+    for (const c of commissionsStore.values()) {
+      if (c.ambassadorDocId === amb.id && !c.ambassadorUid) {
+        const updated = { ...c, ambassadorUid: uid, updatedAt: new Date().toISOString() };
+        commissionsStore.set(c.id, updated);
+        writes.push(mirror('ambassador_commissions', c.id, updated, bearerToken));
+      }
+    }
+    for (const w of withdrawalsStore.values()) {
+      if (w.ambassadorDocId === amb.id && !w.ambassadorUid) {
+        const updated = { ...w, ambassadorUid: uid, updatedAt: new Date().toISOString() };
+        withdrawalsStore.set(w.id, updated);
+        writes.push(mirror('ambassador_withdrawals', w.id, updated, bearerToken));
+      }
+    }
+    for (const l of ledgerStore.values()) {
+      if (l.ambassadorDocId === amb.id && !l.ambassadorUid) {
+        const updated = { ...l, ambassadorUid: uid };
+        ledgerStore.set(l.id, updated);
+        writes.push(mirror('ambassador_ledger', l.id, updated, bearerToken));
+      }
+    }
+    for (const rw of rewardsStore.values()) {
+      if (rw.ambassadorDocId === amb.id && !rw.ambassadorUid) {
+        const updated = { ...rw, ambassadorUid: uid };
+        rewardsStore.set(rw.id, updated);
+        writes.push(mirror('ambassador_rewards', rw.id, updated, bearerToken));
+      }
+    }
+    for (const act of activitiesStore.values()) {
+      if (act.ambassadorDocId === amb.id && !act.ambassadorUid) {
+        const updated = { ...act, ambassadorUid: uid };
+        activitiesStore.set(act.id, updated);
+        writes.push(mirror('ambassador_activities', act.id, updated, bearerToken));
+      }
+    }
+    for (const pt of pointsStore.values()) {
+      if (pt.ambassadorDocId === amb.id && !pt.ambassadorUid) {
+        const updated = { ...pt, ambassadorUid: uid };
+        pointsStore.set(pt.id, updated);
+        writes.push(mirror('ambassador_points', pt.id, updated, bearerToken));
+      }
+    }
+    if (writes.length > 0) {
+      persistAll();
+      await Promise.all(writes);
+    }
   };
 
   // One-time idempotent migration: preserve existing converted referrals as commission records
@@ -345,11 +1255,7 @@ export function registerAmbassadorRoutes(
   (() => {
     let migrated = false;
     for (const ref of referralsStore.values()) {
-      if (
-        ref.status === 'converted' &&
-        ref.purchaseId &&
-        Number(ref.conversionAmount) > 0
-      ) {
+      if (ref.status === 'converted' && ref.purchaseId && Number(ref.conversionAmount) > 0) {
         const commId = `comm_${sanitizeDocId(ref.purchaseId, 'pur')}`;
         if (!commissionsStore.has(commId)) {
           const pct = settings.commissionPercent;
@@ -380,18 +1286,20 @@ export function registerAmbassadorRoutes(
         }
       }
     }
-    // Strip legacy rewardPerVerifiedInr from saved settings file immediately
     deps.saveJsonFile('ambassador_settings.json', settings);
     if (migrated) {
       deps.saveJsonFile('ambassador_commissions.json', Object.fromEntries(commissionsStore));
     }
-    // Recompute existing ambassador stats without legacy registration cash rewards
     for (const amb of ambassadorsStore.values()) {
       const refs = Array.from(referralsStore.values()).filter(
         (r) => r.ambassadorDocId === amb.id && r.status !== 'flagged_fraud'
       );
-      const verifiedCount = refs.filter((r) => r.status === 'verified' || r.status === 'converted').length;
-      const comms = Array.from(commissionsStore.values()).filter((c) => c.ambassadorDocId === amb.id);
+      const verifiedCount = refs.filter(
+        (r) => r.status === 'verified' || r.status === 'converted'
+      ).length;
+      const comms = Array.from(commissionsStore.values()).filter(
+        (c) => c.ambassadorDocId === amb.id
+      );
       const eligibleComms = comms.filter((c) => c.status !== 'reversed');
       const wallet = getWalletForAmbassador(amb.id);
       ambassadorsStore.set(amb.id, {
@@ -410,14 +1318,6 @@ export function registerAmbassadorRoutes(
     deps.saveJsonFile('ambassadors.json', Object.fromEntries(ambassadorsStore));
   })();
 
-  const findAmbassadorByCode = (code: string): AmbassadorRecord | undefined => {
-    const clean = sanitizeReferralCode(code);
-    if (!clean) return undefined;
-    return Array.from(ambassadorsStore.values()).find(
-      (a) => sanitizeReferralCode(a.referralCode) === clean
-    );
-  };
-
   const buildMonthlySalesReport = (): AmbassadorMonthlySaleRow[] => {
     const grouped = new Map<string, AmbassadorMonthlySaleRow>();
     for (const comm of commissionsStore.values()) {
@@ -427,7 +1327,7 @@ export function registerAmbassadorRoutes(
       const existing = grouped.get(key) || {
         monthKey: comm.monthKey,
         ambassadorDocId: comm.ambassadorDocId,
-        ambassadorId: comm.ambassadorId,
+        ambassadorId: amb?.ambassadorId || comm.ambassadorId,
         ambassadorName: amb?.name || comm.ambassadorId,
         college: amb?.college || '',
         salesCount: 0,
@@ -436,7 +1336,9 @@ export function registerAmbassadorRoutes(
       };
       existing.salesCount += 1;
       existing.revenueInr = roundInr(existing.revenueInr + (Number(comm.purchaseAmountInr) || 0));
-      existing.commissionInr = roundInr(existing.commissionInr + (Number(comm.commissionAmountInr) || 0));
+      existing.commissionInr = roundInr(
+        existing.commissionInr + (Number(comm.commissionAmountInr) || 0)
+      );
       grouped.set(key, existing);
     }
     return Array.from(grouped.values()).sort((a, b) => {
@@ -448,7 +1350,18 @@ export function registerAmbassadorRoutes(
   // =========================================================================
   // PUBLIC ENDPOINTS
   // =========================================================================
-  app.get('/api/ambassador/public-info', (_req, res) => {
+  app.get('/api/ambassador/public-info', async (_req, res) => {
+    if (deps.firestoreAdapter.isConfigured()) {
+      await Promise.all([
+        syncCollectionFromFirestore('ambassadors', ambassadorsStore, 'ambassadors.json'),
+        syncCollectionFromFirestore(
+          'ambassador_competitions',
+          competitionsStore,
+          'ambassador_competitions.json'
+        ),
+        syncSettingsFromFirestore(),
+      ]);
+    }
     const leaderboard = settings.leaderboardPublic
       ? buildPublicAmbassadorLeaderboard(Array.from(ambassadorsStore.values()), settings)
       : [];
@@ -457,7 +1370,9 @@ export function registerAmbassadorRoutes(
       .sort((a, b) => b.monthKey.localeCompare(a.monthKey));
     return res.json({
       settings,
-      totalActiveAmbassadors: Array.from(ambassadorsStore.values()).filter((a) => a.status === 'active').length,
+      totalActiveAmbassadors: Array.from(ambassadorsStore.values()).filter(
+        (a) => a.status === 'active'
+      ).length,
       leaderboard,
       competitions: activeCompetitions,
     });
@@ -465,22 +1380,113 @@ export function registerAmbassadorRoutes(
 
   app.get('/api/ambassador/leaderboard', async (req, res) => {
     const authUser = await deps.verifyFirebaseAuthRequest(req);
-    const isAdmin = authUser ? await deps.isServerAuthorizedAdminForRequest(req, authUser) : false;
+    const isAdmin = authUser
+      ? await deps.isServerAuthorizedAdminForRequest(req, authUser)
+      : false;
+    const bearerToken = extractBearerToken(req);
+
+    if (deps.firestoreAdapter.isConfigured()) {
+      await Promise.all([
+        syncCollectionFromFirestore('ambassadors', ambassadorsStore, 'ambassadors.json'),
+        syncCollectionFromFirestore('ambassador_points', pointsStore, 'ambassador_points.json'),
+        syncCollectionFromFirestore('ambassador_activities', activitiesStore, 'ambassador_activities.json'),
+        syncCollectionFromFirestore('ambassador_commissions', commissionsStore, 'ambassador_commissions.json'),
+        syncSettingsFromFirestore(),
+      ]);
+    } else if (typeof deps.firestoreAdapter.listDocuments === 'function' && isAdmin && bearerToken) {
+      await Promise.all([
+        syncCollectionFromFirestore('ambassadors', ambassadorsStore, 'ambassadors.json', bearerToken),
+        syncCollectionFromFirestore('ambassador_points', pointsStore, 'ambassador_points.json', bearerToken),
+        syncCollectionFromFirestore('ambassador_activities', activitiesStore, 'ambassador_activities.json', bearerToken),
+        syncCollectionFromFirestore('ambassador_commissions', commissionsStore, 'ambassador_commissions.json', bearerToken),
+        syncSettingsFromFirestore(bearerToken),
+      ]);
+    }
+
     if (!settings.leaderboardPublic && !isAdmin) {
       return res.json({
         leaderboardPublic: false,
         entries: [],
+        availableColleges: [],
+        availableCohorts: [],
         message: 'The ambassador leaderboard is currently hidden by administrators.',
       });
     }
-    const entries = buildPublicAmbassadorLeaderboard(Array.from(ambassadorsStore.values()), settings);
+
+    const scope = String(req.query.scope || 'overall').toLowerCase();
+    const monthFilter = /^\d{4}-\d{2}$/.test(String(req.query.month || ''))
+      ? String(req.query.month)
+      : getMonthKey();
+    const collegeFilter = String(req.query.college || '').trim().toLowerCase();
+    const cohortFilter = String(req.query.cohort || '').trim().toLowerCase();
+
+    const activeAll = Array.from(ambassadorsStore.values()).filter((a) => a.status === 'active');
+    const availableColleges = Array.from(
+      new Set(activeAll.map((a) => String(a.college || '').trim()).filter(Boolean))
+    ).sort((a, b) => a.localeCompare(b));
+    const availableCohorts = Array.from(
+      new Set(
+        activeAll
+          .map((a) => String(a.cohortName || settings.cohortName || '').trim())
+          .filter(Boolean)
+      )
+    ).sort((a, b) => b.localeCompare(a));
+
+    let entries: AmbassadorLeaderboardEntry[];
+    if (scope === 'monthly') {
+      const monthRows = activeAll.map((a) => {
+        const monthPts = Array.from(pointsStore.values())
+          .filter((p) => p.ambassadorDocId === a.id && p.monthKey === monthFilter)
+          .reduce((s, p) => s + (Number(p.points) || 0), 0);
+        const monthActs = Array.from(activitiesStore.values()).filter(
+          (act) => act.ambassadorDocId === a.id && act.status === 'approved' && act.monthKey === monthFilter
+        ).length;
+        const monthComms = Array.from(commissionsStore.values()).filter(
+          (c) => c.ambassadorDocId === a.id && c.status !== 'reversed' && c.monthKey === monthFilter
+        );
+        const monthRev = roundInr(
+          monthComms.reduce((s, c) => s + (Number(c.purchaseAmountInr) || 0), 0)
+        );
+        return {
+          ...a,
+          performancePoints: Math.max(0, Math.round(monthPts)),
+          verifiedActivitiesCount: monthActs,
+          successfulPaidConversions: monthComms.length,
+          totalConversionRevenue: monthRev,
+        };
+      });
+      entries = buildPublicAmbassadorLeaderboard(monthRows, settings);
+    } else {
+      entries = buildPublicAmbassadorLeaderboard(activeAll, settings);
+    }
+
+    if (scope === 'college' && collegeFilter) {
+      entries = entries.filter((e) => e.college.toLowerCase().includes(collegeFilter));
+    } else if (collegeFilter) {
+      entries = entries.filter((e) => e.college.toLowerCase().includes(collegeFilter));
+    }
+    if (scope === 'cohort' && cohortFilter) {
+      entries = entries.filter((e) => (e.cohortName || '').toLowerCase() === cohortFilter);
+    } else if (cohortFilter) {
+      entries = entries.filter((e) => (e.cohortName || '').toLowerCase() === cohortFilter);
+    }
+
+    entries = entries.map((e, idx) => ({ ...e, rank: idx + 1 }));
+
     return res.json({
       leaderboardPublic: settings.leaderboardPublic,
+      scope,
+      monthKey: scope === 'monthly' ? monthFilter : undefined,
+      availableColleges,
+      availableCohorts,
       entries,
     });
   });
 
-  app.get('/api/ambassador/validate-code/:code', deps.lookupRateLimiter, (req, res) => {
+  app.get('/api/ambassador/validate-code/:code', deps.lookupRateLimiter, async (req, res) => {
+    if (deps.firestoreAdapter.isConfigured()) {
+      await syncCollectionFromFirestore('ambassadors', ambassadorsStore, 'ambassadors.json');
+    }
     const amb = findAmbassadorByCode(String(req.params.code || ''));
     if (!amb || amb.status !== 'active') {
       return res.json({ valid: false });
@@ -493,28 +1499,67 @@ export function registerAmbassadorRoutes(
     });
   });
 
-  app.get('/api/ambassador/certificates/verify/:certificateId', deps.lookupRateLimiter, (req, res) => {
-    const certId = String(req.params.certificateId || '').trim().toUpperCase();
-    const cert = Array.from(certificatesStore.values()).find(
-      (c) => c.certificateId.toUpperCase() === certId
-    );
-    if (!cert) {
-      return res.status(404).json({ valid: false, error: 'Ambassador certificate not found.' });
+  app.get(
+    '/api/ambassador/certificates/verify/:certificateId',
+    deps.lookupRateLimiter,
+    async (req, res) => {
+      const certId = String(req.params.certificateId || '').trim().toUpperCase();
+      let cert = Array.from(certificatesStore.values()).find(
+        (c) => c.certificateId.toUpperCase() === certId
+      );
+      if (!cert && deps.firestoreAdapter.isConfigured()) {
+        await syncCollectionFromFirestore(
+          'ambassador_certificates',
+          certificatesStore,
+          'ambassador_certificates.json'
+        );
+        cert = Array.from(certificatesStore.values()).find(
+          (c) => c.certificateId.toUpperCase() === certId
+        );
+      }
+      if (!cert) {
+        return res.status(404).json({ valid: false, error: 'Ambassador certificate not found.' });
+      }
+      return res.json({
+        valid: cert.status === 'active',
+        certificate: cert,
+      });
     }
-    return res.json({
-      valid: cert.status === 'active',
-      certificate: cert,
-    });
-  });
+  );
 
   app.post('/api/ambassador/apply', deps.lookupRateLimiter, async (req, res) => {
     try {
+      const authUser = await deps.verifyFirebaseAuthRequest(req);
+      const bearerToken = extractBearerToken(req);
+
+      if (deps.firestoreAdapter.isConfigured()) {
+        await Promise.all([
+          syncSettingsFromFirestore(),
+          syncCollectionFromFirestore(
+            'ambassador_applications',
+            applicationsStore,
+            'ambassador_applications.json'
+          ),
+        ]);
+      } else if (authUser && bearerToken && typeof deps.firestoreAdapter.queryByField === 'function') {
+        const ownApps = await deps.firestoreAdapter.queryByField<AmbassadorApplication>(
+          'ambassador_applications',
+          'applicantUid',
+          authUser.uid,
+          { bearerToken }
+        );
+        if (ownApps.ok) {
+          mergeRemoteDocs(applicationsStore, ownApps.docs, 'ambassador_applications.json');
+        }
+        await syncSettingsFromFirestore(bearerToken);
+      }
+
       if (!settings.programOpen) {
         return res.status(403).json({
           error: 'Ambassador applications are currently closed. Please check back soon.',
         });
       }
-      const authUser = await deps.verifyFirebaseAuthRequest(req);
+
       const body = req.body || {};
       const email = String(body.email || authUser?.email || '').trim().toLowerCase();
       const draft: Partial<AmbassadorApplication> = {
@@ -564,6 +1609,7 @@ export function registerAmbassadorRoutes(
         yearSemester: draft.yearSemester!,
         linkedinUrl: draft.linkedinUrl || '',
         motivation: draft.motivation!,
+        cohortName: settings.cohortName || DEFAULT_AMBASSADOR_SETTINGS.cohortName,
         status: 'pending',
         createdAt: now,
         updatedAt: now,
@@ -571,10 +1617,16 @@ export function registerAmbassadorRoutes(
 
       applicationsStore.set(appId, record);
       deps.saveJsonFile('ambassador_applications.json', Object.fromEntries(applicationsStore));
-      await mirror('ambassador_applications', appId, record);
+
+      // Write to Firestore using service account OR signed-in applicant's token (matches firestore.rules)
+      const writeResult = await mirror('ambassador_applications', appId, record, bearerToken);
 
       return res.status(201).json({
         success: true,
+        firestoreSynced: writeResult.ok,
+        storageWarning: writeResult.ok
+          ? undefined
+          : 'Application saved locally, but Firestore sync did not complete. Please sign in and ensure server Firestore credentials are configured.',
         message: 'Application submitted! Our team will review it and notify you once approved.',
         application: record,
       });
@@ -591,9 +1643,12 @@ export function registerAmbassadorRoutes(
     if (!authUser) {
       return res.status(401).json({ error: 'Authentication required.' });
     }
+    const bearerToken = extractBearerToken(req);
+    await syncUserScopeFromFirestore(authUser, bearerToken);
+
     const email = String(authUser.email || '').trim().toLowerCase();
 
-    const application =
+    let application =
       Array.from(applicationsStore.values())
         .filter(
           (a) =>
@@ -602,20 +1657,35 @@ export function registerAmbassadorRoutes(
         )
         .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0] || null;
 
+    if (application && !application.applicantUid && deps.firestoreAdapter.isConfigured()) {
+      application = {
+        ...application,
+        applicantUid: authUser.uid,
+        updatedAt: new Date().toISOString(),
+      };
+      applicationsStore.set(application.id, application);
+      deps.saveJsonFile('ambassador_applications.json', Object.fromEntries(applicationsStore));
+      await mirror('ambassador_applications', application.id, application);
+    }
+
     let ambassador =
       Array.from(ambassadorsStore.values()).find(
         (a) => (a.userId && a.userId === authUser.uid) || (email && a.email.toLowerCase() === email)
       ) || null;
 
-    if (ambassador && !ambassador.userId) {
+    if (ambassador && !ambassador.userId && deps.firestoreAdapter.isConfigured()) {
       ambassador = { ...ambassador, userId: authUser.uid, updatedAt: new Date().toISOString() };
       ambassadorsStore.set(ambassador.id, ambassador);
       deps.saveJsonFile('ambassadors.json', Object.fromEntries(ambassadorsStore));
       await mirror('ambassadors', ambassador.id, ambassador);
+      await propagateAmbassadorUid(ambassador, authUser.uid);
     }
 
     if (ambassador) {
-      ambassador = await recomputeAmbassadorStats(ambassador.id);
+      ambassador = await recomputeAmbassadorStats(
+        ambassador.id,
+        deps.firestoreAdapter.isConfigured() ? undefined : undefined
+      );
     }
 
     const referrals = ambassador
@@ -651,19 +1721,66 @@ export function registerAmbassadorRoutes(
       : [];
 
     const competitions = Array.from(competitionsStore.values())
-      .filter((c) => c.status === 'active' || c.status === 'completed')
+      .filter((c) => (c.status === 'active' || c.status === 'completed') && c.approvedForDisplay !== false)
       .sort((a, b) => b.monthKey.localeCompare(a.monthKey));
+
+    const activities = ambassador
+      ? Array.from(activitiesStore.values())
+          .filter((a) => a.ambassadorDocId === ambassador!.id)
+          .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+      : [];
+
+    const pointsHistory = ambassador
+      ? Array.from(pointsStore.values())
+          .filter((p) => p.ambassadorDocId === ambassador!.id)
+          .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+      : [];
+
+    const certificates = ambassador
+      ? Array.from(certificatesStore.values())
+          .filter((c) => c.ambassadorDocId === ambassador!.id)
+          .sort((a, b) => Date.parse(b.issuedAt) - Date.parse(a.issuedAt))
+      : [];
+
+    const achievements = ambassador
+      ? computeAmbassadorAchievements(ambassador, activities, certificates, settings)
+      : [];
 
     const wallet = ambassador ? getWalletForAmbassador(ambassador.id) : null;
 
-    const board = buildPublicAmbassadorLeaderboard(Array.from(ambassadorsStore.values()), settings);
+    const board = buildPublicAmbassadorLeaderboard(
+      Array.from(ambassadorsStore.values()),
+      settings
+    );
     const rankEntry = ambassador
       ? board.find((b) => b.ambassadorId === ambassador!.ambassadorId)
       : undefined;
 
-    const certificate = ambassador?.certificateId
-      ? Array.from(certificatesStore.values()).find((c) => c.certificateId === ambassador!.certificateId) || null
-      : null;
+    const certificate =
+      certificates.find((c) => c.status === 'active') ||
+      (ambassador?.certificateId
+        ? Array.from(certificatesStore.values()).find(
+            (c) => c.certificateId === ambassador!.certificateId
+          ) || null
+        : null);
+
+    // Program ending soon notification (idempotent, triggers once within 14 days of cohort end)
+    if (ambassador && ambassador.status === 'active' && ambassador.userId && ambassador.programEndDate) {
+      const endMs = Date.parse(ambassador.programEndDate);
+      const diffDays = (endMs - Date.now()) / 86400_000;
+      if (Number.isFinite(diffDays) && diffDays >= 0 && diffDays <= 14) {
+        notifyAmbassador({
+          userId: ambassador.userId,
+          eventKey: `amb_ending_${ambassador.id}_${ambassador.programEndDate}`,
+          title: 'Program Ending Soon',
+          message: `Your ${ambassador.cohortName || settings.cohortName} cohort wraps up on ${new Date(
+            ambassador.programEndDate
+          ).toLocaleDateString('en-IN')}. Submit remaining campus activities before final review.`,
+          type: 'reminder',
+          link: '/ambassador',
+        });
+      }
+    }
 
     return res.json({
       application,
@@ -675,11 +1792,135 @@ export function registerAmbassadorRoutes(
       ledger,
       rewards,
       competitions,
+      activities,
+      pointsHistory,
+      certificates,
+      achievements,
       leaderboardRank: rankEntry?.rank ?? null,
       totalActiveAmbassadors: board.length,
       certificate,
       settings,
     });
+  });
+
+  // Ambassador Activity Submission endpoints
+  app.get('/api/ambassador/activities', async (req, res) => {
+    const authUser = await deps.verifyFirebaseAuthRequest(req);
+    if (!authUser) {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+    const bearerToken = extractBearerToken(req);
+    await syncUserScopeFromFirestore(authUser, bearerToken);
+    const email = String(authUser.email || '').trim().toLowerCase();
+    const amb = Array.from(ambassadorsStore.values()).find(
+      (a) => (a.userId && a.userId === authUser.uid) || (email && a.email.toLowerCase() === email)
+    );
+    if (!amb) {
+      return res.status(403).json({ error: 'Approved ambassador account required.' });
+    }
+    const list = Array.from(activitiesStore.values())
+      .filter((a) => a.ambassadorDocId === amb.id)
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+    return res.json({ activities: list });
+  });
+
+  app.post('/api/ambassador/activities', deps.paymentRateLimiter, async (req, res) => {
+    try {
+      const authUser = await deps.verifyFirebaseAuthRequest(req);
+      if (!authUser) {
+        return res.status(401).json({ error: 'Authentication required.' });
+      }
+      const bearerToken = extractBearerToken(req);
+      await syncUserScopeFromFirestore(authUser, bearerToken);
+
+      const email = String(authUser.email || '').trim().toLowerCase();
+      const amb = Array.from(ambassadorsStore.values()).find(
+        (a) => (a.userId && a.userId === authUser.uid) || (email && a.email.toLowerCase() === email)
+      );
+      if (!amb) {
+        return res.status(403).json({ error: 'Only approved student ambassadors can submit activities.' });
+      }
+      if (amb.status !== 'active') {
+        return res.status(403).json({ error: 'Suspended ambassadors cannot submit activities.' });
+      }
+
+      const body = req.body || {};
+      const validationError = validateActivitySubmission({
+        title: body.title,
+        type: body.type,
+        description: body.description,
+        activityDate: body.activityDate,
+        studentsReached: body.studentsReached,
+        evidenceUrl: body.evidenceUrl,
+      });
+      if (validationError) {
+        return res.status(400).json({ error: validationError });
+      }
+
+      const cleanTitle = String(body.title).trim().slice(0, 160);
+      const cleanType = body.type as AmbassadorActivityType;
+      const cleanDate = String(body.activityDate).trim().slice(0, 10);
+      const fingerprint = crypto
+        .createHash('sha256')
+        .update(`${amb.id}|${cleanType}|${cleanTitle.toLowerCase()}|${cleanDate}`)
+        .digest('hex')
+        .slice(0, 24);
+
+      const duplicate = Array.from(activitiesStore.values()).find(
+        (a) =>
+          a.ambassadorDocId === amb.id &&
+          a.fingerprint === fingerprint &&
+          a.status !== 'rejected'
+      );
+      if (duplicate) {
+        return res.status(409).json({
+          error: 'An identical activity submission for this date already exists and cannot be submitted twice.',
+          activity: duplicate,
+        });
+      }
+
+      const now = new Date().toISOString();
+      const id = `act_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+      const record: AmbassadorActivityRecord = {
+        id,
+        ambassadorDocId: amb.id,
+        ambassadorId: amb.ambassadorId,
+        ambassadorUid: amb.userId || authUser.uid,
+        ambassadorName: amb.name,
+        college: amb.college,
+        cohortName: amb.cohortName || settings.cohortName,
+        title: cleanTitle,
+        type: cleanType,
+        description: String(body.description).trim().slice(0, 2000),
+        activityDate: cleanDate,
+        studentsReached:
+          body.studentsReached !== undefined && body.studentsReached !== ''
+            ? Math.max(0, Math.floor(Number(body.studentsReached) || 0))
+            : undefined,
+        evidenceUrl: String(body.evidenceUrl || '').trim().slice(0, 500) || undefined,
+        notes: String(body.notes || '').trim().slice(0, 500) || undefined,
+        status: 'pending_review',
+        pointsAwarded: 0,
+        fingerprint,
+        monthKey: getMonthKey(cleanDate),
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      activitiesStore.set(id, record);
+      deps.saveJsonFile('ambassador_activities.json', Object.fromEntries(activitiesStore));
+      const writeRes = await mirror('ambassador_activities', id, record);
+
+      return res.status(201).json({
+        success: true,
+        firestoreSynced: writeRes.ok,
+        storageWarning: writeRes.ok ? undefined : writeRes.error,
+        message: 'Activity submitted for administrator review. Points are awarded once verified.',
+        activity: record,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Unable to submit activity.' });
+    }
   });
 
   app.post('/api/ambassador/referrals/attribute', deps.paymentRateLimiter, async (req, res) => {
@@ -688,6 +1929,17 @@ export function registerAmbassadorRoutes(
       if (!authUser) {
         return res.status(401).json({ error: 'Authentication required to attribute referral.' });
       }
+      if (deps.firestoreAdapter.isConfigured()) {
+        await Promise.all([
+          syncCollectionFromFirestore('ambassadors', ambassadorsStore, 'ambassadors.json'),
+          syncCollectionFromFirestore(
+            'ambassador_referrals',
+            referralsStore,
+            'ambassador_referrals.json'
+          ),
+        ]);
+      }
+
       const cleanCode = sanitizeReferralCode(req.body?.referralCode);
       if (!cleanCode) {
         return res.status(400).json({ error: 'Referral code is required.' });
@@ -739,11 +1991,12 @@ export function registerAmbassadorRoutes(
 
       referralsStore.set(refId, referral);
       deps.saveJsonFile('ambassador_referrals.json', Object.fromEntries(referralsStore));
-      await mirror('ambassador_referrals', refId, referral);
+      const writeRes = await mirror('ambassador_referrals', refId, referral);
       await recomputeAmbassadorStats(amb.id);
 
       return res.json({
         attributed: true,
+        firestoreSynced: writeRes.ok,
         status: referral.status,
         ambassadorName: amb.name,
         referral: sanitizeReferralForAmbassador(referral),
@@ -759,6 +2012,9 @@ export function registerAmbassadorRoutes(
       if (!authUser) {
         return res.status(401).json({ error: 'Authentication required.' });
       }
+      const bearerToken = extractBearerToken(req);
+      await syncUserScopeFromFirestore(authUser, bearerToken);
+
       const email = String(authUser.email || '').trim().toLowerCase();
       const amb = Array.from(ambassadorsStore.values()).find(
         (a) => (a.userId && a.userId === authUser.uid) || (email && a.email.toLowerCase() === email)
@@ -838,10 +2094,14 @@ export function registerAmbassadorRoutes(
 
       withdrawalsStore.set(id, record);
       deps.saveJsonFile('ambassador_withdrawals.json', Object.fromEntries(withdrawalsStore));
-      await mirror('ambassador_withdrawals', id, record);
+      const writeRes = await mirror('ambassador_withdrawals', id, record);
 
       return res.status(201).json({
         success: true,
+        firestoreSynced: writeRes.ok,
+        storageWarning: writeRes.ok
+          ? undefined
+          : 'Withdrawal request saved locally, but Firestore sync failed. Ensure FIREBASE_SERVICE_ACCOUNT_JSON is configured.',
         message: `Withdrawal request for ₹${amountInr} submitted for admin review. Balance will be deducted once paid.`,
         withdrawal: sanitizeWithdrawalForAmbassador(record),
         wallet: getWalletForAmbassador(amb.id),
@@ -857,25 +2117,51 @@ export function registerAmbassadorRoutes(
   const requireAdmin = async (
     req: express.Request,
     res: express.Response
-  ): Promise<AmbassadorAuthUser | null> => {
+  ): Promise<{ user: AmbassadorAuthUser; bearerToken?: string } | null> => {
     const authUser = await deps.verifyFirebaseAuthRequest(req);
     if (!authUser || !(await deps.isServerAuthorizedAdminForRequest(req, authUser))) {
       res.status(403).json({ error: 'Authorized administrator access required.' });
       return null;
     }
-    return authUser;
+    return { user: authUser, bearerToken: extractBearerToken(req) };
   };
 
   app.get('/api/ambassador/admin/overview', async (req, res) => {
-    if (!(await requireAdmin(req, res))) return;
-    await releaseMaturedCommissions();
+    const adminCtx = await requireAdmin(req, res);
+    if (!adminCtx) return;
+
+    const storageStatus = await syncAllFromFirestore(adminCtx.bearerToken);
+    await releaseMaturedCommissions(undefined, adminCtx.bearerToken);
 
     const applications = Array.from(applicationsStore.values()).sort(
       (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)
     );
     const ambassadors = Array.from(ambassadorsStore.values())
-      .map((a) => ({ ...a, wallet: getWalletForAmbassador(a.id) }))
+      .map((a) => {
+        const wallet = getWalletForAmbassador(a.id);
+        const refs = Array.from(referralsStore.values()).filter(
+          (r) => r.ambassadorDocId === a.id && r.status !== 'flagged_fraud'
+        );
+        const verifiedRefs = refs.filter((r) => r.status === 'verified' || r.status === 'converted');
+        const eligibleComms = Array.from(commissionsStore.values()).filter(
+          (c) => c.ambassadorDocId === a.id && c.status !== 'reversed'
+        );
+        const conversionRevenue = roundInr(
+          eligibleComms.reduce((sum, c) => sum + (Number(c.purchaseAmountInr) || 0), 0)
+        );
+        return {
+          ...a,
+          totalReferrals: refs.length,
+          verifiedRegistrations: verifiedRefs.length,
+          successfulPaidConversions: eligibleComms.length,
+          totalConversionRevenue: conversionRevenue,
+          rewardsEarned: wallet.totalLifetimeEarnings,
+          wallet,
+          achievementLevel: computeAchievementLevel(verifiedRefs.length, settings),
+        };
+      })
       .sort((a, b) => (b.totalConversionRevenue || 0) - (a.totalConversionRevenue || 0));
+
     const referrals = Array.from(referralsStore.values()).sort(
       (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)
     );
@@ -897,6 +2183,15 @@ export function registerAmbassadorRoutes(
     const rewards = Array.from(rewardsStore.values()).sort(
       (a, b) => Date.parse(b.awardedAt) - Date.parse(a.awardedAt)
     );
+    const activities = Array.from(activitiesStore.values()).sort(
+      (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)
+    );
+    const pointsHistory = Array.from(pointsStore.values()).sort(
+      (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)
+    );
+    const auditLogs = Array.from(auditLogsStore.values())
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+      .slice(0, 300);
     const monthlySales = buildMonthlySalesReport();
 
     return res.json({
@@ -909,18 +2204,126 @@ export function registerAmbassadorRoutes(
       ledger,
       competitions,
       rewards,
+      activities,
+      pointsHistory,
+      auditLogs,
       monthlySales,
       settings,
       leaderboard: buildPublicAmbassadorLeaderboard(ambassadors, settings),
+      storageStatus,
+    });
+  });
+
+  app.get('/api/ambassador/admin/ambassadors/:id', async (req, res) => {
+    const adminCtx = await requireAdmin(req, res);
+    if (!adminCtx) return;
+
+    const storageStatus = await syncAllFromFirestore(adminCtx.bearerToken);
+    const requestedId = String(req.params.id || '').trim();
+    const resolved = resolveAmbassadorByAnyId(requestedId);
+    if (!resolved) {
+      return res.status(404).json({
+        error: `Ambassador not found for identifier "${requestedId}".`,
+        storageStatus,
+      });
+    }
+
+    const ambId = resolved.ambassador.id;
+    const ambassador = (await recomputeAmbassadorStats(ambId, adminCtx.bearerToken)) || resolved.ambassador;
+
+    const application =
+      (ambassador.applicationId && applicationsStore.get(ambassador.applicationId)) ||
+      Array.from(applicationsStore.values()).find(
+        (a) =>
+          (ambassador.userId && a.applicantUid === ambassador.userId) ||
+          (ambassador.email && a.email.toLowerCase() === ambassador.email.toLowerCase())
+      ) ||
+      null;
+
+    const referrals = Array.from(referralsStore.values())
+      .filter((r) => r.ambassadorDocId === ambId)
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+
+    const commissions = Array.from(commissionsStore.values())
+      .filter((c) => c.ambassadorDocId === ambId)
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+
+    const withdrawals = Array.from(withdrawalsStore.values())
+      .filter((w) => w.ambassadorDocId === ambId)
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+
+    const ledger = Array.from(ledgerStore.values())
+      .filter((l) => l.ambassadorDocId === ambId)
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+
+    const rewards = Array.from(rewardsStore.values())
+      .filter((r) => r.ambassadorDocId === ambId)
+      .sort((a, b) => Date.parse(b.awardedAt) - Date.parse(a.awardedAt));
+
+    const activities = Array.from(activitiesStore.values())
+      .filter((a) => a.ambassadorDocId === ambId)
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+
+    const pointsHistory = Array.from(pointsStore.values())
+      .filter((p) => p.ambassadorDocId === ambId)
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+
+    const certificates = Array.from(certificatesStore.values())
+      .filter((c) => c.ambassadorDocId === ambId)
+      .sort((a, b) => Date.parse(b.issuedAt) - Date.parse(a.issuedAt));
+
+    const auditLogs = Array.from(auditLogsStore.values())
+      .filter((l) => l.ambassadorDocId === ambId || l.targetId === ambId)
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+
+    const certificate =
+      certificates.find((c) => c.status === 'active') ||
+      (ambassador.certificateId
+        ? Array.from(certificatesStore.values()).find(
+            (c) => c.certificateId === ambassador.certificateId
+          ) || null
+        : null);
+
+    return res.json({
+      ambassador: { ...ambassador, wallet: getWalletForAmbassador(ambId) },
+      application,
+      referrals,
+      commissions,
+      wallet: getWalletForAmbassador(ambId),
+      withdrawals,
+      ledger,
+      rewards,
+      activities,
+      pointsHistory,
+      certificates,
+      auditLogs,
+      certificate,
+      matchedBy: resolved.matchedBy,
+      storageStatus,
     });
   });
 
   app.post('/api/ambassador/admin/applications/:id/review', async (req, res) => {
-    const admin = await requireAdmin(req, res);
-    if (!admin) return;
+    const adminCtx = await requireAdmin(req, res);
+    if (!adminCtx) return;
+    const { user: admin, bearerToken } = adminCtx;
+
+    await Promise.all([
+      syncCollectionFromFirestore(
+        'ambassador_applications',
+        applicationsStore,
+        'ambassador_applications.json',
+        bearerToken
+      ),
+      syncCollectionFromFirestore('ambassadors', ambassadorsStore, 'ambassadors.json', bearerToken),
+    ]);
+
     const appId = String(req.params.id || '').trim();
-    const application = applicationsStore.get(appId);
-    if (!application) return res.status(404).json({ error: 'Application not found.' });
+    const application = findApplicationByAnyId(appId);
+    if (!application) {
+      return res.status(404).json({ error: `Application "${appId}" not found.` });
+    }
+
     const { decision, adminNote, customAmbassadorId, customReferralCode } = req.body || {};
     if (decision !== 'approve' && decision !== 'reject') {
       return res.status(400).json({ error: 'Decision must be "approve" or "reject".' });
@@ -928,6 +2331,12 @@ export function registerAmbassadorRoutes(
     const now = new Date().toISOString();
 
     if (decision === 'reject') {
+      if (application.status === 'approved') {
+        return res.status(409).json({
+          error:
+            'This application is already approved. Suspend the ambassador profile instead of rejecting the application.',
+        });
+      }
       const updatedApp: AmbassadorApplication = {
         ...application,
         status: 'rejected',
@@ -936,66 +2345,138 @@ export function registerAmbassadorRoutes(
         reviewedAt: now,
         updatedAt: now,
       };
-      applicationsStore.set(appId, updatedApp);
+      applicationsStore.set(application.id, updatedApp);
       persistAll();
-      await mirror('ambassador_applications', appId, updatedApp);
-      return res.json({ success: true, application: updatedApp });
+      const writeApp = await mirror('ambassador_applications', application.id, updatedApp, bearerToken);
+      await appendAuditLog({
+        action: 'application_rejected',
+        actor: admin,
+        targetType: 'application',
+        targetId: application.id,
+        summary: `Rejected ambassador application for ${application.fullName} (${application.email}).`,
+        reason: updatedApp.adminNote,
+        bearerToken,
+      });
+      notifyAmbassador({
+        userId: application.applicantUid,
+        eventKey: `amb_app_rejected_${application.id}`,
+        title: 'Ambassador Application Update',
+        message: `Thank you for applying to ${settings.programName}. Your application was not approved this cycle.${updatedApp.adminNote ? ` Note: ${updatedApp.adminNote}` : ''}`,
+        type: 'status',
+        link: '/ambassador',
+      });
+      return res.json({
+        success: true,
+        firestoreSynced: writeApp.ok,
+        storageWarning: writeApp.ok ? undefined : writeApp.error,
+        application: updatedApp,
+      });
     }
 
-    const seq = ambassadorsStore.size + 1;
+    // APPROVE — strictly idempotent to prevent duplicate ambassador profiles
+    const existingAmb = findExistingAmbassadorForApplication(application);
+    if (existingAmb) {
+      const linkedToDifferentApp =
+        existingAmb.applicationId && existingAmb.applicationId !== application.id;
+      if (linkedToDifferentApp) {
+        return res.status(409).json({
+          error: `An ambassador profile (${existingAmb.ambassadorId}) already exists for this student account.`,
+          ambassador: existingAmb,
+        });
+      }
+      // Already approved for this application — preserve existing ID, code & stats without duplicating
+      const updatedApp: AmbassadorApplication = {
+        ...application,
+        status: 'approved',
+        assignedAmbassadorId: existingAmb.ambassadorId,
+        assignedReferralCode: existingAmb.referralCode,
+        adminNote: String(adminNote || application.adminNote || '').trim().slice(0, 500) || undefined,
+        reviewedBy: application.reviewedBy || admin.email || admin.uid,
+        reviewedAt: application.reviewedAt || now,
+        updatedAt: now,
+      };
+      applicationsStore.set(application.id, updatedApp);
+      persistAll();
+      await mirror('ambassador_applications', application.id, updatedApp, bearerToken);
+      const freshAmb = (await recomputeAmbassadorStats(existingAmb.id, bearerToken)) || existingAmb;
+      return res.json({
+        success: true,
+        alreadyApproved: true,
+        application: updatedApp,
+        ambassador: freshAmb,
+      });
+    }
+
     const requestedId = String(customAmbassadorId || '').trim().toUpperCase();
-    const ambassadorId = requestedId || generateAmbassadorId(seq);
+    const ambassadorId = requestedId || generateNextAmbassadorId();
     const duplicateId = Array.from(ambassadorsStore.values()).find(
-      (a) => a.ambassadorId.toUpperCase() === ambassadorId && a.applicationId !== appId
+      (a) => a.ambassadorId.toUpperCase() === ambassadorId
     );
     if (duplicateId) {
-      return res.status(409).json({ error: `Ambassador ID "${ambassadorId}" is already assigned.` });
+      return res.status(409).json({
+        error: `Ambassador ID "${ambassadorId}" is already assigned to another ambassador.`,
+      });
     }
 
     const requestedCode = sanitizeReferralCode(customReferralCode);
-    let referralCode = requestedCode || generateAmbassadorCode(application.fullName, seq);
-    while (findAmbassadorByCode(referralCode)) {
-      referralCode = generateAmbassadorCode(
-        application.fullName,
-        seq + Math.floor(Math.random() * 89 + 10)
-      );
+    if (requestedCode && findAmbassadorByCode(requestedCode)) {
+      return res.status(409).json({
+        error: `Referral code "${requestedCode}" is already assigned to another ambassador.`,
+      });
     }
 
-    const docId = sanitizeDocId(application.applicantUid || `amb-${ambassadorId}`, 'amb');
-    const existingAmb = ambassadorsStore.get(docId);
-    const ambassador: AmbassadorRecord = existingAmb
-      ? {
-          ...existingAmb,
-          ambassadorId,
-          referralCode: requestedCode || existingAmb.referralCode,
-          status: 'active',
-          updatedAt: now,
-        }
-      : {
-          id: docId,
-          ambassadorId,
-          userId: application.applicantUid,
-          applicationId: application.id,
-          name: application.fullName,
-          email: application.email,
-          phone: application.phone,
-          college: application.college,
-          university: application.university,
-          department: application.department,
-          yearSemester: application.yearSemester,
-          linkedinUrl: application.linkedinUrl,
-          referralCode,
-          status: 'active',
-          totalReferrals: 0,
-          verifiedRegistrations: 0,
-          successfulPaidConversions: 0,
-          totalConversionRevenue: 0,
-          rewardsEarned: 0,
-          achievementLevel: 'starter',
-          badges: [],
-          createdAt: now,
-          updatedAt: now,
-        };
+    const nextSeq = ambassadorsStore.size + 1;
+    let referralCode = requestedCode || generateAmbassadorCode(application.fullName, nextSeq);
+    let attempts = 0;
+    while (findAmbassadorByCode(referralCode) && attempts < 25) {
+      referralCode = generateAmbassadorCode(
+        application.fullName,
+        nextSeq + Math.floor(Math.random() * 89 + 10)
+      );
+      attempts += 1;
+    }
+
+    // Stable Firestore document ID — NEVER derived from mutable custom Ambassador ID
+    const docId = application.applicantUid
+      ? sanitizeDocId(application.applicantUid, 'amb')
+      : sanitizeDocId(`amb_app_${application.id}`, 'amb');
+
+    const ambassador: AmbassadorRecord = {
+      id: docId,
+      ambassadorId,
+      userId: application.applicantUid,
+      applicationId: application.id,
+      name: application.fullName,
+      email: application.email,
+      phone: application.phone,
+      college: application.college,
+      university: application.university,
+      department: application.department,
+      yearSemester: application.yearSemester,
+      linkedinUrl: application.linkedinUrl,
+      referralCode,
+      status: 'active',
+      cohortName: application.cohortName || settings.cohortName || DEFAULT_AMBASSADOR_SETTINGS.cohortName,
+      joiningDate: now,
+      programStartDate: settings.cohortStartDate || DEFAULT_AMBASSADOR_SETTINGS.cohortStartDate,
+      programEndDate: settings.cohortEndDate || DEFAULT_AMBASSADOR_SETTINGS.cohortEndDate,
+      completionStatus: 'in_progress',
+      recognitionTier: 'member',
+      designation: 'Student Ambassador',
+      totalReferrals: 0,
+      verifiedRegistrations: 0,
+      activeReferredStudents: 0,
+      completedProjectsCount: 0,
+      verifiedActivitiesCount: 0,
+      performancePoints: 0,
+      successfulPaidConversions: 0,
+      totalConversionRevenue: 0,
+      rewardsEarned: 0,
+      achievementLevel: 'starter',
+      badges: [],
+      createdAt: now,
+      updatedAt: now,
+    };
 
     const updatedApp: AmbassadorApplication = {
       ...application,
@@ -1008,34 +2489,79 @@ export function registerAmbassadorRoutes(
       updatedAt: now,
     };
 
-    applicationsStore.set(appId, updatedApp);
+    applicationsStore.set(application.id, updatedApp);
     ambassadorsStore.set(ambassador.id, ambassador);
     persistAll();
-    await Promise.all([
-      mirror('ambassador_applications', appId, updatedApp),
-      mirror('ambassadors', ambassador.id, ambassador),
+
+    const [writeApp, writeAmb] = await Promise.all([
+      mirror('ambassador_applications', application.id, updatedApp, bearerToken),
+      mirror('ambassadors', ambassador.id, ambassador, bearerToken),
     ]);
-    await recomputeAmbassadorStats(ambassador.id);
+
+    // Auto-issue Appointment Certificate (idempotent — never duplicates)
+    await issueCertificateRecord({
+      ambassador,
+      certificateType: 'appointment',
+      issuedBy: admin.email || admin.uid,
+      bearerToken,
+    });
+
+    await appendAuditLog({
+      action: 'application_approved',
+      actor: admin,
+      targetType: 'application',
+      targetId: application.id,
+      ambassadorDocId: ambassador.id,
+      ambassadorId: ambassador.ambassadorId,
+      summary: `Approved ${ambassador.name} as ${ambassador.ambassadorId} (code: ${ambassador.referralCode}) for cohort ${ambassador.cohortName}.`,
+      reason: updatedApp.adminNote,
+      bearerToken,
+    });
+
+    notifyAmbassador({
+      userId: ambassador.userId,
+      eventKey: `amb_app_approved_${application.id}`,
+      title: `Welcome to ${settings.programName || 'VirIntern Student Ambassador Program 2027'}!`,
+      message: `Your application is approved for the ${ambassador.cohortName} cohort. Ambassador ID: ${ambassador.ambassadorId} · Referral Code: ${ambassador.referralCode}.`,
+      type: 'status',
+      link: '/ambassador',
+    });
+
+    const finalAmb = (await recomputeAmbassadorStats(ambassador.id, bearerToken)) || ambassador;
 
     return res.json({
       success: true,
+      firestoreSynced: writeApp.ok && writeAmb.ok,
+      storageWarning:
+        writeApp.ok && writeAmb.ok ? undefined : writeAmb.error || writeApp.error,
       application: updatedApp,
-      ambassador: ambassadorsStore.get(ambassador.id),
+      ambassador: finalAmb,
     });
   });
 
-  app.patch('/api/ambassador/admin/ambassadors/:id/status', async (req, res) => {
-    if (!(await requireAdmin(req, res))) return;
-    const id = String(req.params.id || '').trim();
-    const amb = ambassadorsStore.get(id);
-    if (!amb) return res.status(404).json({ error: 'Ambassador not found.' });
+  const handleUpdateAmbassador = async (req: express.Request, res: express.Response) => {
+    const adminCtx = await requireAdmin(req, res);
+    if (!adminCtx) return;
+    const { bearerToken } = adminCtx;
 
-    const { status, ambassadorId } = req.body || {};
+    await syncCollectionFromFirestore('ambassadors', ambassadorsStore, 'ambassadors.json', bearerToken);
+
+    const requestedId = String(req.params.id || '').trim();
+    const resolved = resolveAmbassadorByAnyId(requestedId);
+    if (!resolved) {
+      return res.status(404).json({
+        error: `Ambassador not found for identifier "${requestedId}".`,
+      });
+    }
+    const amb = resolved.ambassador;
+    const body = req.body || {};
+
     const nextStatus =
-      status === 'suspended' ? 'suspended' : status === 'active' ? 'active' : amb.status;
+      body.status === 'suspended' ? 'suspended' : body.status === 'active' ? 'active' : amb.status;
+
     let nextAmbId = amb.ambassadorId;
-    if (typeof ambassadorId === 'string' && ambassadorId.trim()) {
-      const candidate = ambassadorId.trim().toUpperCase();
+    if (typeof body.ambassadorId === 'string' && body.ambassadorId.trim()) {
+      const candidate = body.ambassadorId.trim().toUpperCase();
       const conflict = Array.from(ambassadorsStore.values()).find(
         (a) => a.id !== amb.id && a.ambassadorId.toUpperCase() === candidate
       );
@@ -1045,20 +2571,407 @@ export function registerAmbassadorRoutes(
       nextAmbId = candidate;
     }
 
+    let nextReferralCode = amb.referralCode;
+    if (typeof body.referralCode === 'string' && body.referralCode.trim()) {
+      const candidateCode = sanitizeReferralCode(body.referralCode);
+      if (!candidateCode || candidateCode.length < 4) {
+        return res.status(400).json({ error: 'Referral code must be at least 4 alphanumeric characters.' });
+      }
+      const conflict = findAmbassadorByCode(candidateCode, amb.id);
+      if (conflict) {
+        return res.status(409).json({ error: `Referral code "${candidateCode}" is already in use.` });
+      }
+      nextReferralCode = candidateCode;
+    }
+
+    let nextLinkedin = amb.linkedinUrl;
+    if (typeof body.linkedinUrl === 'string') {
+      const rawUrl = body.linkedinUrl.trim().slice(0, 300);
+      if (rawUrl) {
+        try {
+          const parsed = new URL(rawUrl);
+          if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+            return res.status(400).json({ error: 'LinkedIn URL must start with https:// or http://.' });
+          }
+        } catch {
+          return res.status(400).json({ error: 'Please enter a valid LinkedIn URL.' });
+        }
+      }
+      nextLinkedin = rawUrl;
+    }
+
+    const nextDesignation: AmbassadorDesignation =
+      body.designation === 'Lead Campus Ambassador'
+        ? 'Lead Campus Ambassador'
+        : body.designation === 'Student Ambassador'
+        ? 'Student Ambassador'
+        : amb.designation || 'Student Ambassador';
+    const designationChanged = nextDesignation !== (amb.designation || 'Student Ambassador');
+
+    const allowedCompletion: AmbassadorCompletionStatus[] = [
+      'in_progress',
+      'eligible',
+      'completed',
+      'incomplete',
+    ];
+    const nextCompletion: AmbassadorCompletionStatus = allowedCompletion.includes(body.completionStatus)
+      ? body.completionStatus
+      : amb.completionStatus || 'in_progress';
+
+    const statusAuditReason =
+      typeof body.statusAuditReason === 'string' && body.statusAuditReason.trim()
+        ? body.statusAuditReason.trim().slice(0, 300)
+        : amb.statusAuditReason;
+
+    const nowIso = new Date().toISOString();
     const updated: AmbassadorRecord = {
       ...amb,
-      status: nextStatus,
+      id: amb.id, // Never mutate stable document ID
       ambassadorId: nextAmbId,
-      updatedAt: new Date().toISOString(),
+      referralCode: nextReferralCode,
+      status: nextStatus,
+      statusAuditReason: nextStatus !== amb.status ? statusAuditReason : amb.statusAuditReason,
+      cohortName:
+        typeof body.cohortName === 'string' && body.cohortName.trim()
+          ? body.cohortName.trim().slice(0, 100)
+          : amb.cohortName || settings.cohortName,
+      programStartDate:
+        typeof body.programStartDate === 'string' && !Number.isNaN(Date.parse(body.programStartDate))
+          ? body.programStartDate.slice(0, 10)
+          : amb.programStartDate || settings.cohortStartDate,
+      programEndDate:
+        typeof body.programEndDate === 'string' && !Number.isNaN(Date.parse(body.programEndDate))
+          ? body.programEndDate.slice(0, 10)
+          : amb.programEndDate || settings.cohortEndDate,
+      completionStatus: nextCompletion,
+      designation: nextDesignation,
+      designationAwardedBy: designationChanged ? adminCtx.user.email || adminCtx.user.uid : amb.designationAwardedBy,
+      designationAwardedAt: designationChanged ? nowIso : amb.designationAwardedAt,
+      designationNote:
+        typeof body.designationNote === 'string'
+          ? body.designationNote.trim().slice(0, 300)
+          : amb.designationNote,
+      name:
+        typeof body.name === 'string' && body.name.trim().length >= 2
+          ? body.name.trim().slice(0, 140)
+          : amb.name,
+      phone:
+        typeof body.phone === 'string' && body.phone.trim()
+          ? body.phone.trim().slice(0, 30)
+          : amb.phone,
+      college:
+        typeof body.college === 'string' && body.college.trim().length >= 2
+          ? body.college.trim().slice(0, 200)
+          : amb.college,
+      university:
+        typeof body.university === 'string' && body.university.trim()
+          ? body.university.trim().slice(0, 200)
+          : amb.university,
+      department:
+        typeof body.department === 'string' && body.department.trim()
+          ? body.department.trim().slice(0, 140)
+          : amb.department,
+      yearSemester:
+        typeof body.yearSemester === 'string' && body.yearSemester.trim()
+          ? body.yearSemester.trim().slice(0, 80)
+          : amb.yearSemester,
+      linkedinUrl: nextLinkedin,
+      updatedAt: nowIso,
     };
-    ambassadorsStore.set(id, updated);
+
+    ambassadorsStore.set(amb.id, updated);
     deps.saveJsonFile('ambassadors.json', Object.fromEntries(ambassadorsStore));
-    await mirror('ambassadors', id, updated);
-    return res.json({ success: true, ambassador: updated });
+    const writeRes = await mirror('ambassadors', amb.id, updated, bearerToken);
+    await syncLeaderboardEntry(updated, bearerToken);
+
+    const changeNotes: string[] = [];
+    if (nextStatus !== amb.status) changeNotes.push(`status: ${amb.status} → ${nextStatus}`);
+    if (designationChanged) changeNotes.push(`designation: ${nextDesignation}`);
+    if (nextAmbId !== amb.ambassadorId) changeNotes.push(`ID: ${amb.ambassadorId} → ${nextAmbId}`);
+    if (nextReferralCode !== amb.referralCode) changeNotes.push(`code: ${amb.referralCode} → ${nextReferralCode}`);
+    if (nextCompletion !== (amb.completionStatus || 'in_progress')) {
+      changeNotes.push(`completion: ${nextCompletion}`);
+    }
+
+    await appendAuditLog({
+      action:
+        nextStatus !== amb.status
+          ? nextStatus === 'suspended'
+            ? 'ambassador_suspended'
+            : 'ambassador_reactivated'
+          : designationChanged
+          ? 'designation_updated'
+          : 'ambassador_updated',
+      actor: adminCtx.user,
+      targetType: 'ambassador',
+      targetId: amb.id,
+      ambassadorDocId: amb.id,
+      ambassadorId: updated.ambassadorId,
+      summary: `Updated ${updated.name} (${changeNotes.join(', ') || 'profile details'}).`,
+      reason: statusAuditReason || updated.designationNote,
+      bearerToken,
+    });
+
+    if (designationChanged && nextDesignation === 'Lead Campus Ambassador') {
+      notifyAmbassador({
+        userId: updated.userId,
+        eventKey: `amb_lead_${updated.id}_${nowIso.slice(0, 10)}`,
+        title: 'Promoted to Lead Campus Ambassador!',
+        message: `Congratulations! VirIntern administrators have awarded you the Lead Campus Ambassador designation.`,
+        type: 'reward',
+        link: '/ambassador',
+      });
+    }
+    if (nextAmbId !== amb.ambassadorId) {
+      notifyAmbassador({
+        userId: updated.userId,
+        eventKey: `amb_id_changed_${updated.id}_${nextAmbId}`,
+        title: 'Ambassador ID Updated',
+        message: `Your official VirIntern Ambassador ID is now ${nextAmbId}.`,
+        type: 'status',
+        link: '/ambassador',
+      });
+    }
+    if (nextReferralCode !== amb.referralCode) {
+      notifyAmbassador({
+        userId: updated.userId,
+        eventKey: `amb_code_changed_${updated.id}_${nextReferralCode}`,
+        title: 'Referral Code Updated',
+        message: `Your unique VirIntern referral code is now ${nextReferralCode}.`,
+        type: 'status',
+        link: '/ambassador',
+      });
+    }
+
+    // Keep linked application display codes consistent
+    if (amb.applicationId && (nextAmbId !== amb.ambassadorId || nextReferralCode !== amb.referralCode)) {
+      const linkedApp = applicationsStore.get(amb.applicationId);
+      if (linkedApp) {
+        const updatedApp: AmbassadorApplication = {
+          ...linkedApp,
+          assignedAmbassadorId: nextAmbId,
+          assignedReferralCode: nextReferralCode,
+          updatedAt: updated.updatedAt,
+        };
+        applicationsStore.set(linkedApp.id, updatedApp);
+        deps.saveJsonFile('ambassador_applications.json', Object.fromEntries(applicationsStore));
+        await mirror('ambassador_applications', linkedApp.id, updatedApp, bearerToken);
+      }
+    }
+
+    return res.json({
+      success: true,
+      firestoreSynced: writeRes.ok,
+      storageWarning: writeRes.ok ? undefined : writeRes.error,
+      ambassador: { ...updated, wallet: getWalletForAmbassador(amb.id) },
+    });
+  };
+
+  app.patch('/api/ambassador/admin/ambassadors/:id', handleUpdateAmbassador);
+  app.patch('/api/ambassador/admin/ambassadors/:id/status', handleUpdateAmbassador);
+
+  // Admin: Review Ambassador Activity Submission (idempotent point award)
+  app.post('/api/ambassador/admin/activities/:id/review', async (req, res) => {
+    const adminCtx = await requireAdmin(req, res);
+    if (!adminCtx) return;
+    const { user: admin, bearerToken } = adminCtx;
+
+    await Promise.all([
+      syncCollectionFromFirestore(
+        'ambassador_activities',
+        activitiesStore,
+        'ambassador_activities.json',
+        bearerToken
+      ),
+      syncCollectionFromFirestore('ambassadors', ambassadorsStore, 'ambassadors.json', bearerToken),
+      syncCollectionFromFirestore('ambassador_points', pointsStore, 'ambassador_points.json', bearerToken),
+      syncSettingsFromFirestore(bearerToken),
+    ]);
+
+    const actId = String(req.params.id || '').trim();
+    const activity = activitiesStore.get(actId);
+    if (!activity) return res.status(404).json({ error: 'Activity submission not found.' });
+
+    const { decision, adminFeedback, pointsOverride } = req.body || {};
+    const allowed: AmbassadorActivityStatus[] = ['approved', 'rejected', 'needs_info'];
+    const nextStatus = allowed.includes(decision) ? (decision as AmbassadorActivityStatus) : null;
+    if (!nextStatus) {
+      return res.status(400).json({ error: 'Decision must be "approved", "rejected", or "needs_info".' });
+    }
+
+    const now = new Date().toISOString();
+    const amb = ambassadorsStore.get(activity.ambassadorDocId);
+    let pointsAwarded = activity.pointsAwarded || 0;
+    let pointCreated = false;
+
+    if (nextStatus === 'approved' && amb) {
+      const defaultPts = getActivityPoints(activity.type, settings);
+      const ptsToAward =
+        pointsOverride !== undefined && pointsOverride !== ''
+          ? Math.max(0, Math.min(200, Math.floor(Number(pointsOverride) || 0)))
+          : defaultPts;
+      const pointResult = await awardPointsIdempotent({
+        ambassador: amb,
+        pointKey: `act_${activity.id}`,
+        actionType:
+          activity.type === 'community_event'
+            ? 'campus_event'
+            : activity.type === 'feedback_report'
+            ? 'feedback_report'
+            : 'awareness_activity',
+        points: ptsToAward,
+        referenceId: activity.id,
+        description: `Approved activity: ${activity.title}`,
+        createdBy: admin.email || admin.uid,
+        monthKey: activity.monthKey,
+        bearerToken,
+      });
+      pointsAwarded = pointResult.entry.points;
+      pointCreated = pointResult.created;
+    } else if (nextStatus === 'rejected' && activity.status === 'approved' && activity.pointsAwarded > 0 && amb) {
+      await awardPointsIdempotent({
+        ambassador: amb,
+        pointKey: `act_rev_${activity.id}`,
+        actionType: 'reversal',
+        points: -Math.abs(activity.pointsAwarded),
+        referenceId: activity.id,
+        description: `Reversed points for rejected activity: ${activity.title}`,
+        createdBy: admin.email || admin.uid,
+        monthKey: activity.monthKey,
+        bearerToken,
+        skipNotification: true,
+      });
+      pointsAwarded = 0;
+    }
+
+    const updated: AmbassadorActivityRecord = {
+      ...activity,
+      status: nextStatus,
+      pointsAwarded,
+      adminFeedback: String(adminFeedback || '').trim().slice(0, 600) || undefined,
+      reviewedBy: admin.email || admin.uid,
+      reviewedAt: now,
+      updatedAt: now,
+    };
+    activitiesStore.set(activity.id, updated);
+    deps.saveJsonFile('ambassador_activities.json', Object.fromEntries(activitiesStore));
+    const writeRes = await mirror('ambassador_activities', activity.id, updated, bearerToken);
+
+    await appendAuditLog({
+      action: `activity_${nextStatus}`,
+      actor: admin,
+      targetType: 'activity',
+      targetId: activity.id,
+      ambassadorDocId: activity.ambassadorDocId,
+      ambassadorId: activity.ambassadorId,
+      summary: `Activity "${activity.title}" marked ${nextStatus} (${pointsAwarded} pts).`,
+      reason: updated.adminFeedback,
+      bearerToken,
+    });
+
+    notifyAmbassador({
+      userId: activity.ambassadorUid,
+      eventKey: `amb_act_${activity.id}_${nextStatus}`,
+      title:
+        nextStatus === 'approved'
+          ? `Activity Approved (+${pointsAwarded} pts)`
+          : nextStatus === 'needs_info'
+          ? 'Activity Needs More Information'
+          : 'Activity Submission Not Approved',
+      message: `Your activity "${activity.title}" is now ${nextStatus.replace('_', ' ')}.${updated.adminFeedback ? ` Feedback: ${updated.adminFeedback}` : ''}`,
+      type: 'status',
+      link: '/ambassador',
+    });
+
+    const updatedAmb = amb ? await recomputeAmbassadorStats(amb.id, bearerToken) : null;
+    return res.json({
+      success: true,
+      pointAwardedNow: pointCreated,
+      firestoreSynced: writeRes.ok,
+      storageWarning: writeRes.ok ? undefined : writeRes.error,
+      activity: updated,
+      ambassador: updatedAmb,
+    });
+  });
+
+  // Admin: Manual performance point adjustment (audited)
+  app.post('/api/ambassador/admin/ambassadors/:id/points', async (req, res) => {
+    const adminCtx = await requireAdmin(req, res);
+    if (!adminCtx) return;
+    const { user: admin, bearerToken } = adminCtx;
+
+    await Promise.all([
+      syncCollectionFromFirestore('ambassadors', ambassadorsStore, 'ambassadors.json', bearerToken),
+      syncCollectionFromFirestore('ambassador_points', pointsStore, 'ambassador_points.json', bearerToken),
+    ]);
+
+    const resolved = resolveAmbassadorByAnyId(String(req.params.id || ''));
+    if (!resolved) return res.status(404).json({ error: 'Ambassador not found.' });
+    const amb = resolved.ambassador;
+
+    const { points, reason } = req.body || {};
+    const delta = Math.round(Number(points) || 0);
+    const cleanReason = String(reason || '').trim().slice(0, 300);
+    if (delta === 0 || Math.abs(delta) > 500) {
+      return res.status(400).json({ error: 'Points adjustment must be a non-zero integer between -500 and +500.' });
+    }
+    if (cleanReason.length < 5) {
+      return res.status(400).json({ error: 'A clear reason (at least 5 characters) is required for manual point adjustments.' });
+    }
+
+    const pointKey = `manual_${amb.id}_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
+    const { entry } = await awardPointsIdempotent({
+      ambassador: amb,
+      pointKey,
+      actionType: delta > 0 ? 'manual_adjustment' : 'reversal',
+      points: delta,
+      referenceId: pointKey,
+      description: `Admin adjustment: ${cleanReason}`,
+      createdBy: admin.email || admin.uid,
+      bearerToken,
+    });
+
+    await appendAuditLog({
+      action: 'points_manual_adjustment',
+      actor: admin,
+      targetType: 'points',
+      targetId: entry.id,
+      ambassadorDocId: amb.id,
+      ambassadorId: amb.ambassadorId,
+      summary: `Adjusted points by ${delta > 0 ? `+${delta}` : delta} for ${amb.name}.`,
+      reason: cleanReason,
+      bearerToken,
+    });
+
+    const updatedAmb = await recomputeAmbassadorStats(amb.id, bearerToken);
+    return res.status(201).json({
+      success: true,
+      entry,
+      ambassador: updatedAmb,
+    });
   });
 
   app.post('/api/ambassador/admin/referrals/:id/verify', async (req, res) => {
-    if (!(await requireAdmin(req, res))) return;
+    const adminCtx = await requireAdmin(req, res);
+    if (!adminCtx) return;
+    const { user: admin, bearerToken } = adminCtx;
+
+    await Promise.all([
+      syncCollectionFromFirestore(
+        'ambassador_referrals',
+        referralsStore,
+        'ambassador_referrals.json',
+        bearerToken
+      ),
+      syncCollectionFromFirestore(
+        'ambassador_commissions',
+        commissionsStore,
+        'ambassador_commissions.json',
+        bearerToken
+      ),
+      syncCollectionFromFirestore('ambassadors', ambassadorsStore, 'ambassadors.json', bearerToken),
+    ]);
+
     const refId = String(req.params.id || '').trim();
     const referral = referralsStore.get(refId);
     if (!referral) return res.status(404).json({ error: 'Referral record not found.' });
@@ -1077,6 +2990,7 @@ export function registerAmbassadorRoutes(
       // Reverse any associated commissions linked to this fraudulent referral
       for (const comm of commissionsStore.values()) {
         if (comm.referralId === referral.id && comm.status !== 'reversed') {
+          const wasAvailable = comm.status === 'available';
           const reversed: AmbassadorCommissionRecord = {
             ...comm,
             status: 'reversed',
@@ -1085,16 +2999,17 @@ export function registerAmbassadorRoutes(
             updatedAt: now,
           };
           commissionsStore.set(comm.id, reversed);
-          await mirror('ambassador_commissions', reversed.id, reversed);
+          await mirror('ambassador_commissions', reversed.id, reversed, bearerToken);
           const amb = ambassadorsStore.get(comm.ambassadorDocId);
           if (amb) {
             await appendLedger({
               ambassador: amb,
               type: 'commission_reversed',
-              amountInr: -comm.commissionAmountInr,
+              amountInr: wasAvailable ? -comm.commissionAmountInr : 0,
               referenceId: comm.purchaseId,
               description: `Commission reversed due to fraud flag: ${updated.fraudReason}`,
-              createdBy: 'admin',
+              createdBy: admin.email || admin.uid,
+              bearerToken,
             });
           }
         }
@@ -1106,14 +3021,123 @@ export function registerAmbassadorRoutes(
 
     referralsStore.set(refId, updated);
     deps.saveJsonFile('ambassador_referrals.json', Object.fromEntries(referralsStore));
-    await mirror('ambassador_referrals', refId, updated);
-    const updatedAmbassador = await recomputeAmbassadorStats(referral.ambassadorDocId);
-    return res.json({ success: true, referral: updated, ambassador: updatedAmbassador });
+    const writeRes = await mirror('ambassador_referrals', refId, updated, bearerToken);
+
+    if (action === 'verify') {
+      const amb = ambassadorsStore.get(referral.ambassadorDocId);
+      const pts = Number(settings.pointsVerifiedRegistration ?? 5);
+      if (amb && pts > 0) {
+        await awardPointsIdempotent({
+          ambassador: amb,
+          pointKey: `reg_${referral.id}`,
+          actionType: 'verified_registration',
+          points: pts,
+          referenceId: referral.id,
+          description: `Verified student registration (${referral.referredEmailMasked || 'referred student'})`,
+          createdBy: admin.email || admin.uid,
+          bearerToken,
+        });
+      }
+    }
+
+    const updatedAmbassador = await recomputeAmbassadorStats(referral.ambassadorDocId, bearerToken);
+    return res.json({
+      success: true,
+      firestoreSynced: writeRes.ok,
+      storageWarning: writeRes.ok ? undefined : writeRes.error,
+      referral: updated,
+      ambassador: updatedAmbassador,
+    });
+  });
+
+  // Admin: Mark referral milestone (profile complete or eligible project complete) — idempotent points
+  app.post('/api/ambassador/admin/referrals/:id/milestone', async (req, res) => {
+    const adminCtx = await requireAdmin(req, res);
+    if (!adminCtx) return;
+    const { user: admin, bearerToken } = adminCtx;
+
+    await Promise.all([
+      syncCollectionFromFirestore('ambassador_referrals', referralsStore, 'ambassador_referrals.json', bearerToken),
+      syncCollectionFromFirestore('ambassadors', ambassadorsStore, 'ambassadors.json', bearerToken),
+      syncCollectionFromFirestore('ambassador_points', pointsStore, 'ambassador_points.json', bearerToken),
+    ]);
+
+    const refId = String(req.params.id || '').trim();
+    const referral = referralsStore.get(refId);
+    if (!referral) return res.status(404).json({ error: 'Referral record not found.' });
+    if (referral.status === 'flagged_fraud') {
+      return res.status(400).json({ error: 'Flagged referrals cannot receive milestone points.' });
+    }
+
+    const { milestone } = req.body || {};
+    if (milestone !== 'profile_complete' && milestone !== 'project_completed') {
+      return res.status(400).json({ error: 'Milestone must be "profile_complete" or "project_completed".' });
+    }
+
+    const now = new Date().toISOString();
+    const updated: AmbassadorReferralRecord = {
+      ...referral,
+      ...(milestone === 'profile_complete'
+        ? { profileCompleted: true, profileCompletedAt: referral.profileCompletedAt || now }
+        : { projectCompleted: true, projectCompletedAt: referral.projectCompletedAt || now }),
+      updatedAt: now,
+    };
+    referralsStore.set(refId, updated);
+    deps.saveJsonFile('ambassador_referrals.json', Object.fromEntries(referralsStore));
+    await mirror('ambassador_referrals', refId, updated, bearerToken);
+
+    const amb = ambassadorsStore.get(referral.ambassadorDocId);
+    if (amb) {
+      const pts =
+        milestone === 'profile_complete'
+          ? Number(settings.pointsProfileComplete ?? 5)
+          : Number(settings.pointsEligibleProject ?? 10);
+      if (pts > 0) {
+        await awardPointsIdempotent({
+          ambassador: amb,
+          pointKey: `ms_${milestone}_${referral.id}`,
+          actionType: milestone,
+          points: pts,
+          referenceId: referral.id,
+          description:
+            milestone === 'profile_complete'
+              ? 'Referred student completed profile'
+              : 'Referred student completed an eligible project task',
+          createdBy: admin.email || admin.uid,
+          bearerToken,
+        });
+      }
+      await appendAuditLog({
+        action: `referral_milestone_${milestone}`,
+        actor: admin,
+        targetType: 'referral',
+        targetId: referral.id,
+        ambassadorDocId: amb.id,
+        ambassadorId: amb.ambassadorId,
+        summary: `Recorded ${milestone.replace('_', ' ')} for referral ${referral.id}.`,
+        bearerToken,
+      });
+    }
+
+    const updatedAmb = await recomputeAmbassadorStats(referral.ambassadorDocId, bearerToken);
+    return res.json({ success: true, referral: updated, ambassador: updatedAmb });
   });
 
   app.post('/api/ambassador/admin/commissions/:id/action', async (req, res) => {
-    const admin = await requireAdmin(req, res);
-    if (!admin) return;
+    const adminCtx = await requireAdmin(req, res);
+    if (!adminCtx) return;
+    const { user: admin, bearerToken } = adminCtx;
+
+    await Promise.all([
+      syncCollectionFromFirestore(
+        'ambassador_commissions',
+        commissionsStore,
+        'ambassador_commissions.json',
+        bearerToken
+      ),
+      syncCollectionFromFirestore('ambassadors', ambassadorsStore, 'ambassadors.json', bearerToken),
+    ]);
+
     const commId = String(req.params.id || '').trim();
     const comm = commissionsStore.get(commId);
     if (!comm) return res.status(404).json({ error: 'Commission record not found.' });
@@ -1135,12 +3159,25 @@ export function registerAmbassadorRoutes(
           referenceId: comm.purchaseId,
           description: `Admin released pending commission for order ${comm.purchaseId}.`,
           createdBy: admin.email || admin.uid,
+          bearerToken,
         });
       }
     } else if (action === 'hold' && comm.status === 'available') {
       updated.status = 'pending';
       commissionsStore.set(commId, updated);
+      if (amb) {
+        await appendLedger({
+          ambassador: amb,
+          type: 'commission_pending',
+          amountInr: -comm.commissionAmountInr,
+          referenceId: comm.purchaseId,
+          description: `Admin placed available commission on hold for order ${comm.purchaseId}.`,
+          createdBy: admin.email || admin.uid,
+          bearerToken,
+        });
+      }
     } else if (action === 'reverse' && comm.status !== 'reversed') {
+      const wasAvailable = comm.status === 'available';
       updated.status = 'reversed';
       updated.reversalReason = String(reason || 'Reversed by administrator').slice(0, 300);
       updated.reversedAt = now;
@@ -1149,10 +3186,11 @@ export function registerAmbassadorRoutes(
         await appendLedger({
           ambassador: amb,
           type: 'commission_reversed',
-          amountInr: -comm.commissionAmountInr,
+          amountInr: wasAvailable ? -comm.commissionAmountInr : 0,
           referenceId: comm.purchaseId,
           description: `Commission reversed (${updated.reversalReason}) for order ${comm.purchaseId}.`,
           createdBy: admin.email || admin.uid,
+          bearerToken,
         });
       }
     } else {
@@ -1160,20 +3198,51 @@ export function registerAmbassadorRoutes(
     }
 
     deps.saveJsonFile('ambassador_commissions.json', Object.fromEntries(commissionsStore));
-    await mirror('ambassador_commissions', commId, updated);
-    const updatedAmb = await recomputeAmbassadorStats(comm.ambassadorDocId);
-    return res.json({ success: true, commission: updated, ambassador: updatedAmb });
+    const writeRes = await mirror('ambassador_commissions', commId, updated, bearerToken);
+    const updatedAmb = await recomputeAmbassadorStats(comm.ambassadorDocId, bearerToken);
+    return res.json({
+      success: true,
+      firestoreSynced: writeRes.ok,
+      storageWarning: writeRes.ok ? undefined : writeRes.error,
+      commission: updated,
+      ambassador: updatedAmb,
+    });
   });
 
   app.post('/api/ambassador/admin/withdrawals/:id/review', async (req, res) => {
-    const admin = await requireAdmin(req, res);
-    if (!admin) return;
+    const adminCtx = await requireAdmin(req, res);
+    if (!adminCtx) return;
+    const { user: admin, bearerToken } = adminCtx;
+
+    await Promise.all([
+      syncCollectionFromFirestore(
+        'ambassador_withdrawals',
+        withdrawalsStore,
+        'ambassador_withdrawals.json',
+        bearerToken
+      ),
+      syncCollectionFromFirestore(
+        'ambassador_commissions',
+        commissionsStore,
+        'ambassador_commissions.json',
+        bearerToken
+      ),
+      syncCollectionFromFirestore(
+        'ambassador_rewards',
+        rewardsStore,
+        'ambassador_rewards.json',
+        bearerToken
+      ),
+      syncCollectionFromFirestore('ambassadors', ambassadorsStore, 'ambassadors.json', bearerToken),
+    ]);
+
     const wdId = String(req.params.id || '').trim();
     const wd = withdrawalsStore.get(wdId);
     if (!wd) return res.status(404).json({ error: 'Withdrawal request not found.' });
 
     const { action, adminNote, transactionReference } = req.body || {};
     const now = new Date().toISOString();
+    await releaseMaturedCommissions(wd.ambassadorDocId, bearerToken);
     const amb = ambassadorsStore.get(wd.ambassadorDocId);
     const walletBefore = getWalletForAmbassador(wd.ambassadorDocId);
 
@@ -1214,11 +3283,14 @@ export function registerAmbassadorRoutes(
           referenceId: wdId,
           description: `Withdrawal request of ₹${wd.amountInr} rejected. ${updated.adminNote || ''}`.trim(),
           createdBy: admin.email || admin.uid,
+          bearerToken,
         });
       }
     } else if (action === 'mark_paid') {
       if (wd.status !== 'approved' && wd.status !== 'pending') {
-        return res.status(400).json({ error: 'Only pending or approved requests can be marked paid.' });
+        return res
+          .status(400)
+          .json({ error: 'Only pending or approved requests can be marked paid.' });
       }
       const cleanRef = String(transactionReference || '').trim().slice(0, 120);
       if (!cleanRef) {
@@ -1243,6 +3315,7 @@ export function registerAmbassadorRoutes(
           referenceId: wdId,
           description: `Payout disbursed via ${wd.payoutMethod.toUpperCase()} (${wd.payoutDetailsMasked}) · Ref: ${cleanRef}`,
           createdBy: admin.email || admin.uid,
+          bearerToken,
         });
       }
     } else {
@@ -1250,13 +3323,41 @@ export function registerAmbassadorRoutes(
     }
 
     deps.saveJsonFile('ambassador_withdrawals.json', Object.fromEntries(withdrawalsStore));
-    await mirror('ambassador_withdrawals', wdId, updated);
-    const updatedAmb = await recomputeAmbassadorStats(wd.ambassadorDocId);
-    return res.json({ success: true, withdrawal: updated, ambassador: updatedAmb });
+    const writeRes = await mirror('ambassador_withdrawals', wdId, updated, bearerToken);
+    await appendAuditLog({
+      action: `withdrawal_${updated.status}`,
+      actor: admin,
+      targetType: 'withdrawal',
+      targetId: wdId,
+      ambassadorDocId: wd.ambassadorDocId,
+      ambassadorId: wd.ambassadorId,
+      summary: `Withdrawal ₹${wd.amountInr} marked ${updated.status}${updated.transactionReference ? ` (UTR: ${updated.transactionReference})` : ''}.`,
+      reason: updated.adminNote,
+      bearerToken,
+    });
+    notifyAmbassador({
+      userId: wd.ambassadorUid,
+      eventKey: `amb_wd_${wdId}_${updated.status}`,
+      title: `Withdrawal ${updated.status === 'paid' ? 'Paid' : updated.status.charAt(0).toUpperCase() + updated.status.slice(1)}`,
+      message: `Your withdrawal request of ₹${wd.amountInr} is now ${updated.status}.${updated.transactionReference ? ` Ref/UTR: ${updated.transactionReference}.` : updated.adminNote ? ` Note: ${updated.adminNote}` : ''}`,
+      type: 'payment',
+      link: '/ambassador',
+    });
+    const updatedAmb = await recomputeAmbassadorStats(wd.ambassadorDocId, bearerToken);
+    return res.json({
+      success: true,
+      firestoreSynced: writeRes.ok,
+      storageWarning: writeRes.ok ? undefined : writeRes.error,
+      withdrawal: updated,
+      ambassador: updatedAmb,
+    });
   });
 
   app.post('/api/ambassador/admin/competitions', async (req, res) => {
-    if (!(await requireAdmin(req, res))) return;
+    const adminCtx = await requireAdmin(req, res);
+    if (!adminCtx) return;
+    const { bearerToken } = adminCtx;
+
     const body = req.body || {};
     const title = String(body.title || '').trim().slice(0, 140);
     if (title.length < 3) {
@@ -1274,25 +3375,38 @@ export function registerAmbassadorRoutes(
       targetSalesCount: Math.max(0, Math.floor(Number(body.targetSalesCount) || 0)),
       prizePoolInr: Math.max(0, roundInr(Number(body.prizePoolInr) || 0)),
       eligibilityNote: String(body.eligibilityNote || '').trim().slice(0, 500),
+      payoutTimeline: String(body.payoutTimeline || '').trim().slice(0, 200),
+      approvedForDisplay: body.approvedForDisplay === undefined ? true : Boolean(body.approvedForDisplay),
       status: body.status === 'draft' || body.status === 'completed' ? body.status : 'active',
       createdAt: now,
       updatedAt: now,
     };
     competitionsStore.set(id, record);
     deps.saveJsonFile('ambassador_competitions.json', Object.fromEntries(competitionsStore));
-    await mirror('ambassador_competitions', id, record);
-    return res.status(201).json({ success: true, competition: record });
+    const writeRes = await mirror('ambassador_competitions', id, record, bearerToken);
+    return res.status(201).json({
+      success: true,
+      firestoreSynced: writeRes.ok,
+      storageWarning: writeRes.ok ? undefined : writeRes.error,
+      competition: record,
+    });
   });
 
   app.patch('/api/ambassador/admin/competitions/:id', async (req, res) => {
-    if (!(await requireAdmin(req, res))) return;
+    const adminCtx = await requireAdmin(req, res);
+    if (!adminCtx) return;
+    const { bearerToken } = adminCtx;
+
     const id = String(req.params.id || '').trim();
     const existing = competitionsStore.get(id);
     if (!existing) return res.status(404).json({ error: 'Competition not found.' });
     const body = req.body || {};
     const updated: AmbassadorCompetition = {
       ...existing,
-      title: typeof body.title === 'string' && body.title.trim() ? body.title.trim().slice(0, 140) : existing.title,
+      title:
+        typeof body.title === 'string' && body.title.trim()
+          ? body.title.trim().slice(0, 140)
+          : existing.title,
       targetRevenueInr:
         body.targetRevenueInr !== undefined
           ? Math.max(0, roundInr(Number(body.targetRevenueInr) || 0))
@@ -1309,6 +3423,14 @@ export function registerAmbassadorRoutes(
         typeof body.eligibilityNote === 'string'
           ? body.eligibilityNote.trim().slice(0, 500)
           : existing.eligibilityNote,
+      payoutTimeline:
+        typeof body.payoutTimeline === 'string'
+          ? body.payoutTimeline.trim().slice(0, 200)
+          : existing.payoutTimeline,
+      approvedForDisplay:
+        body.approvedForDisplay !== undefined
+          ? Boolean(body.approvedForDisplay)
+          : existing.approvedForDisplay,
       status:
         body.status === 'draft' || body.status === 'active' || body.status === 'completed'
           ? body.status
@@ -1317,16 +3439,26 @@ export function registerAmbassadorRoutes(
     };
     competitionsStore.set(id, updated);
     deps.saveJsonFile('ambassador_competitions.json', Object.fromEntries(competitionsStore));
-    await mirror('ambassador_competitions', id, updated);
-    return res.json({ success: true, competition: updated });
+    const writeRes = await mirror('ambassador_competitions', id, updated, bearerToken);
+    return res.json({
+      success: true,
+      firestoreSynced: writeRes.ok,
+      storageWarning: writeRes.ok ? undefined : writeRes.error,
+      competition: updated,
+    });
   });
 
   app.post('/api/ambassador/admin/rewards/award', async (req, res) => {
-    const admin = await requireAdmin(req, res);
-    if (!admin) return;
+    const adminCtx = await requireAdmin(req, res);
+    if (!adminCtx) return;
+    const { user: admin, bearerToken } = adminCtx;
+
+    await syncCollectionFromFirestore('ambassadors', ambassadorsStore, 'ambassadors.json', bearerToken);
+
     const body = req.body || {};
-    const amb = ambassadorsStore.get(String(body.ambassadorDocId || '').trim());
-    if (!amb) return res.status(404).json({ error: 'Ambassador not found.' });
+    const resolved = resolveAmbassadorByAnyId(String(body.ambassadorDocId || body.ambassadorId || ''));
+    if (!resolved) return res.status(404).json({ error: 'Ambassador not found.' });
+    const amb = resolved.ambassador;
 
     const allowedTypes: AmbassadorRewardType[] = [
       'cash_prize',
@@ -1364,7 +3496,7 @@ export function registerAmbassadorRoutes(
 
     rewardsStore.set(id, award);
     deps.saveJsonFile('ambassador_rewards.json', Object.fromEntries(rewardsStore));
-    await mirror('ambassador_rewards', id, award);
+    const writeRes = await mirror('ambassador_rewards', id, award, bearerToken);
 
     if (type === 'cash_prize' && amountInr > 0) {
       await appendLedger({
@@ -1374,87 +3506,120 @@ export function registerAmbassadorRoutes(
         referenceId: id,
         description: `Performance cash prize awarded: ${title}`,
         createdBy: admin.email || admin.uid,
+        bearerToken,
       });
     }
 
-    const updatedAmb = await recomputeAmbassadorStats(amb.id);
-    return res.status(201).json({ success: true, reward: award, ambassador: updatedAmb });
+    const updatedAmb = await recomputeAmbassadorStats(amb.id, bearerToken);
+    return res.status(201).json({
+      success: true,
+      firestoreSynced: writeRes.ok,
+      storageWarning: writeRes.ok ? undefined : writeRes.error,
+      reward: award,
+      ambassador: updatedAmb,
+    });
   });
 
   app.post('/api/ambassador/admin/ambassadors/:id/certificate', async (req, res) => {
-    const admin = await requireAdmin(req, res);
-    if (!admin) return;
-    const id = String(req.params.id || '').trim();
-    const amb = ambassadorsStore.get(id);
-    if (!amb) return res.status(404).json({ error: 'Ambassador not found.' });
+    const adminCtx = await requireAdmin(req, res);
+    if (!adminCtx) return;
+    const { user: admin, bearerToken } = adminCtx;
 
-    const { action, reason } = req.body || {};
+    await Promise.all([
+      syncCollectionFromFirestore('ambassadors', ambassadorsStore, 'ambassadors.json', bearerToken),
+      syncCollectionFromFirestore(
+        'ambassador_certificates',
+        certificatesStore,
+        'ambassador_certificates.json',
+        bearerToken
+      ),
+    ]);
+
+    const id = String(req.params.id || '').trim();
+    const resolved = resolveAmbassadorByAnyId(id);
+    if (!resolved) return res.status(404).json({ error: `Ambassador not found for identifier "${id}".` });
+    const amb = resolved.ambassador;
+
+    const { action, reason, certificateType, certificateId: targetCertId } = req.body || {};
     const now = new Date().toISOString();
 
     if (action === 'revoke') {
-      if (!amb.certificateId) return res.status(400).json({ error: 'No certificate issued yet.' });
+      const serialToRevoke = String(targetCertId || amb.certificateId || '').trim().toUpperCase();
+      if (!serialToRevoke) return res.status(400).json({ error: 'No certificate specified to revoke.' });
       const certKey = Array.from(certificatesStore.values()).find(
-        (c) => c.certificateId === amb.certificateId
+        (c) => c.certificateId.toUpperCase() === serialToRevoke
       );
-      if (certKey) {
-        const revoked: AmbassadorCertificate = {
-          ...certKey,
-          status: 'revoked',
-          revokedReason: String(reason || 'Revoked by administrator').slice(0, 300),
-          updatedAt: now,
-        };
-        certificatesStore.set(certKey.id, revoked);
-        await mirror('ambassador_certificates', certKey.id, revoked);
-      }
+      if (!certKey) return res.status(404).json({ error: `Certificate "${serialToRevoke}" not found.` });
+      const revoked: AmbassadorCertificate = {
+        ...certKey,
+        status: 'revoked',
+        revokedReason: String(reason || 'Revoked by administrator').slice(0, 300),
+        updatedAt: now,
+      };
+      certificatesStore.set(certKey.id, revoked);
       deps.saveJsonFile('ambassador_certificates.json', Object.fromEntries(certificatesStore));
-      return res.json({ success: true, revoked: true });
+      await mirror('ambassador_certificates', certKey.id, revoked, bearerToken);
+      await appendAuditLog({
+        action: 'certificate_revoked',
+        actor: admin,
+        targetType: 'certificate',
+        targetId: certKey.certificateId,
+        ambassadorDocId: amb.id,
+        ambassadorId: amb.ambassadorId,
+        summary: `Revoked certificate ${certKey.certificateId} (${certKey.certificateType || 'appointment'}).`,
+        reason: revoked.revokedReason,
+        bearerToken,
+      });
+      return res.json({ success: true, revoked: true, certificate: revoked, ambassador: amb });
     }
 
-    const certId =
-      amb.certificateId ||
-      `VIR-AMB-${new Date().getFullYear()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
-    const certDocId = sanitizeDocId(certId, 'cert');
-    const cert: AmbassadorCertificate = {
-      id: certDocId,
-      certificateId: certId,
-      ambassadorId: amb.ambassadorId,
-      ambassadorDocId: amb.id,
-      userId: amb.userId,
-      name: amb.name,
-      college: amb.college,
-      university: amb.university,
-      achievementLevel: amb.achievementLevel,
-      verifiedRegistrations: amb.verifiedRegistrations,
-      status: 'active',
-      issuedBy: admin.email || admin.uid,
-      issuedAt: now,
-      updatedAt: now,
-    };
+    const allowedCertTypes: AmbassadorCertificateType[] = [
+      'appointment',
+      'outstanding',
+      'star',
+      'completion',
+      'lead',
+    ];
+    const resolvedType: AmbassadorCertificateType = allowedCertTypes.includes(certificateType)
+      ? certificateType
+      : 'completion';
 
-    const updatedAmb: AmbassadorRecord = {
-      ...amb,
-      certificateId: certId,
-      certificateIssuedAt: now,
-      updatedAt: now,
-    };
-    certificatesStore.set(certDocId, cert);
-    ambassadorsStore.set(amb.id, updatedAmb);
-    persistAll();
-    await Promise.all([
-      mirror('ambassador_certificates', certDocId, cert),
-      mirror('ambassadors', amb.id, updatedAmb),
-    ]);
-    await recomputeAmbassadorStats(amb.id);
+    const { certificate, created, writeOk } = await issueCertificateRecord({
+      ambassador: amb,
+      certificateType: resolvedType,
+      issuedBy: admin.email || admin.uid,
+      bearerToken,
+    });
+
+    if (created) {
+      await appendAuditLog({
+        action: 'certificate_issued',
+        actor: admin,
+        targetType: 'certificate',
+        targetId: certificate.certificateId,
+        ambassadorDocId: amb.id,
+        ambassadorId: amb.ambassadorId,
+        summary: `Issued ${CERTIFICATE_TYPE_META[resolvedType].title} (${certificate.certificateId}) to ${amb.name}.`,
+        bearerToken,
+      });
+    }
+
+    await recomputeAmbassadorStats(amb.id, bearerToken);
 
     return res.json({
       success: true,
-      certificate: cert,
+      alreadyIssued: !created,
+      firestoreSynced: writeOk,
+      certificate,
       ambassador: ambassadorsStore.get(amb.id),
     });
   });
 
   app.put('/api/ambassador/admin/settings', async (req, res) => {
-    if (!(await requireAdmin(req, res))) return;
+    const adminCtx = await requireAdmin(req, res);
+    if (!adminCtx) return;
+    const { user: admin, bearerToken } = adminCtx;
+
     const body = req.body || {};
     settings = normalizeSettings({
       ...settings,
@@ -1462,13 +3627,26 @@ export function registerAmbassadorRoutes(
       updatedAt: new Date().toISOString(),
     });
     deps.saveJsonFile('ambassador_settings.json', settings);
-    await mirror('ambassador_settings', 'default', settings);
+    const writeRes = await mirror('ambassador_settings', 'default', settings, bearerToken);
+    await appendAuditLog({
+      action: 'settings_updated',
+      actor: admin,
+      targetType: 'settings',
+      targetId: 'default',
+      summary: `Updated program settings (${settings.programName} · ${settings.cohortName} · ${settings.commissionPercent}% comm · min ₹${settings.minWithdrawalInr}).`,
+      bearerToken,
+    });
 
     for (const ambId of ambassadorsStore.keys()) {
-      await recomputeAmbassadorStats(ambId);
+      await recomputeAmbassadorStats(ambId, bearerToken);
     }
 
-    return res.json({ success: true, settings });
+    return res.json({
+      success: true,
+      firestoreSynced: writeRes.ok,
+      storageWarning: writeRes.ok ? undefined : writeRes.error,
+      settings,
+    });
   });
 
   // =========================================================================
@@ -1484,27 +3662,54 @@ export function registerAmbassadorRoutes(
   }) => {
     const cleanPurchaseAmount = roundInr(Number(amountInr) || 0);
     // Zero commission on free downloads, zero-value orders, or invalid amounts
-    if (cleanPurchaseAmount <= 0 || !purchaseId) return null;
+    if (cleanPurchaseAmount <= 0 || !purchaseId || !userId) return null;
+
+    if (deps.firestoreAdapter.isConfigured()) {
+      await Promise.all([
+        syncCollectionFromFirestore(
+          'ambassador_referrals',
+          referralsStore,
+          'ambassador_referrals.json'
+        ),
+        syncCollectionFromFirestore('ambassadors', ambassadorsStore, 'ambassadors.json'),
+        syncCollectionFromFirestore(
+          'ambassador_commissions',
+          commissionsStore,
+          'ambassador_commissions.json'
+        ),
+        syncSettingsFromFirestore(),
+      ]);
+    }
 
     const referral = Array.from(referralsStore.values()).find(
       (r) => r.referredUserId === userId && r.status !== 'flagged_fraud'
     );
     if (!referral) return null;
 
-    const amb = ambassadorsStore.get(referral.ambassadorDocId);
+    const resolvedAmb = resolveAmbassadorByAnyId(referral.ambassadorDocId || referral.ambassadorId);
+    const amb = resolvedAmb?.ambassador;
     if (!amb || amb.status !== 'active') return null;
 
     // Self-referral protection at conversion time too
     if (
       (amb.userId && amb.userId === userId) ||
-      (amb.email && referral.referredEmail && amb.email.toLowerCase() === referral.referredEmail.toLowerCase())
+      (amb.email &&
+        referral.referredEmail &&
+        amb.email.toLowerCase() === referral.referredEmail.toLowerCase())
     ) {
       return null;
     }
 
     // Strict idempotency against duplicate Razorpay verify/webhook events
     const commId = `comm_${sanitizeDocId(purchaseId, 'pur')}`;
-    if (commissionsStore.has(commId)) {
+    const existingComm =
+      commissionsStore.get(commId) ||
+      Array.from(commissionsStore.values()).find(
+        (c) =>
+          c.purchaseId === purchaseId ||
+          (razorpayPaymentId && c.razorpayPaymentId === razorpayPaymentId)
+      );
+    if (existingComm) {
       return referral;
     }
 
@@ -1515,7 +3720,9 @@ export function registerAmbassadorRoutes(
     const now = new Date().toISOString();
     const holdDays = Math.max(0, Number(settings.commissionHoldDays) || 0);
     const releaseAt =
-      holdDays > 0 ? new Date(Date.now() + holdDays * 24 * 60 * 60 * 1000).toISOString() : undefined;
+      holdDays > 0
+        ? new Date(Date.now() + holdDays * 24 * 60 * 60 * 1000).toISOString()
+        : undefined;
     const status: AmbassadorCommissionRecord['status'] = holdDays > 0 ? 'pending' : 'available';
 
     const commission: AmbassadorCommissionRecord = {
@@ -1572,6 +3779,15 @@ export function registerAmbassadorRoutes(
       createdBy: 'razorpay_verified',
     });
 
+    notifyAmbassador({
+      userId: amb.userId,
+      eventKey: `amb_comm_${commId}`,
+      title: `Commission Credited: ₹${commissionAmountInr}`,
+      message: `You earned ₹${commissionAmountInr} (${commissionPercent}%) on a verified ${source.toUpperCase()} order (${status === 'pending' ? 'pending release' : 'available in wallet'}).`,
+      type: 'payment',
+      link: '/ambassador',
+    });
+
     await recomputeAmbassadorStats(amb.id);
     return updatedRef;
   };
@@ -1582,11 +3798,33 @@ export function registerAmbassadorRoutes(
   }) => {
     const cleanPurchaseId = String(purchaseId || '').trim();
     if (!cleanPurchaseId) return null;
-    const now = new Date().toISOString();
-    const reversalReason = reason ? String(reason).slice(0, 260) : 'Refunded / cancelled / disputed order';
 
-    const comm = Array.from(commissionsStore.values()).find((c) => c.purchaseId === cleanPurchaseId);
+    if (deps.firestoreAdapter.isConfigured()) {
+      await Promise.all([
+        syncCollectionFromFirestore(
+          'ambassador_commissions',
+          commissionsStore,
+          'ambassador_commissions.json'
+        ),
+        syncCollectionFromFirestore(
+          'ambassador_referrals',
+          referralsStore,
+          'ambassador_referrals.json'
+        ),
+        syncCollectionFromFirestore('ambassadors', ambassadorsStore, 'ambassadors.json'),
+      ]);
+    }
+
+    const now = new Date().toISOString();
+    const reversalReason = reason
+      ? String(reason).slice(0, 260)
+      : 'Refunded / cancelled / disputed order';
+
+    const comm = Array.from(commissionsStore.values()).find(
+      (c) => c.purchaseId === cleanPurchaseId
+    );
     if (comm && comm.status !== 'reversed') {
+      const wasAvailable = comm.status === 'available';
       const reversed: AmbassadorCommissionRecord = {
         ...comm,
         status: 'reversed',
@@ -1603,7 +3841,7 @@ export function registerAmbassadorRoutes(
         await appendLedger({
           ambassador: amb,
           type: 'commission_reversed',
-          amountInr: comm.status === 'available' ? -comm.commissionAmountInr : 0,
+          amountInr: wasAvailable ? -comm.commissionAmountInr : 0,
           referenceId: cleanPurchaseId,
           description: `Commission reversed for ${cleanPurchaseId}: ${reversalReason}`,
           createdBy: 'razorpay_webhook',
@@ -1612,17 +3850,26 @@ export function registerAmbassadorRoutes(
       }
     }
 
-    const referral = Array.from(referralsStore.values()).find((r) => r.purchaseId === cleanPurchaseId);
+    const referral = Array.from(referralsStore.values()).find(
+      (r) => r.purchaseId === cleanPurchaseId || (comm?.referralId && r.id === comm.referralId)
+    );
     if (!referral) return null;
 
-    const updatedRef: AmbassadorReferralRecord = {
-      ...referral,
-      status: 'verified',
-      conversionAmount: 0,
-      rewardAmount: 0,
-      fraudReason: `Reversed: ${reversalReason}`.slice(0, 200),
-      updatedAt: now,
-    };
+    // Keep referral as 'converted' if the student still has another active non-reversed purchase commission
+    const hasOtherActiveComm = Array.from(commissionsStore.values()).some(
+      (c) => c.referralId === referral.id && c.status !== 'reversed'
+    );
+
+    const updatedRef: AmbassadorReferralRecord = hasOtherActiveComm
+      ? { ...referral, updatedAt: now }
+      : {
+          ...referral,
+          status: 'verified',
+          conversionAmount: 0,
+          rewardAmount: 0,
+          fraudReason: `Reversed: ${reversalReason}`.slice(0, 200),
+          updatedAt: now,
+        };
     referralsStore.set(referral.id, updatedRef);
     deps.saveJsonFile('ambassador_referrals.json', Object.fromEntries(referralsStore));
     await mirror('ambassador_referrals', referral.id, updatedRef);

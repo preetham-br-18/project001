@@ -1,14 +1,22 @@
 import { auth } from '../firebase/firebase';
 import type {
+  AmbassadorActivityRecord,
+  AmbassadorActivityStatus,
+  AmbassadorActivityType,
   AmbassadorApplication,
+  AmbassadorAuditLogEntry,
   AmbassadorCertificate,
+  AmbassadorCertificateType,
   AmbassadorCommissionRecord,
   AmbassadorCompetition,
+  AmbassadorCompletionStatus,
   AmbassadorDashboardPayload,
+  AmbassadorDesignation,
   AmbassadorLeaderboardEntry,
   AmbassadorLedgerEntry,
   AmbassadorMonthlySaleRow,
   AmbassadorPayoutMethod,
+  AmbassadorPointEntry,
   AmbassadorProgramSettings,
   AmbassadorRecord,
   AmbassadorReferralRecord,
@@ -42,15 +50,54 @@ export const ambassadorService = {
     return data;
   },
 
-  async getLeaderboard(): Promise<{
+  async getLeaderboard(params?: {
+    scope?: 'overall' | 'monthly' | 'college' | 'cohort';
+    month?: string;
+    college?: string;
+    cohort?: string;
+  }): Promise<{
     leaderboardPublic: boolean;
+    scope?: string;
+    monthKey?: string;
+    availableColleges?: string[];
+    availableCohorts?: string[];
     entries: AmbassadorLeaderboardEntry[];
     message?: string;
   }> {
+    const qs = new URLSearchParams();
+    if (params?.scope) qs.set('scope', params.scope);
+    if (params?.month) qs.set('month', params.month);
+    if (params?.college) qs.set('college', params.college);
+    if (params?.cohort) qs.set('cohort', params.cohort);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
     const headers = await getHeaders(true);
-    const res = await fetch('/api/ambassador/leaderboard', { headers, cache: 'no-store' });
+    const res = await fetch(`/api/ambassador/leaderboard${suffix}`, { headers, cache: 'no-store' });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data?.error || 'Unable to load leaderboard.');
+    return data;
+  },
+
+  async submitActivity(payload: {
+    title: string;
+    type: AmbassadorActivityType;
+    description: string;
+    activityDate: string;
+    studentsReached?: number;
+    evidenceUrl?: string;
+    notes?: string;
+  }): Promise<{
+    success: boolean;
+    message: string;
+    activity: AmbassadorActivityRecord;
+  }> {
+    const headers = await getHeaders(true);
+    const res = await fetch('/api/ambassador/activities', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data?.error || 'Unable to submit activity.');
     return data;
   },
 
@@ -163,14 +210,50 @@ export const ambassadorService = {
     ledger: AmbassadorLedgerEntry[];
     competitions: AmbassadorCompetition[];
     rewards: AmbassadorRewardAward[];
+    activities: AmbassadorActivityRecord[];
+    pointsHistory: AmbassadorPointEntry[];
+    auditLogs: AmbassadorAuditLogEntry[];
     monthlySales: AmbassadorMonthlySaleRow[];
     settings: AmbassadorProgramSettings;
     leaderboard: AmbassadorLeaderboardEntry[];
+    storageStatus?: {
+      mode: 'firestore_service_account' | 'firestore_user_token' | 'local_ephemeral';
+      firestoreConfigured: boolean;
+      lastSyncOk: boolean;
+      lastSyncAt: string | null;
+      lastSyncError: string | null;
+    };
   }> {
     const headers = await getHeaders(true);
     const res = await fetch('/api/ambassador/admin/overview', { headers, cache: 'no-store' });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data?.error || 'Unable to load ambassador management data.');
+    return data;
+  },
+
+  async getAdminAmbassadorDetail(id: string): Promise<{
+    ambassador: AmbassadorRecord;
+    application: AmbassadorApplication | null;
+    referrals: AmbassadorReferralRecord[];
+    commissions: AmbassadorCommissionRecord[];
+    wallet: AmbassadorWalletSummary;
+    withdrawals: AmbassadorWithdrawalRecord[];
+    ledger: AmbassadorLedgerEntry[];
+    rewards: AmbassadorRewardAward[];
+    activities: AmbassadorActivityRecord[];
+    pointsHistory: AmbassadorPointEntry[];
+    certificates: AmbassadorCertificate[];
+    auditLogs: AmbassadorAuditLogEntry[];
+    certificate: AmbassadorCertificate | null;
+    matchedBy?: string;
+  }> {
+    const headers = await getHeaders(true);
+    const res = await fetch(`/api/ambassador/admin/ambassadors/${encodeURIComponent(id)}`, {
+      headers,
+      cache: 'no-store',
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data?.error || 'Ambassador not found.');
     return data;
   },
 
@@ -184,6 +267,8 @@ export const ambassadorService = {
     }
   ): Promise<{
     success: boolean;
+    alreadyApproved?: boolean;
+    storageWarning?: string;
     application: AmbassadorApplication;
     ambassador?: AmbassadorRecord;
   }> {
@@ -201,10 +286,114 @@ export const ambassadorService = {
     return data;
   },
 
+  async updateAmbassadorProfile(
+    id: string,
+    patch: Partial<{
+      status: 'active' | 'suspended';
+      statusAuditReason: string;
+      ambassadorId: string;
+      referralCode: string;
+      name: string;
+      phone: string;
+      college: string;
+      university: string;
+      department: string;
+      yearSemester: string;
+      linkedinUrl: string;
+      cohortName: string;
+      programStartDate: string;
+      programEndDate: string;
+      designation: AmbassadorDesignation;
+      designationNote: string;
+      completionStatus: AmbassadorCompletionStatus;
+    }>
+  ): Promise<{ success: boolean; storageWarning?: string; ambassador: AmbassadorRecord }> {
+    const headers = await getHeaders(true);
+    const res = await fetch(`/api/ambassador/admin/ambassadors/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify(patch),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data?.error || 'Failed to update ambassador.');
+    return data;
+  },
+
+  async reviewActivity(
+    activityId: string,
+    params: {
+      decision: Exclude<AmbassadorActivityStatus, 'pending_review'>;
+      adminFeedback?: string;
+      pointsOverride?: number;
+    }
+  ): Promise<{
+    success: boolean;
+    pointAwardedNow?: boolean;
+    activity: AmbassadorActivityRecord;
+    ambassador: AmbassadorRecord | null;
+  }> {
+    const headers = await getHeaders(true);
+    const res = await fetch(
+      `/api/ambassador/admin/activities/${encodeURIComponent(activityId)}/review`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(params),
+      }
+    );
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data?.error || 'Failed to review activity.');
+    return data;
+  },
+
+  async adjustPoints(
+    ambassadorId: string,
+    payload: { points: number; reason: string }
+  ): Promise<{
+    success: boolean;
+    entry: AmbassadorPointEntry;
+    ambassador: AmbassadorRecord | null;
+  }> {
+    const headers = await getHeaders(true);
+    const res = await fetch(
+      `/api/ambassador/admin/ambassadors/${encodeURIComponent(ambassadorId)}/points`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+      }
+    );
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data?.error || 'Failed to adjust points.');
+    return data;
+  },
+
+  async markReferralMilestone(
+    referralId: string,
+    milestone: 'profile_complete' | 'project_completed'
+  ): Promise<{
+    success: boolean;
+    referral: AmbassadorReferralRecord;
+    ambassador: AmbassadorRecord | null;
+  }> {
+    const headers = await getHeaders(true);
+    const res = await fetch(
+      `/api/ambassador/admin/referrals/${encodeURIComponent(referralId)}/milestone`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ milestone }),
+      }
+    );
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data?.error || 'Failed to record referral milestone.');
+    return data;
+  },
+
   async updateAmbassadorStatus(
     id: string,
     patch: { status?: 'active' | 'suspended'; ambassadorId?: string }
-  ): Promise<{ success: boolean; ambassador: AmbassadorRecord }> {
+  ): Promise<{ success: boolean; storageWarning?: string; ambassador: AmbassadorRecord }> {
     const headers = await getHeaders(true);
     const res = await fetch(`/api/ambassador/admin/ambassadors/${encodeURIComponent(id)}/status`, {
       method: 'PATCH',
@@ -295,6 +484,8 @@ export const ambassadorService = {
     targetSalesCount: number;
     prizePoolInr: number;
     eligibilityNote: string;
+    payoutTimeline?: string;
+    approvedForDisplay?: boolean;
     status: 'draft' | 'active' | 'completed';
   }): Promise<{ success: boolean; competition: AmbassadorCompetition }> {
     const headers = await getHeaders(true);
@@ -350,9 +541,12 @@ export const ambassadorService = {
   async manageCertificate(
     ambassadorDocId: string,
     action: 'issue' | 'revoke',
-    reason?: string
+    reason?: string,
+    certificateType?: AmbassadorCertificateType,
+    certificateId?: string
   ): Promise<{
     success: boolean;
+    alreadyIssued?: boolean;
     certificate?: AmbassadorCertificate;
     ambassador?: AmbassadorRecord;
     revoked?: boolean;
@@ -363,7 +557,7 @@ export const ambassadorService = {
       {
         method: 'POST',
         headers,
-        body: JSON.stringify({ action, reason }),
+        body: JSON.stringify({ action, reason, certificateType, certificateId }),
       }
     );
     const data = await res.json().catch(() => ({}));

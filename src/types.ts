@@ -1400,18 +1400,60 @@ export interface VtuCatalogPayload {
 }
 
 // =========================================================================
-// VIRINTERN STUDENT AMBASSADOR PROGRAM TYPES
+// VIRINTERN STUDENT AMBASSADOR PROGRAM TYPES (2027 UPGRADE)
 // =========================================================================
 export type AmbassadorApplicationStatus = 'pending' | 'approved' | 'rejected';
 export type AmbassadorStatus = 'active' | 'suspended';
 export type AmbassadorAchievementLevel = 'starter' | 'bronze' | 'silver' | 'gold' | 'platinum';
+export type AmbassadorRecognitionTier = 'member' | 'active' | 'outstanding' | 'star';
+export type AmbassadorDesignation = 'Student Ambassador' | 'Lead Campus Ambassador';
+export type AmbassadorCompletionStatus = 'in_progress' | 'eligible' | 'completed' | 'incomplete';
 export type AmbassadorReferralStatus = 'pending_verification' | 'verified' | 'converted' | 'flagged_fraud';
+
+export type AmbassadorActivityType =
+  | 'awareness_campaign'
+  | 'student_intro'
+  | 'promotional_activity'
+  | 'community_event'
+  | 'feedback_report';
+
+export type AmbassadorActivityStatus =
+  | 'pending_review'
+  | 'approved'
+  | 'rejected'
+  | 'needs_info';
+
+export type AmbassadorPointActionType =
+  | 'verified_registration'
+  | 'profile_complete'
+  | 'project_completed'
+  | 'awareness_activity'
+  | 'campus_event'
+  | 'feedback_report'
+  | 'manual_adjustment'
+  | 'reversal';
+
+export type AmbassadorCertificateType =
+  | 'appointment'
+  | 'outstanding'
+  | 'star'
+  | 'completion'
+  | 'lead';
 
 export interface AmbassadorBadge {
   id: string;
   label: string;
   description: string;
   earnedAt?: string;
+}
+
+export interface AmbassadorAchievementItem {
+  id: string;
+  name: string;
+  description: string;
+  dateEarned: string;
+  status: 'verified' | 'awarded';
+  category: 'tier' | 'designation' | 'milestone' | 'certificate' | 'activity';
 }
 
 export interface AmbassadorApplication {
@@ -1426,6 +1468,7 @@ export interface AmbassadorApplication {
   yearSemester: string;
   linkedinUrl: string;
   motivation: string;
+  cohortName?: string;
   status: AmbassadorApplicationStatus;
   assignedAmbassadorId?: string;
   assignedReferralCode?: string;
@@ -1525,6 +1568,75 @@ export interface AmbassadorLedgerEntry {
   createdAt: string;
 }
 
+export interface AmbassadorActivityRecord {
+  id: string;
+  ambassadorDocId: string;
+  ambassadorId: string;
+  ambassadorUid?: string;
+  ambassadorName: string;
+  college: string;
+  cohortName?: string;
+  title: string;
+  type: AmbassadorActivityType;
+  description: string;
+  activityDate: string;
+  studentsReached?: number;
+  evidenceUrl?: string;
+  notes?: string;
+  status: AmbassadorActivityStatus;
+  pointsAwarded: number;
+  adminFeedback?: string;
+  reviewedBy?: string;
+  reviewedAt?: string;
+  fingerprint?: string;
+  monthKey: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AmbassadorPointEntry {
+  id: string;
+  /** Deterministic key preventing duplicate points for the same action/entity */
+  pointKey?: string;
+  ambassadorDocId: string;
+  ambassadorId: string;
+  ambassadorUid?: string;
+  actionType: AmbassadorPointActionType;
+  points: number;
+  balanceAfter: number;
+  referenceId?: string;
+  description: string;
+  monthKey: string;
+  cohortName?: string;
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface AmbassadorAuditLogEntry {
+  id: string;
+  action: string;
+  actorId: string;
+  actorEmail?: string;
+  targetType:
+    | 'application'
+    | 'ambassador'
+    | 'activity'
+    | 'points'
+    | 'referral'
+    | 'commission'
+    | 'withdrawal'
+    | 'certificate'
+    | 'competition'
+    | 'reward'
+    | 'settings';
+  targetId: string;
+  ambassadorDocId?: string;
+  ambassadorId?: string;
+  summary: string;
+  reason?: string;
+  createdAt: string;
+}
+
 export interface AmbassadorCompetition {
   id: string;
   title: string;
@@ -1533,6 +1645,8 @@ export interface AmbassadorCompetition {
   targetSalesCount: number;
   prizePoolInr: number;
   eligibilityNote: string;
+  payoutTimeline?: string;
+  approvedForDisplay?: boolean;
   status: 'draft' | 'active' | 'completed';
   createdAt: string;
   updatedAt: string;
@@ -1584,10 +1698,29 @@ export interface AmbassadorRecord {
   department: string;
   yearSemester: string;
   linkedinUrl: string;
+  photoUrl?: string;
   referralCode: string;
   status: AmbassadorStatus;
+  statusAuditReason?: string;
+  /** Cohort & 3-month program metadata */
+  cohortName?: string;
+  joiningDate?: string;
+  programStartDate?: string;
+  programEndDate?: string;
+  completionStatus?: AmbassadorCompletionStatus;
+  /** Recognition tier & manually awarded leadership designation */
+  recognitionTier?: AmbassadorRecognitionTier;
+  designation?: AmbassadorDesignation;
+  designationAwardedBy?: string;
+  designationAwardedAt?: string;
+  designationNote?: string;
+  /** Verified performance counters */
   totalReferrals: number;
   verifiedRegistrations: number;
+  activeReferredStudents?: number;
+  completedProjectsCount?: number;
+  verifiedActivitiesCount?: number;
+  performancePoints?: number;
   successfulPaidConversions: number;
   totalConversionRevenue: number;
   /** Purchase-based commissions + cash prizes (zero registration rewards) */
@@ -1611,6 +1744,10 @@ export interface AmbassadorReferralRecord {
   referredEmailMasked?: string;
   referredEmail?: string;
   status: AmbassadorReferralStatus;
+  profileCompleted?: boolean;
+  profileCompletedAt?: string;
+  projectCompleted?: boolean;
+  projectCompletedAt?: string;
   purchaseId?: string;
   purchaseSource?: 'store' | 'vtu';
   conversionAmount?: number;
@@ -1629,24 +1766,37 @@ export interface AmbassadorLeaderboardEntry {
   ambassadorId: string;
   name: string;
   college: string;
+  cohortName?: string;
   verifiedRegistrations: number;
+  verifiedActivitiesCount?: number;
+  performancePoints?: number;
   successfulPaidConversions: number;
   totalConversionRevenue: number;
   achievementLevel: AmbassadorAchievementLevel;
+  recognitionTier?: AmbassadorRecognitionTier;
+  designation?: AmbassadorDesignation;
   badgesCount: number;
 }
 
 export interface AmbassadorCertificate {
   id: string;
   certificateId: string;
+  certificateType?: AmbassadorCertificateType;
   ambassadorId: string;
   ambassadorDocId: string;
   userId?: string;
   name: string;
   college: string;
   university: string;
+  cohortName?: string;
+  designation?: AmbassadorDesignation;
+  performancePoints?: number;
   achievementLevel: AmbassadorAchievementLevel;
+  recognitionTier?: AmbassadorRecognitionTier;
   verifiedRegistrations: number;
+  verificationUrl?: string;
+  issuerName?: string;
+  issuerTitle?: string;
   status: 'active' | 'revoked';
   revokedReason?: string;
   issuedBy: string;
@@ -1656,6 +1806,14 @@ export interface AmbassadorCertificate {
 
 export interface AmbassadorProgramSettings {
   id: string;
+  programName?: string;
+  programModel?: string;
+  cohortName?: string;
+  cohortStartDate?: string;
+  cohortEndDate?: string;
+  durationMonths?: number;
+  programAnnouncement?: string;
+  incentiveEligibilityNote?: string;
   programOpen: boolean;
   leaderboardPublic: boolean;
   minVerifiedBronze: number;
@@ -1669,6 +1827,20 @@ export interface AmbassadorProgramSettings {
   /** Days to keep verified purchase commission pending before releasing to available (default 0) */
   commissionHoldDays: number;
   certificateThreshold: number;
+  /** Configurable performance point allocations */
+  pointsVerifiedRegistration?: number;
+  pointsProfileComplete?: number;
+  pointsEligibleProject?: number;
+  pointsAwarenessActivity?: number;
+  pointsCampusEvent?: number;
+  pointsQualityFeedback?: number;
+  /** Configurable recognition tier thresholds (by verified points) */
+  tierActiveMinPoints?: number;
+  tierOutstandingMinPoints?: number;
+  tierStarMinPoints?: number;
+  /** Program completion eligibility thresholds */
+  completionMinPoints?: number;
+  completionMinActivities?: number;
   updatedAt: string;
 }
 
@@ -1682,10 +1854,15 @@ export interface AmbassadorDashboardPayload {
   ledger: AmbassadorLedgerEntry[];
   rewards: AmbassadorRewardAward[];
   competitions: AmbassadorCompetition[];
+  activities?: AmbassadorActivityRecord[];
+  pointsHistory?: AmbassadorPointEntry[];
+  certificates?: AmbassadorCertificate[];
+  achievements?: AmbassadorAchievementItem[];
   leaderboardRank: number | null;
   totalActiveAmbassadors: number;
   certificate: AmbassadorCertificate | null;
   settings: AmbassadorProgramSettings;
 }
+
 
 

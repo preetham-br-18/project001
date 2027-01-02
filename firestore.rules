@@ -1885,6 +1885,34 @@ service cloud.firestore {
       allow create, update, delete: if isAdmin() && isValidId(rewardId);
     }
 
+    match /ambassador_activities/{activityId} {
+      // Ambassadors can read their own submitted activities; only admins/server can create/approve/award points
+      allow get: if isAuthenticated() && isValidId(activityId) && (
+        isAdmin() || (resource != null && resource.data.ambassadorUid == request.auth.uid)
+      );
+      allow list: if isAuthenticated() && (
+        isAdmin() || resource.data.ambassadorUid == request.auth.uid
+      );
+      allow create, update, delete: if isAdmin() && isValidId(activityId);
+    }
+
+    match /ambassador_points/{pointId} {
+      // Transparent immutable points history: owner or admin read only; server/admin write only
+      allow get: if isAuthenticated() && isValidId(pointId) && (
+        isAdmin() || (resource != null && resource.data.ambassadorUid == request.auth.uid)
+      );
+      allow list: if isAuthenticated() && (
+        isAdmin() || resource.data.ambassadorUid == request.auth.uid
+      );
+      allow create, update, delete: if isAdmin() && isValidId(pointId);
+    }
+
+    match /ambassador_audit_logs/{logId} {
+      // Strictly administrator-only audit trail
+      allow get, list: if isAdmin();
+      allow create, update, delete: if isAdmin() && isValidId(logId);
+    }
+
     // =========================================================================
     // Multi-Provider AI Evaluation Infrastructure (additive, zero secrets)
     // All AI provider secrets live strictly in server env / Secret Manager.

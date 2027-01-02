@@ -3,18 +3,22 @@ import {
   AlertCircle,
   Award,
   BookOpen,
+  Calendar,
   Check,
   CheckCircle2,
+  ClipboardCheck,
   Clock,
   Copy,
   ExternalLink,
   Gift,
   Link2,
+  Megaphone,
   Printer,
   Share2,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Star,
   TrendingUp,
   Trophy,
   Users,
@@ -23,6 +27,8 @@ import {
   XCircle,
 } from 'lucide-react';
 import type {
+  AmbassadorActivityType,
+  AmbassadorCertificate,
   AmbassadorCommissionStatus,
   AmbassadorDashboardPayload,
   AmbassadorPayoutMethod,
@@ -31,13 +37,21 @@ import type {
 } from '../types';
 import {
   ACHIEVEMENT_LEVEL_META,
+  ACTIVITY_TYPE_META,
+  CERTIFICATE_TYPE_META,
+  RECOGNITION_TIER_META,
   buildReferralLink,
+  computeProgramTimelineStages,
+  computeRecognitionTier,
+  getActivityPoints,
   getNextAchievementTarget,
+  getNextRecognitionTierTarget,
+  validateActivitySubmission,
   validateWithdrawalRequest,
 } from '../utils/ambassadorUtils';
 import { ambassadorService } from '../services/ambassadorService';
 import { getSafeExternalHref } from '../utils/urlValidation';
-import { VirInternLogo } from './VirInternLogo';
+import { AmbassadorCertificateModal } from './AmbassadorCertificateModal';
 
 interface AmbassadorPortalDashboardProps {
   dashboard: AmbassadorDashboardPayload;
@@ -89,6 +103,10 @@ export const AmbassadorPortalDashboard: React.FC<AmbassadorPortalDashboardProps>
     ledger = [],
     rewards = [],
     competitions = [],
+    activities = [],
+    pointsHistory = [],
+    certificates = [],
+    achievements = [],
     leaderboardRank,
     totalActiveAmbassadors,
     certificate,
@@ -96,7 +114,19 @@ export const AmbassadorPortalDashboard: React.FC<AmbassadorPortalDashboardProps>
   } = dashboard;
 
   const [copiedField, setCopiedField] = useState<'code' | 'link' | 'id' | null>(null);
-  const [showCertificateModal, setShowCertificateModal] = useState(false);
+  const [selectedCert, setSelectedCert] = useState<AmbassadorCertificate | null>(null);
+
+  // Activity submission state
+  const [actTitle, setActTitle] = useState('');
+  const [actType, setActType] = useState<AmbassadorActivityType>('awareness_campaign');
+  const [actDate, setActDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [actStudents, setActStudents] = useState('20');
+  const [actEvidence, setActEvidence] = useState('');
+  const [actDesc, setActDesc] = useState('');
+  const [actNotes, setActNotes] = useState('');
+  const [actSubmitting, setActSubmitting] = useState(false);
+  const [actError, setActError] = useState<string | null>(null);
+  const [actSuccess, setActSuccess] = useState<string | null>(null);
 
   // Withdrawal form state
   const [showWithdrawForm, setShowWithdrawForm] = useState(false);
@@ -218,6 +248,46 @@ export const AmbassadorPortalDashboard: React.FC<AmbassadorPortalDashboardProps>
     }
   };
 
+  const handleActivitySubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setActError(null);
+    setActSuccess(null);
+    const err = validateActivitySubmission({
+      title: actTitle,
+      type: actType,
+      description: actDesc,
+      activityDate: actDate,
+      studentsReached: actStudents,
+      evidenceUrl: actEvidence,
+    });
+    if (err) {
+      setActError(err);
+      return;
+    }
+    setActSubmitting(true);
+    try {
+      const res = await ambassadorService.submitActivity({
+        title: actTitle.trim(),
+        type: actType,
+        description: actDesc.trim(),
+        activityDate: actDate,
+        studentsReached: Number(actStudents) || 0,
+        evidenceUrl: actEvidence.trim() || undefined,
+        notes: actNotes.trim() || undefined,
+      });
+      setActSuccess(res.message || 'Activity submitted for admin verification.');
+      setActTitle('');
+      setActEvidence('');
+      setActDesc('');
+      setActNotes('');
+      onRefresh();
+    } catch (submitErr: any) {
+      setActError(submitErr?.message || 'Unable to submit campus activity.');
+    } finally {
+      setActSubmitting(false);
+    }
+  };
+
   if (!ambassador) {
     if (application) {
       const isPending = application.status === 'pending';
@@ -310,6 +380,10 @@ export const AmbassadorPortalDashboard: React.FC<AmbassadorPortalDashboardProps>
   }
 
   const levelMeta = ACHIEVEMENT_LEVEL_META[ambassador.achievementLevel] || ACHIEVEMENT_LEVEL_META.starter;
+  const perfPoints = Math.max(0, Number(ambassador.performancePoints) || 0);
+  const recognitionTier = ambassador.recognitionTier || computeRecognitionTier(perfPoints, settings);
+  const tierMeta = RECOGNITION_TIER_META[recognitionTier] || RECOGNITION_TIER_META.member;
+  const nextTierTarget = getNextRecognitionTierTarget(perfPoints, settings);
   const nextTarget = getNextAchievementTarget(ambassador.verifiedRegistrations, settings);
   const certEligible = ambassador.verifiedRegistrations >= settings.certificateThreshold;
   const certPct = Math.min(
@@ -318,62 +392,104 @@ export const AmbassadorPortalDashboard: React.FC<AmbassadorPortalDashboardProps>
       (ambassador.verifiedRegistrations / Math.max(1, settings.certificateThreshold)) * 100
     )
   );
-  const activeCompetitions = competitions.filter((c) => c.status === 'active');
+  const activeCompetitions = competitions.filter(
+    (c) => c.status === 'active' && c.approvedForDisplay !== false
+  );
+  const allCertificates = certificates.length > 0 ? certificates : certificate ? [certificate] : [];
+  const timelineStages = computeProgramTimelineStages(
+    ambassador.programStartDate || settings.cohortStartDate,
+    ambassador.programEndDate || settings.cohortEndDate
+  );
+  const initials = (ambassador.name || 'VA')
+    .split(/\s+/)
+    .slice(0, 2)
+    .map((p) => p[0]?.toUpperCase() || '')
+    .join('');
+  const joinLabel = (ambassador.joiningDate || ambassador.programStartDate || ambassador.createdAt || '').slice(0, 10);
+  const endLabel = (ambassador.programEndDate || settings.cohortEndDate || '').slice(0, 10);
+  const isLead = ambassador.designation === 'Lead Campus Ambassador';
 
   return (
     <div className="space-y-6">
+      {settings.programAnnouncement && (
+        <div className="rounded-xl border border-sky-200 bg-[#F0F7FF] px-4 py-3 text-sm text-[#0B1F3A] flex items-start gap-2.5">
+          <Megaphone className="w-4 h-4 shrink-0 mt-0.5 text-[#0A66C2]" />
+          <span>{settings.programAnnouncement}</span>
+        </div>
+      )}
+
       {ambassador.status === 'suspended' && (
         <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3.5 flex items-start gap-3 text-sm text-rose-800">
           <ShieldAlert className="w-5 h-5 shrink-0 mt-0.5 text-rose-600" />
           <div>
             <p className="font-bold">Ambassador Account Suspended</p>
             <p className="text-rose-700 mt-0.5">
-              Your referral code is paused and excluded from commissions, leaderboard rankings, and
-              new withdrawal requests.
+              Your referral code is paused and excluded from commissions, activity submissions,
+              leaderboard rankings, and new withdrawal requests.
             </p>
           </div>
         </div>
       )}
 
-      {/* Identity & Referral Sharing Card */}
-      <section className="rounded-2xl bg-gradient-to-br from-[#0A66C2] to-[#084c92] text-white p-6 sm:p-7 shadow-sm">
+      {/* Identity & Referral Sharing Card (Navy / Electric Blue) */}
+      <section className="rounded-2xl bg-gradient-to-br from-[#0B1F3A] via-[#0F2D59] to-[#0A66C2] text-white p-6 sm:p-7 shadow-sm">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-6">
-          <div className="space-y-2">
-            <p className="text-xs font-semibold uppercase tracking-wider text-sky-200">
-              VirIntern Student Ambassador Portal
-            </p>
-            <h2 className="text-2xl sm:text-3xl font-extrabold tracking-tight">
-              {ambassador.name}
-            </h2>
-            <p className="text-sm text-sky-100">
-              {ambassador.college} · {ambassador.department} · {levelMeta.label}
-            </p>
-            <div className="pt-1 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-sky-100">
-              <button
-                type="button"
-                onClick={() => copyValue(ambassador.ambassadorId, 'id')}
-                className="inline-flex items-center gap-1.5 font-mono font-semibold text-white hover:text-sky-200 transition-colors cursor-pointer"
-              >
-                ID: {ambassador.ambassadorId}
-                {copiedField === 'id' ? (
-                  <Check className="w-3.5 h-3.5 text-emerald-300" />
-                ) : (
-                  <Copy className="w-3.5 h-3.5" />
+          <div className="flex items-start gap-4">
+            <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-2xl bg-white/15 border border-white/25 flex items-center justify-center text-xl font-extrabold text-white shrink-0">
+              {initials || 'VA'}
+            </div>
+            <div className="space-y-2 min-w-0">
+              <div className="flex flex-wrap items-center gap-2 text-[11px] font-bold uppercase tracking-wider">
+                <span className="text-sky-200">
+                  {settings.programName || 'VirIntern Student Ambassador Program 2027'}
+                </span>
+                <span aria-hidden="true" className="text-sky-300/60">·</span>
+                <span className="text-emerald-300">{ambassador.status}</span>
+                {isLead && (
+                  <>
+                    <span aria-hidden="true" className="text-sky-300/60">·</span>
+                    <span className="text-amber-300 inline-flex items-center gap-1">
+                      <Star className="w-3 h-3" /> Lead Campus Ambassador
+                    </span>
+                  </>
                 )}
-              </button>
-              <span aria-hidden="true">·</span>
-              <span>
-                Commission: <strong className="text-white">{settings.commissionPercent}% on eligible paid orders</strong>
-              </span>
-              {leaderboardRank && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span>
-                    Sales Rank <strong className="text-white">#{leaderboardRank}</strong> of{' '}
-                    {totalActiveAmbassadors}
-                  </span>
-                </>
-              )}
+              </div>
+              <h2 className="text-2xl sm:text-3xl font-extrabold tracking-tight">
+                {ambassador.name}
+              </h2>
+              <p className="text-sm text-sky-100">
+                {ambassador.college} · {ambassador.department} ·{' '}
+                <strong className="text-white">{tierMeta.label}</strong>
+              </p>
+              <div className="pt-1 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-sky-100">
+                <button
+                  type="button"
+                  onClick={() => copyValue(ambassador.ambassadorId, 'id')}
+                  className="inline-flex items-center gap-1.5 font-mono font-semibold text-white hover:text-sky-200 transition-colors cursor-pointer"
+                >
+                  ID: {ambassador.ambassadorId}
+                  {copiedField === 'id' ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-300" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
+                </button>
+                <span aria-hidden="true">·</span>
+                <span>Cohort: <strong className="text-white">{ambassador.cohortName || settings.cohortName}</strong></span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  <Calendar className="w-3 h-3 inline mr-1 -mt-0.5" />
+                  {joinLabel} → {endLabel}
+                </span>
+                {leaderboardRank && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      Rank <strong className="text-white">#{leaderboardRank}</strong> of {totalActiveAmbassadors}
+                    </span>
+                  </>
+                )}
+              </div>
             </div>
           </div>
 
@@ -711,57 +827,364 @@ export const AmbassadorPortalDashboard: React.FC<AmbassadorPortalDashboardProps>
         </div>
       </section>
 
-      {/* KPI Metrics */}
-      <section className="grid grid-cols-2 lg:grid-cols-4 gap-3.5 sm:gap-4">
-        <div className="bg-white border border-sky-200/80 rounded-2xl p-4 sm:p-5">
-          <div className="flex items-center gap-2 text-xs font-semibold text-slate-500">
-            <Users className="w-4 h-4 text-[#0A66C2]" />
-            <span>Total Referrals</span>
+      {/* 9-Metric Real Performance Stats */}
+      <section className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-base font-extrabold text-[#0B1F3A]">Performance Overview</h3>
+          <span className="text-xs font-semibold text-slate-500">
+            Completion Status:{' '}
+            <strong className="uppercase text-[#0A66C2]">
+              {(ambassador.completionStatus || 'in_progress').replace('_', ' ')}
+            </strong>
+          </span>
+        </div>
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+          <div className="bg-white border border-sky-200/80 rounded-2xl p-4">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-500">
+              <Users className="w-3.5 h-3.5 text-[#0A66C2]" />
+              <span>Total Referrals</span>
+            </div>
+            <p className="text-2xl font-extrabold text-slate-900 mt-1 tabular-nums">
+              {ambassador.totalReferrals}
+            </p>
+            <p className="text-[11px] text-slate-500 mt-0.5">Attributed signups</p>
           </div>
-          <p className="text-2xl sm:text-3xl font-extrabold text-slate-900 mt-1.5 tabular-nums">
-            {ambassador.totalReferrals}
-          </p>
-          <p className="text-xs text-slate-500 mt-1">No cash reward for signups</p>
+
+          <div className="bg-white border border-sky-200/80 rounded-2xl p-4">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-500">
+              <ShieldCheck className="w-3.5 h-3.5 text-sky-600" />
+              <span>Verified Signups</span>
+            </div>
+            <p className="text-2xl font-extrabold text-[#0A66C2] mt-1 tabular-nums">
+              {ambassador.verifiedRegistrations}
+            </p>
+            <p className="text-[11px] text-slate-500 mt-0.5">Non-cash points eligible</p>
+          </div>
+
+          <div className="bg-white border border-sky-200/80 rounded-2xl p-4">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-500">
+              <CheckCircle2 className="w-3.5 h-3.5 text-indigo-600" />
+              <span>Active Students</span>
+            </div>
+            <p className="text-2xl font-extrabold text-slate-900 mt-1 tabular-nums">
+              {ambassador.activeReferredStudents || 0}
+            </p>
+            <p className="text-[11px] text-slate-500 mt-0.5">Completed profiles</p>
+          </div>
+
+          <div className="bg-white border border-sky-200/80 rounded-2xl p-4">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-500">
+              <Award className="w-3.5 h-3.5 text-teal-600" />
+              <span>Projects Done</span>
+            </div>
+            <p className="text-2xl font-extrabold text-slate-900 mt-1 tabular-nums">
+              {ambassador.completedProjectsCount || 0}
+            </p>
+            <p className="text-[11px] text-slate-500 mt-0.5">Referred participants</p>
+          </div>
+
+          <div className="bg-white border border-sky-200/80 rounded-2xl p-4">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-500">
+              <ClipboardCheck className="w-3.5 h-3.5 text-[#0A66C2]" />
+              <span>Verified Activities</span>
+            </div>
+            <p className="text-2xl font-extrabold text-[#0B1F3A] mt-1 tabular-nums">
+              {ambassador.verifiedActivitiesCount || 0}
+            </p>
+            <p className="text-[11px] text-slate-500 mt-0.5">Approved by admins</p>
+          </div>
+
+          <div className="bg-white border border-[#BFDBFE] rounded-2xl p-4 bg-[#F0F7FF]/40">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-[#0A66C2]">
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>Performance Points</span>
+            </div>
+            <p className="text-2xl font-extrabold text-[#0B1F3A] mt-1 tabular-nums">
+              {perfPoints}
+            </p>
+            <p className="text-[11px] text-slate-600 mt-0.5">{tierMeta.shortLabel} tier</p>
+          </div>
+
+          <div className="bg-white border border-sky-200/80 rounded-2xl p-4">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-500">
+              <Trophy className="w-3.5 h-3.5 text-amber-600" />
+              <span>Leaderboard Rank</span>
+            </div>
+            <p className="text-2xl font-extrabold text-slate-900 mt-1 tabular-nums">
+              {leaderboardRank ? `#${leaderboardRank}` : '—'}
+            </p>
+            <p className="text-[11px] text-slate-500 mt-0.5">
+              {totalActiveAmbassadors > 0 ? `of ${totalActiveAmbassadors} active` : 'Pending rank'}
+            </p>
+          </div>
+
+          <div className="bg-white border border-sky-200/80 rounded-2xl p-4">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-500">
+              <TrendingUp className="w-3.5 h-3.5 text-emerald-600" />
+              <span>Eligible Commission</span>
+            </div>
+            <p className="text-2xl font-extrabold text-emerald-700 mt-1 tabular-nums">
+              ₹{Math.round(effectiveWallet.commissionEarnings).toLocaleString('en-IN')}
+            </p>
+            <p className="text-[11px] text-slate-500 mt-0.5">
+              {ambassador.successfulPaidConversions} paid sale(s)
+            </p>
+          </div>
+
+          <div className="bg-white border border-emerald-200/80 rounded-2xl p-4 col-span-2 sm:col-span-1 lg:col-span-2">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-800">
+              <Wallet className="w-3.5 h-3.5 text-emerald-600" />
+              <span>Available Wallet Balance</span>
+            </div>
+            <p className="text-2xl font-extrabold text-emerald-700 mt-1 tabular-nums">
+              ₹{Math.round(effectiveWallet.availableBalance).toLocaleString('en-IN')}
+            </p>
+            <p className="text-[11px] text-emerald-700/80 mt-0.5">
+              Min withdrawal ₹{minWithdrawal} · Pending ₹{Math.round(effectiveWallet.pendingCommission).toLocaleString('en-IN')}
+            </p>
+          </div>
+        </div>
+      </section>
+
+      {/* Three-Month Program Timeline */}
+      <section className="bg-white border border-sky-200/80 rounded-2xl p-5 sm:p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-base font-extrabold text-[#0B1F3A] flex items-center gap-2">
+              <Calendar className="w-4 h-4 text-[#0A66C2]" />
+              Three-Month Leadership Timeline ({ambassador.cohortName || settings.cohortName})
+            </h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Structured roadmap across foundation, growth, and leadership milestones.
+            </p>
+          </div>
+          {nextTierTarget && (
+            <span className="text-xs font-semibold text-[#0A66C2]">
+              {nextTierTarget.remaining} pts to {nextTierTarget.nextLabel}
+            </span>
+          )}
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          {timelineStages.map((stage) => (
+            <div
+              key={stage.monthNumber}
+              className={`rounded-xl border p-4 space-y-2 ${
+                stage.status === 'active'
+                  ? 'border-[#0A66C2] bg-[#F0F7FF]'
+                  : stage.status === 'completed'
+                  ? 'border-emerald-200 bg-emerald-50/40'
+                  : 'border-slate-200 bg-slate-50/60'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-extrabold text-[#0B1F3A]">{stage.title}</span>
+                <span
+                  className={`text-[10px] font-bold uppercase ${
+                    stage.status === 'active'
+                      ? 'text-[#0A66C2]'
+                      : stage.status === 'completed'
+                      ? 'text-emerald-700'
+                      : 'text-slate-500'
+                  }`}
+                >
+                  {stage.status}
+                </span>
+              </div>
+              <p className="text-xs font-semibold text-slate-700">{stage.subtitle}</p>
+              <p className="text-[11px] text-slate-500">
+                {stage.startDateLabel} – {stage.endDateLabel}
+              </p>
+              <ul className="space-y-1 text-xs text-slate-600 pt-1">
+                {stage.items.map((item) => (
+                  <li key={item} className="flex items-center gap-1.5">
+                    <CheckCircle2 className="w-3 h-3 text-[#0A66C2] shrink-0" />
+                    <span>{item}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {/* Campus Activity Submission & Verification Log */}
+      <section className="bg-white border border-sky-200/80 rounded-2xl p-5 sm:p-6 space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-base font-extrabold text-[#0B1F3A] flex items-center gap-2">
+              <ClipboardCheck className="w-4 h-4 text-[#0A66C2]" />
+              Campus Activity Submissions
+            </h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Log campus awareness sessions, events, or feedback reports. Admin-verified activities
+              earn non-cash performance points toward recognition tiers and certificates.
+            </p>
+          </div>
+          <span className="text-xs font-semibold text-slate-500">
+            {activities.length} submitted
+          </span>
         </div>
 
-        <div className="bg-white border border-sky-200/80 rounded-2xl p-4 sm:p-5">
-          <div className="flex items-center gap-2 text-xs font-semibold text-slate-500">
-            <ShieldCheck className="w-4 h-4 text-sky-600" />
-            <span>Verified Registrations</span>
+        <form
+          onSubmit={handleActivitySubmit}
+          className="rounded-xl bg-slate-50 border border-slate-200 p-4 space-y-3"
+        >
+          {actError && (
+            <div className="rounded-lg bg-rose-50 border border-rose-200 px-3 py-2 text-xs text-rose-700 flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{actError}</span>
+            </div>
+          )}
+          {actSuccess && (
+            <div className="rounded-lg bg-emerald-50 border border-emerald-200 px-3 py-2 text-xs text-emerald-800 flex items-start gap-2">
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" />
+              <span>{actSuccess}</span>
+            </div>
+          )}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            <label className="block space-y-1 text-xs sm:col-span-2">
+              <span className="font-semibold text-slate-700">Activity Title *</span>
+              <input
+                type="text"
+                required
+                disabled={ambassador.status !== 'active'}
+                value={actTitle}
+                onChange={(e) => setActTitle(e.target.value)}
+                placeholder="e.g. CSE 6th Sem VirIntern Intro Session"
+                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2"
+              />
+            </label>
+            <label className="block space-y-1 text-xs">
+              <span className="font-semibold text-slate-700">
+                Type (+{getActivityPoints(actType, settings)} pts)
+              </span>
+              <select
+                disabled={ambassador.status !== 'active'}
+                value={actType}
+                onChange={(e) => setActType(e.target.value as AmbassadorActivityType)}
+                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2"
+              >
+                {(Object.keys(ACTIVITY_TYPE_META) as AmbassadorActivityType[]).map((t) => (
+                  <option key={t} value={t}>
+                    {ACTIVITY_TYPE_META[t].label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="block space-y-1 text-xs">
+              <span className="font-semibold text-slate-700">Activity Date *</span>
+              <input
+                type="date"
+                required
+                disabled={ambassador.status !== 'active'}
+                value={actDate}
+                onChange={(e) => setActDate(e.target.value)}
+                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2"
+              />
+            </label>
+            <label className="block space-y-1 text-xs">
+              <span className="font-semibold text-slate-700">Students Reached</span>
+              <input
+                type="number"
+                min={0}
+                max={50000}
+                disabled={ambassador.status !== 'active'}
+                value={actStudents}
+                onChange={(e) => setActStudents(e.target.value)}
+                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2"
+              />
+            </label>
+            <label className="block space-y-1 text-xs sm:col-span-3">
+              <span className="font-semibold text-slate-700">Evidence URL (optional, https://)</span>
+              <input
+                type="url"
+                disabled={ambassador.status !== 'active'}
+                value={actEvidence}
+                onChange={(e) => setActEvidence(e.target.value)}
+                placeholder="https://drive.google.com/... or LinkedIn post link"
+                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2"
+              />
+            </label>
           </div>
-          <p className="text-2xl sm:text-3xl font-extrabold text-[#0A66C2] mt-1.5 tabular-nums">
-            {ambassador.verifiedRegistrations}
-          </p>
-          <p className="text-xs text-slate-500 mt-1">Counts toward badges &amp; certificate</p>
-        </div>
+          <textarea
+            rows={2}
+            required
+            disabled={ambassador.status !== 'active'}
+            value={actDesc}
+            onChange={(e) => setActDesc(e.target.value)}
+            placeholder="Describe what you conducted, student response, and outcomes (min 20 characters)..."
+            className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs"
+          />
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <input
+              type="text"
+              disabled={ambassador.status !== 'active'}
+              value={actNotes}
+              onChange={(e) => setActNotes(e.target.value)}
+              placeholder="Optional notes for reviewer"
+              className="flex-1 min-w-[200px] rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs"
+            />
+            <button
+              type="submit"
+              disabled={actSubmitting || ambassador.status !== 'active'}
+              className="px-4 py-2 rounded-lg bg-[#0A66C2] hover:bg-blue-700 disabled:bg-slate-400 text-white text-xs font-bold cursor-pointer"
+            >
+              {actSubmitting ? 'Submitting...' : 'Submit Activity for Review'}
+            </button>
+          </div>
+        </form>
 
-        <div className="bg-white border border-sky-200/80 rounded-2xl p-4 sm:p-5">
-          <div className="flex items-center gap-2 text-xs font-semibold text-slate-500">
-            <TrendingUp className="w-4 h-4 text-emerald-600" />
-            <span>Eligible Paid Sales</span>
+        {activities.length === 0 ? (
+          <p className="text-xs text-slate-500">
+            No activities submitted yet. Log your first campus awareness session above!
+          </p>
+        ) : (
+          <div className="overflow-x-auto border border-slate-200/80 rounded-xl">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-50 text-slate-600 font-semibold border-b border-slate-100">
+                <tr>
+                  <th className="px-4 py-2.5">Date</th>
+                  <th className="px-4 py-2.5">Activity</th>
+                  <th className="px-4 py-2.5">Reach</th>
+                  <th className="px-4 py-2.5">Status</th>
+                  <th className="px-4 py-2.5">Admin Feedback</th>
+                  <th className="px-4 py-2.5 text-right">Points</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {activities.map((act) => (
+                  <tr key={act.id}>
+                    <td className="px-4 py-2.5 text-slate-600 whitespace-nowrap">{act.activityDate}</td>
+                    <td className="px-4 py-2.5">
+                      <p className="font-bold text-slate-900">{act.title}</p>
+                      <p className="text-[11px] text-slate-500">
+                        {ACTIVITY_TYPE_META[act.type]?.shortLabel || act.type}
+                      </p>
+                    </td>
+                    <td className="px-4 py-2.5 tabular-nums text-slate-700">{act.studentsReached || 0}</td>
+                    <td
+                      className={`px-4 py-2.5 font-bold uppercase ${
+                        act.status === 'approved'
+                          ? 'text-emerald-700'
+                          : act.status === 'rejected'
+                          ? 'text-rose-700'
+                          : act.status === 'needs_info'
+                          ? 'text-sky-700'
+                          : 'text-amber-700'
+                      }`}
+                    >
+                      {act.status.replace('_', ' ')}
+                    </td>
+                    <td className="px-4 py-2.5 text-slate-600">{act.adminFeedback || '—'}</td>
+                    <td className="px-4 py-2.5 text-right font-bold text-[#0B1F3A] tabular-nums">
+                      {act.pointsAwarded ? `+${act.pointsAwarded}` : '0'}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
-          <p className="text-2xl sm:text-3xl font-extrabold text-emerald-700 mt-1.5 tabular-nums">
-            {ambassador.successfulPaidConversions}
-          </p>
-          <p className="text-xs text-slate-500 mt-1">
-            ₹{Math.round(ambassador.totalConversionRevenue || 0).toLocaleString('en-IN')} revenue
-          </p>
-        </div>
-
-        <div className="bg-white border border-sky-200/80 rounded-2xl p-4 sm:p-5">
-          <div className="flex items-center gap-2 text-xs font-semibold text-slate-500">
-            <Trophy className="w-4 h-4 text-amber-600" />
-            <span>Sales Leaderboard Rank</span>
-          </div>
-          <p className="text-2xl sm:text-3xl font-extrabold text-slate-900 mt-1.5 tabular-nums">
-            {leaderboardRank ? `#${leaderboardRank}` : '—'}
-          </p>
-          <p className="text-xs text-slate-500 mt-1">
-            {totalActiveAmbassadors > 0
-              ? `Out of ${totalActiveAmbassadors} active`
-              : 'Ranked by verified sales'}
-          </p>
-        </div>
+        )}
       </section>
 
       {/* Purchase-Wise Commission Breakdown */}
@@ -1021,49 +1444,67 @@ export const AmbassadorPortalDashboard: React.FC<AmbassadorPortalDashboardProps>
 
           <div className="bg-white border border-sky-200/80 rounded-2xl p-5 sm:p-6 space-y-4">
             <div className="flex items-center justify-between">
-              <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
+              <h3 className="text-base font-bold text-[#0B1F3A] flex items-center gap-2">
                 <Award className="w-4 h-4 text-[#0A66C2]" />
-                Digital Certificate
+                Digital Certificates ({allCertificates.filter((c) => c.status === 'active').length})
               </h3>
-              {certificate?.status === 'active' && (
-                <span className="text-xs font-bold text-emerald-700">Issued</span>
-              )}
             </div>
 
-            {certificate && certificate.status === 'active' ? (
+            {allCertificates.length > 0 ? (
               <div className="space-y-3">
-                <div className="rounded-xl bg-[#F0F7FF] border border-sky-200 p-4 space-y-1.5 text-xs">
-                  <p className="font-bold text-slate-900 text-sm">
-                    Official VirIntern Ambassador Certificate
-                  </p>
-                  <p className="font-mono text-[#0A66C2] font-semibold">
-                    {certificate.certificateId}
-                  </p>
-                  <p className="text-slate-600">
-                    Issued on {new Date(certificate.issuedAt).toLocaleDateString('en-IN')} ·{' '}
-                    {ACHIEVEMENT_LEVEL_META[certificate.achievementLevel]?.shortLabel || 'Starter'}{' '}
-                    tier
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setShowCertificateModal(true)}
-                  className="w-full px-4 py-2.5 rounded-lg bg-[#0A66C2] hover:bg-blue-700 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer min-h-[42px]"
-                >
-                  <Printer className="w-4 h-4" />
-                  View &amp; Print Certificate
-                </button>
+                {allCertificates.map((cert) => {
+                  const cType = cert.certificateType || 'appointment';
+                  const cMeta = CERTIFICATE_TYPE_META[cType] || CERTIFICATE_TYPE_META.appointment;
+                  return (
+                    <div
+                      key={cert.certificateId}
+                      className={`rounded-xl border p-3.5 space-y-2 text-xs ${
+                        cert.status === 'active'
+                          ? 'bg-[#F0F7FF] border-sky-200'
+                          : 'bg-rose-50/60 border-rose-200'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <p className="font-bold text-[#0B1F3A]">{cMeta.title}</p>
+                          <p className="font-mono text-[#0A66C2] font-semibold mt-0.5">
+                            {cert.certificateId}
+                          </p>
+                        </div>
+                        <span
+                          className={`text-[10px] font-bold uppercase ${
+                            cert.status === 'active' ? 'text-emerald-700' : 'text-rose-700'
+                          }`}
+                        >
+                          {cert.status}
+                        </span>
+                      </div>
+                      <p className="text-slate-600">
+                        Issued {new Date(cert.issuedAt).toLocaleDateString('en-IN')} ·{' '}
+                        {cert.cohortName || settings.cohortName}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedCert(cert)}
+                        className="w-full px-3 py-2 rounded-lg bg-[#0B1F3A] hover:bg-[#0A66C2] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                      >
+                        <Printer className="w-3.5 h-3.5" />
+                        View QR Certificate / Save PDF
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
             ) : (
               <div className="space-y-3">
                 <p className="text-xs text-slate-600 leading-relaxed">
                   {certEligible
                     ? 'You have met the verified referral milestone for an Ambassador Certificate.'
-                    : `Reach ${settings.certificateThreshold} verified registrations to qualify for an official VirIntern Student Ambassador Certificate.`}
+                    : `Reach ${settings.certificateThreshold} verified registrations or complete the 3-month program to unlock official VirIntern certificates.`}
                 </p>
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between text-xs font-semibold text-slate-700">
-                    <span>Certificate eligibility</span>
+                    <span>Legacy referral milestone</span>
                     <span>
                       {ambassador.verifiedRegistrations}/{settings.certificateThreshold}
                     </span>
@@ -1076,6 +1517,96 @@ export const AmbassadorPortalDashboard: React.FC<AmbassadorPortalDashboardProps>
             )}
           </div>
         </div>
+      </div>
+
+      {/* My Achievements & Points History */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        <section className="lg:col-span-5 bg-white border border-sky-200/80 rounded-2xl p-5 space-y-3">
+          <div className="flex items-center justify-between">
+            <h3 className="text-base font-bold text-[#0B1F3A] flex items-center gap-2">
+              <Star className="w-4 h-4 text-amber-500" />
+              My Achievements
+            </h3>
+            <span className="text-xs font-semibold text-slate-500">{achievements.length} earned</span>
+          </div>
+          {achievements.length === 0 ? (
+            <p className="text-xs text-slate-500">
+              Complete activities, reach verified milestones, and climb recognition tiers to build your record.
+            </p>
+          ) : (
+            <div className="space-y-2.5 max-h-72 overflow-y-auto pr-1">
+              {achievements.map((item) => (
+                <div
+                  key={item.id}
+                  className="rounded-xl border border-slate-200 bg-slate-50/60 p-3 text-xs space-y-1"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-[#0B1F3A]">{item.name}</span>
+                    <span className="text-[10px] font-bold uppercase text-[#0A66C2]">
+                      {item.status}
+                    </span>
+                  </div>
+                  <p className="text-slate-600">{item.description}</p>
+                  <p className="text-[10px] text-slate-400">
+                    {new Date(item.dateEarned).toLocaleDateString('en-IN')}
+                  </p>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
+        <section className="lg:col-span-7 bg-white border border-sky-200/80 rounded-2xl overflow-hidden">
+          <div className="px-5 py-4 border-b border-sky-100 flex items-center justify-between gap-2">
+            <div>
+              <h3 className="text-base font-bold text-[#0B1F3A]">Performance Points History</h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Server-verified, auditable ledger of non-cash performance points.
+              </p>
+            </div>
+            <span className="text-sm font-extrabold text-[#0A66C2] tabular-nums">
+              {perfPoints} pts
+            </span>
+          </div>
+          {pointsHistory.length === 0 ? (
+            <p className="p-6 text-center text-xs text-slate-500">
+              No points awarded yet. Submit a campus activity or refer classmates to begin earning points.
+            </p>
+          ) : (
+            <div className="overflow-x-auto max-h-72">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-sky-50/70 text-slate-600 font-semibold border-b border-sky-100">
+                  <tr>
+                    <th className="px-4 py-2.5">Date</th>
+                    <th className="px-4 py-2.5">Action</th>
+                    <th className="px-4 py-2.5">Description</th>
+                    <th className="px-4 py-2.5 text-right">Points</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {pointsHistory.map((pt) => (
+                    <tr key={pt.id}>
+                      <td className="px-4 py-2.5 text-slate-500 whitespace-nowrap">
+                        {new Date(pt.createdAt).toLocaleDateString('en-IN')}
+                      </td>
+                      <td className="px-4 py-2.5 font-semibold uppercase text-slate-700">
+                        {pt.actionType.replace(/_/g, ' ')}
+                      </td>
+                      <td className="px-4 py-2.5 text-slate-600">{pt.description}</td>
+                      <td
+                        className={`px-4 py-2.5 text-right font-bold tabular-nums ${
+                          pt.points >= 0 ? 'text-emerald-700' : 'text-rose-700'
+                        }`}
+                      >
+                        {pt.points >= 0 ? `+${pt.points}` : pt.points}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
       </div>
 
       {/* Auditable Transaction Ledger */}
@@ -1180,81 +1711,12 @@ export const AmbassadorPortalDashboard: React.FC<AmbassadorPortalDashboardProps>
         )}
       </section>
 
-      {/* Printable Certificate Modal */}
-      {showCertificateModal && certificate && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="ambassador-cert-title"
-          onClick={() => setShowCertificateModal(false)}
-        >
-          <div
-            className="w-full max-w-2xl bg-white rounded-2xl border border-sky-200 shadow-2xl overflow-hidden"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="px-5 py-3.5 bg-sky-50 border-b border-sky-100 flex items-center justify-between no-print">
-              <h4 id="ambassador-cert-title" className="text-sm font-bold text-slate-900">
-                Ambassador Certificate Preview
-              </h4>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => window.print()}
-                  className="px-3 py-1.5 rounded-lg bg-[#0A66C2] hover:bg-blue-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Printer className="w-3.5 h-3.5" />
-                  Print / Save PDF
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowCertificateModal(false)}
-                  className="p-1.5 rounded-lg text-slate-500 hover:bg-sky-100 cursor-pointer"
-                  aria-label="Close certificate preview"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-            </div>
-
-            <div className="p-8 sm:p-10 text-center bg-gradient-to-br from-white via-[#F0F7FF]/50 to-white border-[6px] border-double border-[#0A66C2]/30 m-4 rounded-xl space-y-5">
-              <div className="flex justify-center">
-                <VirInternLogo variant="horizontal" size="md" />
-              </div>
-              <p className="text-xs font-bold uppercase tracking-[0.2em] text-[#0A66C2]">
-                Certificate of Campus Leadership
-              </p>
-              <p className="text-sm text-slate-600">This certifies that</p>
-              <h3 className="text-3xl font-extrabold text-slate-900 tracking-tight">
-                {certificate.name}
-              </h3>
-              <p className="text-sm text-slate-700 max-w-lg mx-auto leading-relaxed">
-                of <strong>{certificate.college}</strong> ({certificate.university}) has served with
-                distinction as an official <strong>VirIntern Student Ambassador</strong>, reaching{' '}
-                <strong>{certificate.verifiedRegistrations} verified student referrals</strong> and
-                achieving{' '}
-                <strong>
-                  {ACHIEVEMENT_LEVEL_META[certificate.achievementLevel]?.label || 'Ambassador'}
-                </strong>{' '}
-                recognition.
-              </p>
-              <div className="pt-4 border-t border-sky-200/80 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-600">
-                <div className="text-left">
-                  <p className="font-semibold text-slate-900">Credential ID</p>
-                  <p className="font-mono text-[#0A66C2]">{certificate.certificateId}</p>
-                </div>
-                <div className="text-center">
-                  <p className="font-semibold text-slate-900">Ambassador ID</p>
-                  <p className="font-mono">{certificate.ambassadorId}</p>
-                </div>
-                <div className="text-right">
-                  <p className="font-semibold text-slate-900">Issued On</p>
-                  <p>{new Date(certificate.issuedAt).toLocaleDateString('en-IN')}</p>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
+      {/* QR-Verified Digital Certificate Modal */}
+      {selectedCert && (
+        <AmbassadorCertificateModal
+          certificate={selectedCert}
+          onClose={() => setSelectedCert(null)}
+        />
       )}
     </div>
   );

@@ -150,22 +150,49 @@ export class VeieFirestoreAdapter {
     }
   }
 
-  private buildDocUrl(collection: string, docId: string): string {
-    const projectId = encodeURIComponent(this.resolveProjectId());
-    const dbId = encodeURIComponent(this.resolveDatabaseId());
-    const col = encodeURIComponent(collection);
-    const id = encodeURIComponent(docId);
-    return `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${dbId}/documents/${col}/${id}`;
+  private async resolveAuthToken(bearerToken?: string): Promise<string | null> {
+    if (this.isConfigured()) {
+      const saToken = await this.getAccessToken();
+      if (saToken) return saToken;
+    }
+    const clean = String(bearerToken || '').trim();
+    return clean || null;
   }
 
-  public async saveDocument(
+  private buildBaseUrl(): string {
+    const projectId = encodeURIComponent(this.resolveProjectId());
+    const dbId = encodeURIComponent(this.resolveDatabaseId());
+    return `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${dbId}/documents`;
+  }
+
+  private buildDocUrl(collection: string, docId: string): string {
+    const col = encodeURIComponent(collection);
+    const id = encodeURIComponent(docId);
+    return `${this.buildBaseUrl()}/${col}/${id}`;
+  }
+
+  private decodeDoc<T = Record<string, any>>(json: any): { id: string; data: T } | null {
+    if (!json || typeof json !== 'object' || !json.fields) return null;
+    const rawName = String(json.name || '');
+    const docId = rawName.includes('/') ? decodeURIComponent(rawName.split('/').pop() || '') : '';
+    const out: Record<string, any> = {};
+    for (const [k, v] of Object.entries(json.fields)) {
+      out[k] = decodeFirestoreValue(v);
+    }
+    if (!out.id && docId) out.id = docId;
+    return { id: docId || String(out.id || ''), data: out as T };
+  }
+
+  public async saveDocumentWithResult(
     collection: string,
     docId: string,
-    data: Record<string, unknown>
-  ): Promise<boolean> {
-    if (!this.isConfigured()) return false;
-    const token = await this.getAccessToken();
-    if (!token) return false;
+    data: Record<string, unknown>,
+    opts?: { bearerToken?: string }
+  ): Promise<{ ok: boolean; status?: number; error?: string }> {
+    const token = await this.resolveAuthToken(opts?.bearerToken);
+    if (!token) {
+      return { ok: false, error: 'Firestore credentials unavailable (no service account or bearer token).' };
+    }
     try {
       const fields: Record<string, any> = {};
       for (const [k, v] of Object.entries(data)) {
@@ -179,36 +206,187 @@ export class VeieFirestoreAdapter {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({ fields }),
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(8000),
       });
-      return resp.ok;
-    } catch {
-      return false;
+      if (!resp.ok) {
+        const errBody: any = await resp.json().catch(() => ({}));
+        const msg = errBody?.error?.message || `Firestore write failed with HTTP ${resp.status}`;
+        return { ok: false, status: resp.status, error: String(msg) };
+      }
+      return { ok: true, status: resp.status };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || 'Firestore write network error.' };
     }
+  }
+
+  public async saveDocument(
+    collection: string,
+    docId: string,
+    data: Record<string, unknown>,
+    opts?: { bearerToken?: string }
+  ): Promise<boolean> {
+    const result = await this.saveDocumentWithResult(collection, docId, data, opts);
+    return result.ok;
   }
 
   public async getDocument<T = Record<string, any>>(
     collection: string,
-    docId: string
+    docId: string,
+    opts?: { bearerToken?: string }
   ): Promise<T | null> {
-    if (!this.isConfigured()) return null;
-    const token = await this.getAccessToken();
+    const token = await this.resolveAuthToken(opts?.bearerToken);
     if (!token) return null;
     try {
       const resp = await fetch(this.buildDocUrl(collection, docId), {
         headers: { Authorization: `Bearer ${token}` },
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(8000),
       });
       if (!resp.ok) return null;
       const json: any = await resp.json().catch(() => null);
-      if (!json?.fields) return null;
-      const out: Record<string, any> = {};
-      for (const [k, v] of Object.entries(json.fields)) {
-        out[k] = decodeFirestoreValue(v);
-      }
-      return out as T;
+      const decoded = this.decodeDoc<T>(json);
+      return decoded ? decoded.data : null;
     } catch {
       return null;
+    }
+  }
+
+  public async deleteDocumentWithResult(
+    collection: string,
+    docId: string,
+    opts?: { bearerToken?: string }
+  ): Promise<{ ok: boolean; status?: number; error?: string }> {
+    const token = await this.resolveAuthToken(opts?.bearerToken);
+    if (!token) {
+      return { ok: false, error: 'Firestore credentials unavailable.' };
+    }
+    try {
+      const resp = await fetch(this.buildDocUrl(collection, docId), {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!resp.ok && resp.status !== 404) {
+        const errBody: any = await resp.json().catch(() => ({}));
+        return {
+          ok: false,
+          status: resp.status,
+          error: String(errBody?.error?.message || `Firestore delete failed with HTTP ${resp.status}`),
+        };
+      }
+      return { ok: true, status: resp.status };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || 'Firestore delete network error.' };
+    }
+  }
+
+  public async deleteDocument(
+    collection: string,
+    docId: string,
+    opts?: { bearerToken?: string }
+  ): Promise<boolean> {
+    const result = await this.deleteDocumentWithResult(collection, docId, opts);
+    return result.ok;
+  }
+
+  public async listDocuments<T = Record<string, any>>(
+    collection: string,
+    opts?: { bearerToken?: string; pageSize?: number; maxDocs?: number }
+  ): Promise<{ ok: boolean; docs: Array<{ id: string; data: T }>; error?: string; status?: number }> {
+    const token = await this.resolveAuthToken(opts?.bearerToken);
+    if (!token) {
+      return { ok: false, docs: [], error: 'Firestore credentials unavailable.' };
+    }
+    const pageSize = Math.min(300, Math.max(1, opts?.pageSize || 200));
+    const maxDocs = Math.min(5000, Math.max(1, opts?.maxDocs || 1000));
+    const docs: Array<{ id: string; data: T }> = [];
+    let pageToken = '';
+
+    try {
+      while (docs.length < maxDocs) {
+        const url = new URL(`${this.buildBaseUrl()}/${encodeURIComponent(collection)}`);
+        url.searchParams.set('pageSize', String(Math.min(pageSize, maxDocs - docs.length)));
+        if (pageToken) url.searchParams.set('pageToken', pageToken);
+
+        const resp = await fetch(url.toString(), {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(8000),
+        });
+        if (!resp.ok) {
+          const errBody: any = await resp.json().catch(() => ({}));
+          return {
+            ok: false,
+            docs,
+            status: resp.status,
+            error: String(errBody?.error?.message || `Firestore list failed with HTTP ${resp.status}`),
+          };
+        }
+        const json: any = await resp.json().catch(() => ({}));
+        const rawDocs: any[] = Array.isArray(json?.documents) ? json.documents : [];
+        for (const rawDoc of rawDocs) {
+          const decoded = this.decodeDoc<T>(rawDoc);
+          if (decoded && decoded.id) docs.push(decoded);
+        }
+        pageToken = typeof json?.nextPageToken === 'string' ? json.nextPageToken : '';
+        if (!pageToken || rawDocs.length === 0) break;
+      }
+      return { ok: true, docs };
+    } catch (err: any) {
+      return { ok: false, docs, error: err?.message || 'Firestore list network error.' };
+    }
+  }
+
+  public async queryByField<T = Record<string, any>>(
+    collection: string,
+    fieldPath: string,
+    value: string | number | boolean,
+    opts?: { bearerToken?: string; limit?: number }
+  ): Promise<{ ok: boolean; docs: Array<{ id: string; data: T }>; error?: string; status?: number }> {
+    const token = await this.resolveAuthToken(opts?.bearerToken);
+    if (!token) {
+      return { ok: false, docs: [], error: 'Firestore credentials unavailable.' };
+    }
+    try {
+      const resp = await fetch(`${this.buildBaseUrl()}:runQuery`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          structuredQuery: {
+            from: [{ collectionId: collection }],
+            where: {
+              fieldFilter: {
+                field: { fieldPath },
+                op: 'EQUAL',
+                value: encodeFirestoreValue(value),
+              },
+            },
+            limit: Math.min(500, Math.max(1, opts?.limit || 200)),
+          },
+        }),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!resp.ok) {
+        const errBody: any = await resp.json().catch(() => ({}));
+        return {
+          ok: false,
+          docs: [],
+          status: resp.status,
+          error: String(errBody?.error?.message || `Firestore query failed with HTTP ${resp.status}`),
+        };
+      }
+      const rows: any = await resp.json().catch(() => []);
+      const docs: Array<{ id: string; data: T }> = [];
+      if (Array.isArray(rows)) {
+        for (const row of rows) {
+          const decoded = this.decodeDoc<T>(row?.document);
+          if (decoded && decoded.id) docs.push(decoded);
+        }
+      }
+      return { ok: true, docs };
+    } catch (err: any) {
+      return { ok: false, docs: [], error: err?.message || 'Firestore query network error.' };
     }
   }
 }

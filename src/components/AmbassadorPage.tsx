@@ -10,21 +10,27 @@ import {
   GraduationCap,
   LayoutDashboard,
   Megaphone,
+  Search,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Star,
   Trophy,
   Users,
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { ambassadorService } from '../services/ambassadorService';
 import type {
+  AmbassadorCertificate,
   AmbassadorDashboardPayload,
   AmbassadorLeaderboardEntry,
   AmbassadorProgramSettings,
 } from '../types';
 import {
-  ACHIEVEMENT_LEVEL_META,
+  CERTIFICATE_TYPE_META,
   DEFAULT_AMBASSADOR_SETTINGS,
+  RECOGNITION_TIER_META,
+  getMonthKey,
   validateAmbassadorApplication,
 } from '../utils/ambassadorUtils';
 import { AmbassadorPortalDashboard } from './AmbassadorPortalDashboard';
@@ -33,7 +39,7 @@ interface AmbassadorPageProps {
   onOpenAuth: (mode?: 'login' | 'register') => void;
 }
 
-type AmbassadorViewTab = 'overview' | 'leaderboard' | 'portal';
+type AmbassadorViewTab = 'overview' | 'leaderboard' | 'portal' | 'verify';
 
 const BENEFITS = [
   {
@@ -131,8 +137,27 @@ export const AmbassadorPage: React.FC<AmbassadorPageProps> = ({ onOpenAuth }) =>
   const [totalActiveAmbassadors, setTotalActiveAmbassadors] = useState(0);
   const [leaderboard, setLeaderboard] = useState<AmbassadorLeaderboardEntry[]>([]);
   const [leaderboardPublic, setLeaderboardPublic] = useState(true);
+  const [lbScope, setLbScope] = useState<'overall' | 'monthly' | 'college' | 'cohort'>('overall');
+  const [lbMonth, setLbMonth] = useState(getMonthKey());
+  const [lbCollege, setLbCollege] = useState('');
+  const [lbCohort, setLbCohort] = useState('');
+  const [availableColleges, setAvailableColleges] = useState<string[]>([]);
+  const [availableCohorts, setAvailableCohorts] = useState<string[]>([]);
+  const [lbLoading, setLbLoading] = useState(false);
+
+  // Public Certificate Verification
+  const [verifySerial, setVerifySerial] = useState('');
+  const [verifyBusy, setVerifyBusy] = useState(false);
+  const [verifyResult, setVerifyResult] = useState<{
+    checked: boolean;
+    valid: boolean;
+    certificate?: AmbassadorCertificate;
+    error?: string;
+  } | null>(null);
+
   const [dashboard, setDashboard] = useState<AmbassadorDashboardPayload | null>(null);
   const [loadingPortal, setLoadingPortal] = useState(false);
+  const [portalError, setPortalError] = useState<string | null>(null);
   const [openFaq, setOpenFaq] = useState<number | null>(0);
 
   // Application form state
@@ -156,33 +181,83 @@ export const AmbassadorPage: React.FC<AmbassadorPageProps> = ({ onOpenAuth }) =>
     }
   }, [user]);
 
+  const loadLeaderboard = useCallback(
+    async (params?: {
+      scope?: 'overall' | 'monthly' | 'college' | 'cohort';
+      month?: string;
+      college?: string;
+      cohort?: string;
+    }) => {
+      setLbLoading(true);
+      try {
+        const lb = await ambassadorService.getLeaderboard({
+          scope: params?.scope ?? lbScope,
+          month: params?.month ?? lbMonth,
+          college: params?.college ?? lbCollege,
+          cohort: params?.cohort ?? lbCohort,
+        });
+        setLeaderboardPublic(lb.leaderboardPublic);
+        setLeaderboard(lb.entries || []);
+        if (lb.availableColleges) setAvailableColleges(lb.availableColleges);
+        if (lb.availableCohorts) setAvailableCohorts(lb.availableCohorts);
+      } catch {
+        // Keep previous state
+      } finally {
+        setLbLoading(false);
+      }
+    },
+    [lbScope, lbMonth, lbCollege, lbCohort]
+  );
+
+  const runCertificateLookup = useCallback(async (serial: string) => {
+    const clean = serial.trim().toUpperCase();
+    if (!clean) return;
+    setVerifyBusy(true);
+    try {
+      const res = await ambassadorService.verifyCertificate(clean);
+      setVerifyResult({
+        checked: true,
+        valid: Boolean(res.valid),
+        certificate: res.certificate,
+        error: res.error,
+      });
+    } catch {
+      setVerifyResult({
+        checked: true,
+        valid: false,
+        error: 'Unable to verify certificate right now.',
+      });
+    } finally {
+      setVerifyBusy(false);
+    }
+  }, []);
+
   const loadPublicData = useCallback(async () => {
     try {
-      const [pub, lb] = await Promise.all([
-        ambassadorService.getPublicInfo(),
-        ambassadorService.getLeaderboard(),
-      ]);
-      setSettings(pub.settings);
+      const pub = await ambassadorService.getPublicInfo();
+      setSettings({ ...DEFAULT_AMBASSADOR_SETTINGS, ...(pub.settings || {}) });
       setTotalActiveAmbassadors(pub.totalActiveAmbassadors);
-      setLeaderboardPublic(lb.leaderboardPublic);
-      setLeaderboard(lb.entries || []);
     } catch {
       // Keep safe defaults
     }
-  }, []);
+    await loadLeaderboard({ scope: 'overall', month: getMonthKey(), college: '', cohort: '' });
+  }, [loadLeaderboard]);
 
   const loadPortalData = useCallback(async () => {
     if (!isSignedIn) {
       setDashboard(null);
+      setPortalError(null);
       return;
     }
     setLoadingPortal(true);
+    setPortalError(null);
     try {
       const data = await ambassadorService.getMyDashboard();
       setDashboard(data);
-      setSettings(data.settings);
-    } catch {
+      setSettings({ ...DEFAULT_AMBASSADOR_SETTINGS, ...(data.settings || {}) });
+    } catch (err: any) {
       setDashboard(null);
+      setPortalError(err?.message || 'Unable to load your Ambassador status right now.');
     } finally {
       setLoadingPortal(false);
     }
@@ -195,6 +270,17 @@ export const AmbassadorPage: React.FC<AmbassadorPageProps> = ({ onOpenAuth }) =>
   useEffect(() => {
     void loadPortalData();
   }, [loadPortalData]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const certParam = params.get('verifyCert');
+    if (certParam) {
+      setVerifySerial(certParam.toUpperCase());
+      setViewTab('verify');
+      void runCertificateLookup(certParam);
+    }
+  }, [runCertificateLookup]);
 
   const scrollToApplyForm = () => {
     setViewTab('overview');
@@ -254,11 +340,11 @@ export const AmbassadorPage: React.FC<AmbassadorPageProps> = ({ onOpenAuth }) =>
             <Megaphone className="w-5 h-5" />
           </div>
           <div>
-            <h1 className="text-lg sm:text-xl font-extrabold text-slate-900">
-              VirIntern Student Ambassador Program
+            <h1 className="text-lg sm:text-xl font-extrabold text-[#0B1F3A]">
+              {settings.programName || 'VirIntern Student Ambassador Program 2027'}
             </h1>
             <p className="text-xs text-slate-500">
-              Campus Leadership · Referrals · Verified Rewards · Official Certification
+              {settings.programModel || 'Hybrid'} · {settings.durationMonths || 3} Months ({settings.cohortName || 'January–March 2027'})
             </p>
           </div>
         </div>
@@ -269,7 +355,7 @@ export const AmbassadorPage: React.FC<AmbassadorPageProps> = ({ onOpenAuth }) =>
             onClick={() => setViewTab('overview')}
             className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer min-h-[40px] ${
               viewTab === 'overview'
-                ? 'bg-[#0A66C2] text-white'
+                ? 'bg-[#0B1F3A] text-white'
                 : 'bg-sky-50 text-slate-700 hover:bg-sky-100'
             }`}
           >
@@ -277,15 +363,30 @@ export const AmbassadorPage: React.FC<AmbassadorPageProps> = ({ onOpenAuth }) =>
           </button>
           <button
             type="button"
-            onClick={() => setViewTab('leaderboard')}
+            onClick={() => {
+              setViewTab('leaderboard');
+              void loadLeaderboard();
+            }}
             className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors inline-flex items-center gap-1.5 cursor-pointer min-h-[40px] ${
               viewTab === 'leaderboard'
-                ? 'bg-[#0A66C2] text-white'
+                ? 'bg-[#0B1F3A] text-white'
                 : 'bg-sky-50 text-slate-700 hover:bg-sky-100'
             }`}
           >
             <Trophy className="w-3.5 h-3.5" />
             Leaderboard
+          </button>
+          <button
+            type="button"
+            onClick={() => setViewTab('verify')}
+            className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors inline-flex items-center gap-1.5 cursor-pointer min-h-[40px] ${
+              viewTab === 'verify'
+                ? 'bg-[#0B1F3A] text-white'
+                : 'bg-sky-50 text-slate-700 hover:bg-sky-100'
+            }`}
+          >
+            <ShieldCheck className="w-3.5 h-3.5" />
+            Verify Certificate
           </button>
           <button
             type="button"
@@ -309,6 +410,13 @@ export const AmbassadorPage: React.FC<AmbassadorPageProps> = ({ onOpenAuth }) =>
         </div>
       </div>
 
+      {settings.programAnnouncement && (
+        <div className="rounded-xl border border-sky-200 bg-[#F0F7FF] px-4 py-3 text-sm text-[#0B1F3A] flex items-start gap-2.5">
+          <Megaphone className="w-4 h-4 shrink-0 mt-0.5 text-[#0A66C2]" />
+          <span>{settings.programAnnouncement}</span>
+        </div>
+      )}
+
       {/* VIEW: Ambassador Portal */}
       {viewTab === 'portal' && isSignedIn && (
         loadingPortal && !dashboard ? (
@@ -322,77 +430,284 @@ export const AmbassadorPage: React.FC<AmbassadorPageProps> = ({ onOpenAuth }) =>
             onBackToApply={scrollToApplyForm}
           />
         ) : (
-          <div className="bg-white border border-sky-200/80 rounded-2xl p-8 text-center text-sm text-slate-600">
-            Unable to load your Ambassador status right now. Please try again.
+          <div className="bg-white border border-rose-200 rounded-2xl p-8 text-center space-y-3">
+            <p className="text-sm font-semibold text-rose-700">
+              {portalError || 'Unable to load your Ambassador status right now. Please try again.'}
+            </p>
+            <button
+              type="button"
+              onClick={() => void loadPortalData()}
+              className="px-4 py-2 rounded-lg bg-[#0A66C2] hover:bg-blue-700 text-white text-xs font-bold cursor-pointer"
+            >
+              Retry
+            </button>
           </div>
         )
+      )}
+
+      {/* VIEW: Public Certificate Verification */}
+      {viewTab === 'verify' && (
+        <section className="bg-white border border-sky-200/80 rounded-2xl p-6 sm:p-8 space-y-5 shadow-xs max-w-2xl mx-auto">
+          <div className="space-y-1">
+            <h2 className="text-xl font-extrabold text-[#0B1F3A] flex items-center gap-2">
+              <ShieldCheck className="w-5 h-5 text-[#0A66C2]" />
+              Verify Ambassador Certificate
+            </h2>
+            <p className="text-xs text-slate-600">
+              Enter the certificate serial number printed on any VirIntern Student Ambassador
+              certificate (or scan its QR code) to confirm authenticity.
+            </p>
+          </div>
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void runCertificateLookup(verifySerial);
+            }}
+            className="flex flex-col sm:flex-row gap-2.5"
+          >
+            <div className="relative flex-1">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                required
+                value={verifySerial}
+                onChange={(e) => setVerifySerial(e.target.value.toUpperCase())}
+                placeholder="e.g. VIR-AMB-APPT-2027-A1B2C3"
+                className="w-full pl-9 pr-3 py-2.5 rounded-xl border border-slate-200 text-sm font-mono uppercase focus:outline-none focus:ring-2 focus:ring-[#0A66C2]/40"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={verifyBusy || !verifySerial.trim()}
+              className="px-5 py-2.5 rounded-xl bg-[#0B1F3A] hover:bg-[#0A66C2] disabled:bg-slate-400 text-white text-sm font-bold cursor-pointer"
+            >
+              {verifyBusy ? 'Verifying...' : 'Verify'}
+            </button>
+          </form>
+
+          {verifyResult?.checked && verifyResult.valid && verifyResult.certificate && (
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-5 space-y-3 text-xs">
+              <div className="flex items-center gap-2 text-emerald-800 font-bold text-sm">
+                <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
+                Verified Authentic Credential
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-slate-700">
+                <p>
+                  <span className="font-semibold text-slate-500">Certificate Type:</span>{' '}
+                  <strong>
+                    {CERTIFICATE_TYPE_META[verifyResult.certificate.certificateType || 'appointment']?.title}
+                  </strong>
+                </p>
+                <p>
+                  <span className="font-semibold text-slate-500">Serial Number:</span>{' '}
+                  <span className="font-mono font-bold text-[#0A66C2]">
+                    {verifyResult.certificate.certificateId}
+                  </span>
+                </p>
+                <p>
+                  <span className="font-semibold text-slate-500">Recipient:</span>{' '}
+                  <strong>{verifyResult.certificate.name}</strong>
+                </p>
+                <p>
+                  <span className="font-semibold text-slate-500">Ambassador ID:</span>{' '}
+                  <span className="font-mono">{verifyResult.certificate.ambassadorId}</span>
+                </p>
+                <p>
+                  <span className="font-semibold text-slate-500">College:</span>{' '}
+                  {verifyResult.certificate.college}
+                </p>
+                <p>
+                  <span className="font-semibold text-slate-500">Cohort:</span>{' '}
+                  {verifyResult.certificate.cohortName || settings.cohortName}
+                </p>
+                <p>
+                  <span className="font-semibold text-slate-500">Issued On:</span>{' '}
+                  {new Date(verifyResult.certificate.issuedAt).toLocaleDateString('en-IN')}
+                </p>
+                <p>
+                  <span className="font-semibold text-slate-500">Status:</span>{' '}
+                  <span className="font-bold uppercase text-emerald-700">
+                    {verifyResult.certificate.status}
+                  </span>
+                </p>
+              </div>
+            </div>
+          )}
+
+          {verifyResult?.checked && !verifyResult.valid && (
+            <div className="rounded-xl border border-rose-200 bg-rose-50 p-4 flex items-start gap-2.5 text-xs text-rose-800">
+              <ShieldAlert className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
+              <div>
+                <p className="font-bold text-sm">Certificate Not Valid</p>
+                <p className="mt-0.5">
+                  {verifyResult.error ||
+                    'No active certificate matched this serial number. It may have been revoked or mistyped.'}
+                </p>
+              </div>
+            </div>
+          )}
+        </section>
       )}
 
       {/* VIEW: Leaderboard */}
       {viewTab === 'leaderboard' && (
         <section className="bg-white border border-sky-200/80 rounded-2xl overflow-hidden shadow-xs">
-          <div className="px-6 py-5 border-b border-sky-100 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-            <div>
-              <h2 className="text-lg font-extrabold text-slate-900 flex items-center gap-2">
-                <Trophy className="w-5 h-5 text-amber-500" />
-                Sales Performance Leaderboard
-              </h2>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Ranked by eligible completed purchase revenue and verified sales. No private student
-                or payout data is displayed.
-              </p>
+          <div className="px-6 py-5 border-b border-sky-100 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <h2 className="text-lg font-extrabold text-[#0B1F3A] flex items-center gap-2">
+                  <Trophy className="w-5 h-5 text-amber-500" />
+                  Ambassador Performance Leaderboard
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Ranked by verified performance points, eligible completed purchase revenue, and
+                  verified sales. Zero private student or payout data is displayed.
+                </p>
+              </div>
+              <span className="text-xs font-semibold text-[#0A66C2]">
+                {totalActiveAmbassadors} active ambassador{totalActiveAmbassadors === 1 ? '' : 's'}
+              </span>
             </div>
-            <span className="text-xs font-semibold text-[#0A66C2]">
-              {totalActiveAmbassadors} active ambassador{totalActiveAmbassadors === 1 ? '' : 's'}
-            </span>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {(
+                [
+                  ['overall', 'Overall'],
+                  ['monthly', 'Monthly'],
+                  ['college', 'College'],
+                  ['cohort', 'Cohort'],
+                ] as const
+              ).map(([s, label]) => (
+                <button
+                  key={s}
+                  type="button"
+                  onClick={() => {
+                    setLbScope(s);
+                    void loadLeaderboard({ scope: s });
+                  }}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
+                    lbScope === s
+                      ? 'bg-[#0B1F3A] text-white'
+                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+
+              {lbScope === 'monthly' && (
+                <input
+                  type="month"
+                  value={lbMonth}
+                  onChange={(e) => {
+                    setLbMonth(e.target.value);
+                    void loadLeaderboard({ scope: 'monthly', month: e.target.value });
+                  }}
+                  className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-mono"
+                />
+              )}
+
+              {lbScope === 'college' && (
+                <select
+                  value={lbCollege}
+                  onChange={(e) => {
+                    setLbCollege(e.target.value);
+                    void loadLeaderboard({ scope: 'college', college: e.target.value });
+                  }}
+                  className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs"
+                >
+                  <option value="">All colleges</option>
+                  {availableColleges.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              {lbScope === 'cohort' && (
+                <select
+                  value={lbCohort}
+                  onChange={(e) => {
+                    setLbCohort(e.target.value);
+                    void loadLeaderboard({ scope: 'cohort', cohort: e.target.value });
+                  }}
+                  className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs"
+                >
+                  <option value="">All cohorts</option>
+                  {availableCohorts.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
           </div>
 
-          {!leaderboardPublic && leaderboard.length === 0 ? (
+          {lbLoading ? (
+            <div className="p-10 text-center text-sm text-slate-500">Loading rankings...</div>
+          ) : !leaderboardPublic && leaderboard.length === 0 ? (
             <div className="p-10 text-center text-sm text-slate-500">
               The public leaderboard is currently hidden by administrators.
             </div>
           ) : leaderboard.length === 0 ? (
             <div className="p-10 text-center text-sm text-slate-500">
-              No active ambassadors ranked yet. Be among the first to represent your college!
+              No active ambassadors match this filter yet.
             </div>
           ) : (
             <div className="overflow-x-auto">
               <table className="w-full text-left text-sm">
                 <thead className="bg-sky-50/80 text-xs font-semibold text-slate-600 border-b border-sky-100">
                   <tr>
-                    <th className="px-5 py-3.5 w-20">Rank</th>
+                    <th className="px-5 py-3.5 w-16">Rank</th>
                     <th className="px-5 py-3.5">Ambassador</th>
                     <th className="px-5 py-3.5">College</th>
-                    <th className="px-5 py-3.5 text-right">Verified Sales</th>
-                    <th className="px-5 py-3.5 text-right">Eligible Revenue</th>
+                    <th className="px-5 py-3.5 text-right">Points</th>
+                    <th className="px-5 py-3.5 text-right">Verified Acts</th>
+                    <th className="px-5 py-3.5 text-right">Sales / Revenue</th>
                     <th className="px-5 py-3.5 text-right">Tier</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {leaderboard.map((entry) => {
-                    const meta =
-                      ACHIEVEMENT_LEVEL_META[entry.achievementLevel] ||
-                      ACHIEVEMENT_LEVEL_META.starter;
+                    const tierMeta =
+                      RECOGNITION_TIER_META[entry.recognitionTier || 'member'] ||
+                      RECOGNITION_TIER_META.member;
                     return (
                       <tr key={entry.ambassadorId} className="hover:bg-sky-50/35">
-                        <td className="px-5 py-3.5 font-extrabold text-slate-900 tabular-nums">
+                        <td className="px-5 py-3.5 font-extrabold text-[#0B1F3A] tabular-nums">
                           #{entry.rank}
                         </td>
                         <td className="px-5 py-3.5">
                           <p className="font-bold text-slate-900">{entry.name}</p>
-                          <p className="text-[11px] font-mono text-slate-500">
-                            {entry.ambassadorId}
+                          <p className="text-[11px] font-mono text-slate-500 flex items-center gap-1.5">
+                            <span>{entry.ambassadorId}</span>
+                            {entry.designation === 'Lead Campus Ambassador' && (
+                              <span className="font-sans font-bold text-[#0B1F3A] inline-flex items-center gap-0.5">
+                                <Star className="w-3 h-3 text-amber-500" /> Lead
+                              </span>
+                            )}
                           </p>
                         </td>
-                        <td className="px-5 py-3.5 text-slate-700">{entry.college}</td>
-                        <td className="px-5 py-3.5 text-right font-semibold text-slate-800 tabular-nums">
-                          {entry.successfulPaidConversions}
+                        <td className="px-5 py-3.5 text-slate-700 text-xs">{entry.college}</td>
+                        <td className="px-5 py-3.5 text-right font-extrabold text-[#0B1F3A] tabular-nums">
+                          {entry.performancePoints || 0}
                         </td>
-                        <td className="px-5 py-3.5 text-right font-extrabold text-[#0A66C2] tabular-nums">
-                          ₹{Math.round(entry.totalConversionRevenue || 0).toLocaleString('en-IN')}
+                        <td className="px-5 py-3.5 text-right font-semibold text-slate-700 tabular-nums">
+                          {entry.verifiedActivitiesCount || 0}
                         </td>
-                        <td className={`px-5 py-3.5 text-right text-xs font-bold ${meta.textClass}`}>
-                          {meta.shortLabel}
+                        <td className="px-5 py-3.5 text-right tabular-nums">
+                          <p className="font-bold text-[#0A66C2]">
+                            ₹{Math.round(entry.totalConversionRevenue || 0).toLocaleString('en-IN')}
+                          </p>
+                          <p className="text-[11px] text-slate-500">
+                            {entry.successfulPaidConversions} sales
+                          </p>
+                        </td>
+                        <td className={`px-5 py-3.5 text-right text-xs font-bold ${tierMeta.textClass}`}>
+                          {tierMeta.shortLabel}
                         </td>
                       </tr>
                     );
@@ -412,11 +727,11 @@ export const AmbassadorPage: React.FC<AmbassadorPageProps> = ({ onOpenAuth }) =>
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
               <div className="lg:col-span-7 space-y-5">
                 <p className="text-xs font-bold uppercase tracking-widest text-[#0A66C2]">
-                  Campus Leadership Initiative ·{' '}
+                  {settings.programModel || 'Hybrid'} · {settings.cohortName || 'January–March 2027'} ·{' '}
                   {settings.programOpen ? 'Applications Open' : 'Applications Paused'}
                 </p>
-                <h2 className="text-3xl sm:text-4xl font-extrabold text-slate-900 tracking-tight leading-tight">
-                  Lead VirIntern on Your Campus &amp; Empower Fellow Students
+                <h2 className="text-3xl sm:text-4xl font-extrabold text-[#0B1F3A] tracking-tight leading-tight">
+                  {settings.programName || 'VirIntern Student Ambassador Program 2027'}
                 </h2>
                 <p className="text-base text-slate-600 leading-relaxed max-w-2xl">
                   Join a selective network of college ambassadors connecting students with

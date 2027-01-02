@@ -9,13 +9,19 @@ import {
   computeAchievementLevel,
   computeAmbassadorBadges,
   computeAmbassadorWallet,
+  computeProgramTimelineStages,
   computePurchaseCommission,
+  computeRecognitionTier,
   generateAmbassadorCode,
   generateAmbassadorId,
+  generateCertificateVerificationUrl,
+  getActivityPoints,
   getNextAchievementTarget,
+  getNextRecognitionTierTarget,
   maskEmailForPrivacy,
   maskPayoutDetails,
   sanitizeReferralCode,
+  validateActivitySubmission,
   validateAmbassadorApplication,
   validateWithdrawalRequest,
 } from './ambassadorUtils.ts';
@@ -303,9 +309,58 @@ test('firestore.rules is balanced and secures all ambassador wallet, commission,
     'ambassador_ledger',
     'ambassador_competitions',
     'ambassador_rewards',
+    'ambassador_activities',
+    'ambassador_points',
+    'ambassador_audit_logs',
   ]) {
     assert.ok(rules.includes(`match /${col}/`), `Missing rule block for ${col}`);
   }
+});
+
+test('2027 helpers: recognition tiers, activity validation, points, timeline & cert verification URL', () => {
+  assert.equal(computeRecognitionTier(0, DEFAULT_AMBASSADOR_SETTINGS), 'member');
+  assert.equal(computeRecognitionTier(20, DEFAULT_AMBASSADOR_SETTINGS), 'active');
+  assert.equal(computeRecognitionTier(75, DEFAULT_AMBASSADOR_SETTINGS), 'outstanding');
+  assert.equal(computeRecognitionTier(150, DEFAULT_AMBASSADOR_SETTINGS), 'star');
+  assert.equal(getNextRecognitionTierTarget(10, DEFAULT_AMBASSADOR_SETTINGS)?.nextLabel, 'Active Ambassador');
+  assert.equal(getNextRecognitionTierTarget(200, DEFAULT_AMBASSADOR_SETTINGS), null);
+
+  assert.equal(getActivityPoints('awareness_campaign', DEFAULT_AMBASSADOR_SETTINGS), 15);
+  assert.equal(getActivityPoints('community_event', DEFAULT_AMBASSADOR_SETTINGS), 20);
+  assert.equal(getActivityPoints('feedback_report', DEFAULT_AMBASSADOR_SETTINGS), 10);
+
+  assert.equal(
+    validateActivitySubmission({
+      title: 'VTU Campus Orientation',
+      type: 'community_event',
+      description: 'Hosted an interactive orientation session for 60 students covering internships and learning paths.',
+      activityDate: '2027-01-15',
+      studentsReached: 60,
+      evidenceUrl: 'https://linkedin.com/posts/virintern-campus',
+    }),
+    null
+  );
+  assert.notEqual(
+    validateActivitySubmission({
+      title: 'Bad URL Activity',
+      type: 'awareness_campaign',
+      description: 'Attempted to attach a javascript protocol link which must be rejected.',
+      activityDate: '2027-01-15',
+      evidenceUrl: 'javascript:alert(1)',
+    }),
+    null
+  );
+
+  const stages = computeProgramTimelineStages('2027-01-01', '2027-03-31', Date.parse('2027-02-15T00:00:00Z'));
+  assert.equal(stages.length, 3);
+  assert.equal(stages[0].status, 'completed');
+  assert.equal(stages[1].status, 'active');
+  assert.equal(stages[2].status, 'upcoming');
+
+  assert.equal(
+    generateCertificateVerificationUrl('vir-amb-appt-2027-abc123', 'https://virintern.in'),
+    'https://virintern.in/ambassador?verifyCert=VIR-AMB-APPT-2027-ABC123'
+  );
 });
 
 test('no ₹25 registration reward or rewardPerVerifiedInr remains in ambassador code', () => {
@@ -327,5 +382,556 @@ test('no ₹25 registration reward or rewardPerVerifiedInr remains in ambassador
       false,
       `${file} must not reference rewardPerVerifiedInr`
     );
+  }
+});
+
+test('E2E Scenarios A–L: full Ambassador lifecycle, Firestore sync, ID resolution, idempotency, commissions & withdrawals', async () => {
+  const expressMod = await import('express');
+  const http = await import('node:http');
+  const { registerAmbassadorRoutes } = await import('../server/ambassadorRoutes.ts');
+
+  // Simulated remote Firestore database (pre-seeded to verify cold-start sync!)
+  const remoteDb = new Map<string, Map<string, Record<string, any>>>();
+  const getCol = (name: string) => {
+    if (!remoteDb.has(name)) remoteDb.set(name, new Map());
+    return remoteDb.get(name)!;
+  };
+
+  // Seed a legacy pre-existing Firestore application & ambassador whose local JSON cache is EMPTY
+  const seededAppId = 'amb_app_seeded_1';
+  getCol('ambassador_applications').set(seededAppId, {
+    id: seededAppId,
+    applicantUid: 'uid-legacy-1',
+    fullName: 'Legacy Student',
+    email: 'legacy@college.edu',
+    phone: '+919000000001',
+    college: 'MSRIT',
+    university: 'VTU',
+    department: 'CSE',
+    yearSemester: '7th Sem',
+    linkedinUrl: 'https://www.linkedin.com/in/legacy-student',
+    motivation: 'Excited to lead VirIntern campus workshops and mentor juniors.',
+    status: 'pending',
+    createdAt: '2026-11-01T10:00:00.000Z',
+    updatedAt: '2026-11-01T10:00:00.000Z',
+  });
+
+  const localFiles = new Map<string, any>();
+  const app = expressMod.default();
+  app.use(expressMod.default.json());
+
+  const tokens: Record<string, { uid: string; email: string; emailVerified: boolean; admin?: boolean }> = {
+    'tok-admin': { uid: 'uid-admin', email: 'admin@virintern.in', emailVerified: true, admin: true },
+    'tok-student': { uid: 'uid-student-a', email: 'aarav@college.edu', emailVerified: true },
+    'tok-buyer': { uid: 'uid-buyer-1', email: 'buyer1@college.edu', emailVerified: true },
+    'tok-buyer-2': { uid: 'uid-buyer-2', email: 'buyer2@college.edu', emailVerified: true },
+  };
+
+  const dispatchedNotifications: Array<{ userId?: string; title?: string; message?: string; eventKey?: string }> = [];
+  const hooks = registerAmbassadorRoutes(app, {
+    loadJsonFile: (_name, fallback) => fallback,
+    saveJsonFile: (name, data) => localFiles.set(name, structuredClone(data)),
+    verifyFirebaseAuthRequest: async (req) => {
+      const auth = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+      return tokens[auth] || null;
+    },
+    isServerAuthorizedAdminForRequest: async (_req, user) => Boolean(user && (user as any).admin),
+    lookupRateLimiter: (_req, _res, next) => next(),
+    paymentRateLimiter: (_req, _res, next) => next(),
+    dispatchNotification: async (params) => {
+      dispatchedNotifications.push({
+        userId: params.userId,
+        title: params.title,
+        message: params.message,
+        eventKey: params.eventKey,
+      });
+    },
+    firestoreAdapter: {
+      isConfigured: () => true,
+      getDocument: async (col, id) => {
+        const doc = getCol(col).get(id);
+        return doc ? (structuredClone(doc) as any) : null;
+      },
+      saveDocument: async (col, id, data) => {
+        getCol(col).set(id, structuredClone(data));
+        return true;
+      },
+      saveDocumentWithResult: async (col, id, data) => {
+        getCol(col).set(id, structuredClone(data));
+        return { ok: true, status: 200 };
+      },
+      deleteDocument: async (col, id) => {
+        getCol(col).delete(id);
+        return true;
+      },
+      deleteDocumentWithResult: async (col, id) => {
+        getCol(col).delete(id);
+        return { ok: true, status: 200 };
+      },
+      listDocuments: async (col) => ({
+        ok: true,
+        docs: Array.from(getCol(col).entries()).map(([id, data]) => ({
+          id,
+          data: structuredClone(data) as any,
+        })),
+      }),
+      queryByField: async (col, fieldPath, value) => ({
+        ok: true,
+        docs: Array.from(getCol(col).entries())
+          .filter(([, data]) => data[fieldPath] === value)
+          .map(([id, data]) => ({ id, data: structuredClone(data) as any })),
+      }),
+    },
+  });
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  const reqJson = async (path: string, opts: RequestInit = {}) => {
+    const res = await fetch(`${baseUrl}${path}`, {
+      ...opts,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(opts.headers || {}),
+      },
+    });
+    const body: any = await res.json().catch(() => ({}));
+    return { status: res.status, body };
+  };
+
+  try {
+    // Non-admin blocked from admin endpoints (Security check)
+    const unauthAdmin = await reqJson('/api/ambassador/admin/overview', {
+      headers: { Authorization: 'Bearer tok-student' },
+    });
+    assert.equal(unauthAdmin.status, 403);
+
+    // Scenario A: Student submits application
+    const applyRes = await reqJson('/api/ambassador/apply', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok-student' },
+      body: JSON.stringify({
+        fullName: 'Aarav Sharma',
+        email: 'aarav@college.edu',
+        phone: '+919876543210',
+        college: 'RVCE',
+        university: 'VTU',
+        department: 'CSE',
+        yearSemester: '6th Sem',
+        linkedinUrl: 'https://www.linkedin.com/in/aarav-sharma',
+        motivation: 'I run the developer club at RVCE and want to help peers grow with VirIntern.',
+      }),
+    });
+    assert.equal(applyRes.status, 201);
+    const appId = applyRes.body.application.id;
+    assert.equal(applyRes.body.firestoreSynced, true);
+
+    // Scenario B: Both seeded Firestore app AND new student app appear in admin overview
+    const overview1 = await reqJson('/api/ambassador/admin/overview', {
+      headers: { Authorization: 'Bearer tok-admin' },
+    });
+    assert.equal(overview1.status, 200);
+    assert.equal(overview1.body.applications.length, 2);
+    assert.equal(overview1.body.storageStatus.lastSyncOk, true);
+    assert.ok(overview1.body.applications.some((a: any) => a.id === seededAppId));
+    assert.ok(overview1.body.applications.some((a: any) => a.id === appId));
+
+    // Reject seeded app and verify rejection reason saved
+    const rejectRes = await reqJson(`/api/ambassador/admin/applications/${seededAppId}/review`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok-admin' },
+      body: JSON.stringify({ decision: 'reject', adminNote: 'Incomplete LinkedIn details.' }),
+    });
+    assert.equal(rejectRes.status, 200);
+    assert.equal(rejectRes.body.application.status, 'rejected');
+    assert.equal(rejectRes.body.application.adminNote, 'Incomplete LinkedIn details.');
+
+    // Scenario C & D: Admin approves application → ambassador profile created with stable ID
+    const approve1 = await reqJson(`/api/ambassador/admin/applications/${appId}/review`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok-admin' },
+      body: JSON.stringify({ decision: 'approve', adminNote: 'Great campus reach!' }),
+    });
+    assert.equal(approve1.status, 200);
+    const amb = approve1.body.ambassador;
+    assert.equal(amb.id, 'uid-student-a'); // stable independent ID (not custom code)
+    assert.equal(amb.applicationId, appId);
+    assert.equal(amb.status, 'active');
+    assert.ok(amb.referralCode);
+    assert.ok(amb.ambassadorId.startsWith('VA-'));
+
+    // Duplicate approve click is strictly idempotent (no duplicate profile, same codes!)
+    const approve2 = await reqJson(`/api/ambassador/admin/applications/${appId}/review`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok-admin' },
+      body: JSON.stringify({ decision: 'approve' }),
+    });
+    assert.equal(approve2.status, 200);
+    assert.equal(approve2.body.alreadyApproved, true);
+    assert.equal(approve2.body.ambassador.id, amb.id);
+    assert.equal(approve2.body.ambassador.ambassadorId, amb.ambassadorId);
+    assert.equal(approve2.body.ambassador.referralCode, amb.referralCode);
+    assert.equal(getCol('ambassadors').size, 1);
+
+    // Scenario E: Manage lookup works via doc ID, custom ambassadorId, AND Firebase Auth UID
+    for (const lookupId of [amb.id, amb.ambassadorId, amb.userId]) {
+      const detail = await reqJson(`/api/ambassador/admin/ambassadors/${encodeURIComponent(lookupId)}`, {
+        headers: { Authorization: 'Bearer tok-admin' },
+      });
+      assert.equal(detail.status, 200, `Expected lookup to succeed for ${lookupId}`);
+      assert.equal(detail.body.ambassador.id, amb.id);
+      assert.equal(detail.body.application.id, appId);
+    }
+
+    // Edit ambassador profile details
+    const editRes = await reqJson(`/api/ambassador/admin/ambassadors/${encodeURIComponent(amb.ambassadorId)}`, {
+      method: 'PATCH',
+      headers: { Authorization: 'Bearer tok-admin' },
+      body: JSON.stringify({ college: 'RV College of Engineering', department: 'AI & ML' }),
+    });
+    assert.equal(editRes.status, 200);
+    assert.equal(editRes.body.ambassador.college, 'RV College of Engineering');
+    assert.equal(editRes.body.ambassador.id, amb.id); // Doc ID immutable!
+
+    // Scenario F: Suspend ambassador removes them from public leaderboard & blocks code
+    const suspendRes = await reqJson(`/api/ambassador/admin/ambassadors/${amb.id}/status`, {
+      method: 'PATCH',
+      headers: { Authorization: 'Bearer tok-admin' },
+      body: JSON.stringify({ status: 'suspended' }),
+    });
+    assert.equal(suspendRes.status, 200);
+    assert.equal(suspendRes.body.ambassador.status, 'suspended');
+    assert.equal(getCol('ambassador_leaderboard_public').size, 0);
+
+    const suspendedCode = await reqJson(`/api/ambassador/validate-code/${amb.referralCode}`);
+    assert.equal(suspendedCode.body.valid, false);
+
+    // Scenario G: Reactivate ambassador restores code & leaderboard
+    const reactivateRes = await reqJson(`/api/ambassador/admin/ambassadors/${amb.ambassadorId}/status`, {
+      method: 'PATCH',
+      headers: { Authorization: 'Bearer tok-admin' },
+      body: JSON.stringify({ status: 'active' }),
+    });
+    assert.equal(reactivateRes.status, 200);
+    assert.equal(reactivateRes.body.ambassador.status, 'active');
+
+    // Scenario H: Self-referral blocked; valid student referral attributed (₹0 cash reward)
+    const selfRef = await reqJson('/api/ambassador/referrals/attribute', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok-student' },
+      body: JSON.stringify({ referralCode: amb.referralCode }),
+    });
+    assert.equal(selfRef.status, 400);
+    assert.equal(selfRef.body.code, 'self_referral');
+
+    const buyerRef = await reqJson('/api/ambassador/referrals/attribute', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok-buyer' },
+      body: JSON.stringify({ referralCode: amb.referralCode }),
+    });
+    assert.equal(buyerRef.status, 200);
+    assert.equal(buyerRef.body.attributed, true);
+    assert.equal(buyerRef.body.referral.rewardAmount, 0);
+
+    // Scenario I: Zero-value/free order creates 0 commission; qualifying paid order creates EXACTLY 1 (10%) commission
+    await hooks.recordPaidConversion({
+      userId: 'uid-buyer-1',
+      purchaseId: 'free_order_1',
+      source: 'store',
+      amountInr: 0,
+    });
+    assert.equal(getCol('ambassador_commissions').size, 0);
+
+    await hooks.recordPaidConversion({
+      userId: 'uid-buyer-1',
+      purchaseId: 'pur_paid_6000',
+      source: 'store',
+      amountInr: 6000,
+      razorpayOrderId: 'order_123',
+      razorpayPaymentId: 'pay_123',
+    });
+    // Duplicate webhook replay with same payment ID must NOT create a second commission
+    await hooks.recordPaidConversion({
+      userId: 'uid-buyer-1',
+      purchaseId: 'pur_paid_6000_dup',
+      source: 'store',
+      amountInr: 6000,
+      razorpayOrderId: 'order_123',
+      razorpayPaymentId: 'pay_123',
+    });
+    assert.equal(getCol('ambassador_commissions').size, 1);
+    const commDoc = Array.from(getCol('ambassador_commissions').values())[0];
+    assert.equal(commDoc.commissionAmountInr, 600);
+    assert.equal(commDoc.commissionPercent, 10);
+
+    // Scenario J: Ambassador requests withdrawal of ₹500 (available: ₹600)
+    const wdRes = await reqJson('/api/ambassador/withdrawals/request', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok-student' },
+      body: JSON.stringify({
+        amountInr: 500,
+        payoutMethod: 'upi',
+        upiId: 'aarav@oksbi',
+      }),
+    });
+    assert.equal(wdRes.status, 201);
+    assert.equal(wdRes.body.wallet.availableBalance, 600); // Not deducted yet!
+    const wdId = wdRes.body.withdrawal.id;
+
+    // Duplicate withdrawal request blocked while active
+    const dupWd = await reqJson('/api/ambassador/withdrawals/request', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok-student' },
+      body: JSON.stringify({ amountInr: 100, payoutMethod: 'upi', upiId: 'aarav@oksbi' }),
+    });
+    assert.equal(dupWd.status, 409);
+
+    // Scenario K: Admin approves then marks Paid with UTR; wallet deducts cleanly to ₹100
+    const wdApprove = await reqJson(`/api/ambassador/admin/withdrawals/${wdId}/review`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok-admin' },
+      body: JSON.stringify({ action: 'approve' }),
+    });
+    assert.equal(wdApprove.status, 200);
+    assert.equal(wdApprove.body.withdrawal.status, 'approved');
+
+    const wdPay = await reqJson(`/api/ambassador/admin/withdrawals/${wdId}/review`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok-admin' },
+      body: JSON.stringify({ action: 'mark_paid', transactionReference: 'UTR2026123456' }),
+    });
+    assert.equal(wdPay.status, 200);
+    assert.equal(wdPay.body.withdrawal.status, 'paid');
+    assert.equal(wdPay.body.ambassador.wallet.availableBalance, 100);
+    assert.equal(wdPay.body.ambassador.wallet.totalWithdrawn, 500);
+
+    // Duplicate payout blocked
+    const wdPayDup = await reqJson(`/api/ambassador/admin/withdrawals/${wdId}/review`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok-admin' },
+      body: JSON.stringify({ action: 'mark_paid', transactionReference: 'UTR999' }),
+    });
+    assert.equal(wdPayDup.status, 409);
+
+    // Scenario L: Admin dashboard overview counts are 100% accurate from real records
+    const overviewFinal = await reqJson('/api/ambassador/admin/overview', {
+      headers: { Authorization: 'Bearer tok-admin' },
+    });
+    assert.equal(overviewFinal.body.applications.length, 2);
+    assert.equal(overviewFinal.body.ambassadors.length, 1);
+    assert.equal(overviewFinal.body.referrals.length, 1);
+    assert.equal(overviewFinal.body.commissions.length, 1);
+    assert.equal(overviewFinal.body.withdrawals.length, 1);
+    assert.equal(overviewFinal.body.monthlySales.length, 1);
+    assert.equal(overviewFinal.body.monthlySales[0].revenueInr, 6000);
+    assert.equal(overviewFinal.body.monthlySales[0].commissionInr, 600);
+    assert.equal(overviewFinal.body.ledger.length >= 2, true);
+
+    // Scenario M (2027): Auto-issued appointment certificate exists & Lead is NEVER auto-assigned
+    assert.equal(overviewFinal.body.ambassadors[0].designation, 'Student Ambassador');
+    const apptCert = overviewFinal.body.certificates.find((c: any) => c.certificateType === 'appointment');
+    assert.ok(apptCert, 'Expected appointment certificate auto-issued on approval');
+    const verifyAppt = await reqJson(`/api/ambassador/certificates/verify/${apptCert.certificateId}`);
+    assert.equal(verifyAppt.status, 200);
+    assert.equal(verifyAppt.body.valid, true);
+
+    // Scenario N (2027): Unapproved user blocked from submitting activities (403)
+    const unapprovedAct = await reqJson('/api/ambassador/activities', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok-buyer-2' },
+      body: JSON.stringify({
+        title: 'Unauthorized Session',
+        type: 'awareness_campaign',
+        description: 'Attempting to log a campus activity without being an approved ambassador.',
+        activityDate: '2027-01-20',
+      }),
+    });
+    assert.equal(unapprovedAct.status, 403);
+
+    // Scenario O (2027): Approved ambassador submits activity, duplicate blocked (409)
+    const actPayload = {
+      title: 'RVCE AI Workshop Intro',
+      type: 'community_event',
+      description: 'Introduced 80 engineering students to VirIntern structured internships and projects.',
+      activityDate: '2027-01-22',
+      studentsReached: 80,
+      evidenceUrl: 'https://www.linkedin.com/posts/rvce-virintern',
+    };
+    const actRes = await reqJson('/api/ambassador/activities', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok-student' },
+      body: JSON.stringify(actPayload),
+    });
+    assert.equal(actRes.status, 201);
+    const actId = actRes.body.activity.id;
+
+    const dupAct = await reqJson('/api/ambassador/activities', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok-student' },
+      body: JSON.stringify(actPayload),
+    });
+    assert.equal(dupAct.status, 409);
+
+    // Scenario P (2027): Admin approves activity → points awarded ONCE (20 pts), idempotent on repeat
+    const actApprove1 = await reqJson(`/api/ambassador/admin/activities/${actId}/review`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok-admin' },
+      body: JSON.stringify({ decision: 'approved', adminFeedback: 'Great turnout!' }),
+    });
+    assert.equal(actApprove1.status, 200);
+    assert.equal(actApprove1.body.ambassador.performancePoints, 20);
+    assert.equal(actApprove1.body.ambassador.verifiedActivitiesCount, 1);
+    assert.equal(actApprove1.body.ambassador.recognitionTier, 'active');
+
+    const actApprove2 = await reqJson(`/api/ambassador/admin/activities/${actId}/review`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok-admin' },
+      body: JSON.stringify({ decision: 'approved' }),
+    });
+    assert.equal(actApprove2.status, 200);
+    assert.equal(actApprove2.body.ambassador.performancePoints, 20); // No double award!
+
+    // Scenario Q (2027): Manual points requires reason; valid manual adjustment adds audited points
+    const badPts = await reqJson(`/api/ambassador/admin/ambassadors/${amb.id}/points`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok-admin' },
+      body: JSON.stringify({ points: 10, reason: '' }),
+    });
+    assert.equal(badPts.status, 400);
+
+    const adjPts = await reqJson(`/api/ambassador/admin/ambassadors/${amb.id}/points`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok-admin' },
+      body: JSON.stringify({ points: 55, reason: 'Exceptional campus meetup coordination' }),
+    });
+    assert.equal(adjPts.status, 201);
+    assert.equal(adjPts.body.ambassador.performancePoints, 75);
+    assert.equal(adjPts.body.ambassador.recognitionTier, 'outstanding');
+
+    // Scenario R (2027): Referral verification + milestones award idempotent points
+    const refId = overviewFinal.body.referrals[0].id;
+    const verRef = await reqJson(`/api/ambassador/admin/referrals/${refId}/verify`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok-admin' },
+      body: JSON.stringify({ action: 'verify' }),
+    });
+    assert.equal(verRef.status, 200);
+    assert.equal(verRef.body.ambassador.performancePoints, 80); // +5 verified reg
+
+    const msProfile = await reqJson(`/api/ambassador/admin/referrals/${refId}/milestone`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok-admin' },
+      body: JSON.stringify({ milestone: 'profile_complete' }),
+    });
+    assert.equal(msProfile.status, 200);
+    assert.equal(msProfile.body.ambassador.performancePoints, 85); // +5
+    assert.equal(msProfile.body.ambassador.activeReferredStudents, 1);
+
+    const msProject = await reqJson(`/api/ambassador/admin/referrals/${refId}/milestone`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok-admin' },
+      body: JSON.stringify({ milestone: 'project_completed' }),
+    });
+    assert.equal(msProject.status, 200);
+    assert.equal(msProject.body.ambassador.performancePoints, 95); // +10
+    assert.equal(msProject.body.ambassador.completedProjectsCount, 1);
+
+    // Scenario S (2027): Admin Lead promotion, multi-type cert issuance, unique serials, revoke check
+    const promoteRes = await reqJson(`/api/ambassador/admin/ambassadors/${amb.id}`, {
+      method: 'PATCH',
+      headers: { Authorization: 'Bearer tok-admin' },
+      body: JSON.stringify({
+        designation: 'Lead Campus Ambassador',
+        designationNote: 'Consistent mentorship and leadership.',
+      }),
+    });
+    assert.equal(promoteRes.status, 200);
+    assert.equal(promoteRes.body.ambassador.designation, 'Lead Campus Ambassador');
+
+    const leadCert = await reqJson(`/api/ambassador/admin/ambassadors/${amb.id}/certificate`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok-admin' },
+      body: JSON.stringify({ action: 'issue', certificateType: 'lead' }),
+    });
+    assert.equal(leadCert.status, 200);
+    assert.notEqual(leadCert.body.certificate.certificateId, apptCert.certificateId);
+
+    const revokeLead = await reqJson(`/api/ambassador/admin/ambassadors/${amb.id}/certificate`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok-admin' },
+      body: JSON.stringify({
+        action: 'revoke',
+        certificateType: 'lead',
+        certificateId: leadCert.body.certificate.certificateId,
+        reason: 'Issued for review test',
+      }),
+    });
+    assert.equal(revokeLead.status, 200);
+    const verifyRevoked = await reqJson(
+      `/api/ambassador/certificates/verify/${leadCert.body.certificate.certificateId}`
+    );
+    assert.equal(verifyRevoked.body.valid, false);
+
+    // Scenario T (2027): Filtered leaderboard, hidden draft competition, portal payload, notifications & audit logs
+    const compHidden = await reqJson('/api/ambassador/admin/competitions', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok-admin' },
+      body: JSON.stringify({
+        title: 'Internal Draft Challenge',
+        monthKey: '2027-01',
+        targetRevenueInr: 10000,
+        targetSalesCount: 10,
+        prizePoolInr: 3000,
+        eligibilityNote: 'Pending approval',
+        approvedForDisplay: false,
+        status: 'active',
+      }),
+    });
+    assert.equal(compHidden.status, 201);
+
+    const portalRes = await reqJson('/api/ambassador/me', {
+      headers: { Authorization: 'Bearer tok-student' },
+    });
+    assert.equal(portalRes.status, 200);
+    assert.equal(portalRes.body.activities.length, 1);
+    assert.ok(portalRes.body.pointsHistory.length >= 5);
+    assert.ok(portalRes.body.certificates.length >= 2);
+    assert.ok(portalRes.body.achievements.length >= 1);
+    assert.equal(
+      portalRes.body.competitions.some((c: any) => c.title === 'Internal Draft Challenge'),
+      false
+    );
+
+    const lbCohort = await reqJson('/api/ambassador/leaderboard?scope=cohort&cohort=January%E2%80%93March%202027');
+    assert.equal(lbCohort.status, 200);
+    assert.equal(lbCohort.body.entries.length, 1);
+    assert.equal(lbCohort.body.entries[0].performancePoints, 95);
+    assert.equal(lbCohort.body.entries[0].designation, 'Lead Campus Ambassador');
+    assert.equal('email' in lbCohort.body.entries[0], false);
+
+    assert.ok(dispatchedNotifications.length >= 6, 'Expected notifications dispatched for key lifecycle events');
+    assert.ok(getCol('ambassador_audit_logs').size >= 5, 'Expected audit logs recorded for admin actions');
+
+    // Suspended ambassador blocked from submitting new activities
+    await reqJson(`/api/ambassador/admin/ambassadors/${amb.id}/status`, {
+      method: 'PATCH',
+      headers: { Authorization: 'Bearer tok-admin' },
+      body: JSON.stringify({ status: 'suspended' }),
+    });
+    const suspendedAct = await reqJson('/api/ambassador/activities', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok-student' },
+      body: JSON.stringify({
+        title: 'Blocked Activity After Suspend',
+        type: 'feedback_report',
+        description: 'This activity must be rejected because the ambassador account is suspended.',
+        activityDate: '2027-02-01',
+      }),
+    });
+    assert.equal(suspendedAct.status, 403);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });

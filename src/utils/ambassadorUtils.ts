@@ -1,11 +1,17 @@
 import type {
+  AmbassadorAchievementItem,
   AmbassadorAchievementLevel,
+  AmbassadorActivityRecord,
+  AmbassadorActivityType,
   AmbassadorApplication,
   AmbassadorBadge,
+  AmbassadorCertificate,
+  AmbassadorCertificateType,
   AmbassadorCommissionRecord,
   AmbassadorLeaderboardEntry,
   AmbassadorPayoutMethod,
   AmbassadorProgramSettings,
+  AmbassadorRecognitionTier,
   AmbassadorRecord,
   AmbassadorRewardAward,
   AmbassadorWalletSummary,
@@ -16,6 +22,15 @@ export const AMBASSADOR_REFERRAL_STORAGE_KEY = 'virintern_pending_ambassador_ref
 
 export const DEFAULT_AMBASSADOR_SETTINGS: AmbassadorProgramSettings = {
   id: 'default',
+  programName: 'VirIntern Student Ambassador Program 2027',
+  programModel: 'Hybrid',
+  cohortName: 'January–March 2027',
+  cohortStartDate: '2027-01-01',
+  cohortEndDate: '2027-03-31',
+  durationMonths: 3,
+  programAnnouncement: '',
+  incentiveEligibilityNote:
+    'Monthly incentives and prizes are awarded strictly for verified performance competitions published and approved by VirIntern administrators.',
   programOpen: true,
   leaderboardPublic: true,
   minVerifiedBronze: 5,
@@ -26,7 +41,146 @@ export const DEFAULT_AMBASSADOR_SETTINGS: AmbassadorProgramSettings = {
   minWithdrawalInr: 500,
   commissionHoldDays: 0,
   certificateThreshold: 10,
-  updatedAt: '2026-01-01T00:00:00.000Z',
+  pointsVerifiedRegistration: 5,
+  pointsProfileComplete: 5,
+  pointsEligibleProject: 10,
+  pointsAwarenessActivity: 15,
+  pointsCampusEvent: 20,
+  pointsQualityFeedback: 10,
+  tierActiveMinPoints: 20,
+  tierOutstandingMinPoints: 75,
+  tierStarMinPoints: 150,
+  completionMinPoints: 60,
+  completionMinActivities: 2,
+  updatedAt: '2027-01-01T00:00:00.000Z',
+};
+
+export const RECOGNITION_TIER_META: Record<
+  AmbassadorRecognitionTier,
+  {
+    label: string;
+    shortLabel: string;
+    description: string;
+    textClass: string;
+    bgClass: string;
+    borderClass: string;
+  }
+> = {
+  member: {
+    label: 'Student Ambassador',
+    shortLabel: 'Ambassador',
+    description: 'Approved member of the VirIntern campus network.',
+    textClass: 'text-slate-700',
+    bgClass: 'bg-slate-50',
+    borderClass: 'border-slate-200',
+  },
+  active: {
+    label: 'Active Ambassador',
+    shortLabel: 'Active',
+    description: 'Consistent participation and fulfilling program responsibilities.',
+    textClass: 'text-sky-800',
+    bgClass: 'bg-sky-50',
+    borderClass: 'border-sky-200',
+  },
+  outstanding: {
+    label: 'Outstanding Ambassador',
+    shortLabel: 'Outstanding',
+    description: 'Strong performance and meaningful campus student engagement.',
+    textClass: 'text-[#0A66C2]',
+    bgClass: 'bg-[#F0F7FF]',
+    borderClass: 'border-[#BFDBFE]',
+  },
+  star: {
+    label: 'Star Campus Ambassador',
+    shortLabel: 'Star',
+    description: 'Exceptional contributions, verified outreach, and leadership.',
+    textClass: 'text-amber-800',
+    bgClass: 'bg-amber-50',
+    borderClass: 'border-amber-200',
+  },
+};
+
+export const ACTIVITY_TYPE_META: Record<
+  AmbassadorActivityType,
+  { label: string; shortLabel: string; pointSettingKey: keyof AmbassadorProgramSettings; defaultPoints: number }
+> = {
+  awareness_campaign: {
+    label: 'Campus Awareness Campaign',
+    shortLabel: 'Awareness',
+    pointSettingKey: 'pointsAwarenessActivity',
+    defaultPoints: 15,
+  },
+  student_intro: {
+    label: 'Student Introduction Session',
+    shortLabel: 'Intro Session',
+    pointSettingKey: 'pointsAwarenessActivity',
+    defaultPoints: 15,
+  },
+  promotional_activity: {
+    label: 'Approved Promotional Activity',
+    shortLabel: 'Promotion',
+    pointSettingKey: 'pointsAwarenessActivity',
+    defaultPoints: 15,
+  },
+  community_event: {
+    label: 'College Community Event',
+    shortLabel: 'Campus Event',
+    pointSettingKey: 'pointsCampusEvent',
+    defaultPoints: 20,
+  },
+  feedback_report: {
+    label: 'Quality Feedback Report',
+    shortLabel: 'Feedback Report',
+    pointSettingKey: 'pointsQualityFeedback',
+    defaultPoints: 10,
+  },
+};
+
+export const CERTIFICATE_TYPE_META: Record<
+  AmbassadorCertificateType,
+  {
+    title: string;
+    shortLabel: string;
+    subtitle: string;
+    serialCode: string;
+    description: string;
+  }
+> = {
+  appointment: {
+    title: 'Student Ambassador Appointment Certificate',
+    shortLabel: 'Appointment',
+    subtitle: 'Official Appointment Credential',
+    serialCode: 'APPT',
+    description: 'Issued upon official approval into the VirIntern Student Ambassador Program.',
+  },
+  outstanding: {
+    title: 'Outstanding Ambassador Recognition Certificate',
+    shortLabel: 'Outstanding',
+    subtitle: 'Certificate of Excellence',
+    serialCode: 'OUT',
+    description: 'Awarded for strong performance and meaningful student engagement.',
+  },
+  star: {
+    title: 'Star Campus Ambassador Certificate',
+    shortLabel: 'Star Ambassador',
+    subtitle: 'Certificate of Distinction',
+    serialCode: 'STAR',
+    description: 'Awarded for exceptional contributions and verified campus leadership.',
+  },
+  completion: {
+    title: 'Three-Month Program Completion Certificate',
+    shortLabel: 'Completion',
+    subtitle: 'Certificate of Completion',
+    serialCode: 'COMP',
+    description: 'Awarded after successfully completing the three-month campus leadership cohort.',
+  },
+  lead: {
+    title: 'Lead Campus Ambassador Recognition Certificate',
+    shortLabel: 'Lead Ambassador',
+    subtitle: 'Leadership Recognition',
+    serialCode: 'LEAD',
+    description: 'Awarded by VirIntern administrators to selected Lead Campus Ambassadors.',
+  },
 };
 
 export const ACHIEVEMENT_LEVEL_META: Record<
@@ -447,8 +601,261 @@ export function getMonthKey(isoDate?: string): string {
 }
 
 /**
- * Produces a privacy-safe public leaderboard projection ranked by eligible
- * completed purchase revenue, then verified paid sales count.
+ * Computes recognition tier strictly from verified performance points.
+ * Never auto-assigns Lead Campus Ambassador (admin-only designation).
+ */
+export function computeRecognitionTier(
+  performancePoints: number,
+  settings: Partial<AmbassadorProgramSettings> = DEFAULT_AMBASSADOR_SETTINGS
+): AmbassadorRecognitionTier {
+  const pts = Math.max(0, Number(performancePoints) || 0);
+  const starMin = Number(settings.tierStarMinPoints ?? DEFAULT_AMBASSADOR_SETTINGS.tierStarMinPoints ?? 150);
+  const outstandingMin = Number(
+    settings.tierOutstandingMinPoints ?? DEFAULT_AMBASSADOR_SETTINGS.tierOutstandingMinPoints ?? 75
+  );
+  const activeMin = Number(settings.tierActiveMinPoints ?? DEFAULT_AMBASSADOR_SETTINGS.tierActiveMinPoints ?? 20);
+  if (pts >= starMin) return 'star';
+  if (pts >= outstandingMin) return 'outstanding';
+  if (pts >= activeMin) return 'active';
+  return 'member';
+}
+
+export function getNextRecognitionTierTarget(
+  performancePoints: number,
+  settings: Partial<AmbassadorProgramSettings> = DEFAULT_AMBASSADOR_SETTINGS
+): { nextLabel: string; targetPoints: number; remaining: number; percent: number } | null {
+  const pts = Math.max(0, Number(performancePoints) || 0);
+  const tiers = [
+    {
+      label: 'Active Ambassador',
+      min: Number(settings.tierActiveMinPoints ?? DEFAULT_AMBASSADOR_SETTINGS.tierActiveMinPoints ?? 20),
+    },
+    {
+      label: 'Outstanding Ambassador',
+      min: Number(
+        settings.tierOutstandingMinPoints ?? DEFAULT_AMBASSADOR_SETTINGS.tierOutstandingMinPoints ?? 75
+      ),
+    },
+    {
+      label: 'Star Campus Ambassador',
+      min: Number(settings.tierStarMinPoints ?? DEFAULT_AMBASSADOR_SETTINGS.tierStarMinPoints ?? 150),
+    },
+  ];
+  for (const tier of tiers) {
+    if (pts < tier.min) {
+      return {
+        nextLabel: tier.label,
+        targetPoints: tier.min,
+        remaining: tier.min - pts,
+        percent: Math.min(100, Math.round((pts / Math.max(1, tier.min)) * 100)),
+      };
+    }
+  }
+  return null;
+}
+
+export function getActivityPoints(
+  type: AmbassadorActivityType,
+  settings: Partial<AmbassadorProgramSettings> = DEFAULT_AMBASSADOR_SETTINGS
+): number {
+  const meta = ACTIVITY_TYPE_META[type];
+  if (!meta) return 0;
+  const configured = Number(settings[meta.pointSettingKey]);
+  return Number.isFinite(configured) && configured >= 0 ? Math.floor(configured) : meta.defaultPoints;
+}
+
+export function validateActivitySubmission(input: {
+  title?: string;
+  type?: string;
+  description?: string;
+  activityDate?: string;
+  studentsReached?: number | string;
+  evidenceUrl?: string;
+}): string | null {
+  const title = String(input.title || '').trim();
+  if (title.length < 4 || title.length > 160) {
+    return 'Please enter a descriptive activity title (4–160 characters).';
+  }
+  const allowedTypes = Object.keys(ACTIVITY_TYPE_META);
+  if (!input.type || !allowedTypes.includes(input.type)) {
+    return 'Please select a valid activity type.';
+  }
+  const desc = String(input.description || '').trim();
+  if (desc.length < 20 || desc.length > 2000) {
+    return 'Please describe your activity (20–2,000 characters).';
+  }
+  const dateStr = String(input.activityDate || '').trim();
+  if (!dateStr || Number.isNaN(Date.parse(dateStr))) {
+    return 'Please select a valid activity date.';
+  }
+  if (input.studentsReached !== undefined && input.studentsReached !== '') {
+    const count = Number(input.studentsReached);
+    if (!Number.isFinite(count) || count < 0 || count > 50000) {
+      return 'Students reached must be a valid number between 0 and 50,000.';
+    }
+  }
+  const url = String(input.evidenceUrl || '').trim();
+  if (url) {
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        return 'Supporting evidence URL must start with https:// or http://.';
+      }
+    } catch {
+      return 'Please enter a valid supporting evidence URL (https://...).';
+    }
+  }
+  return null;
+}
+
+export interface ProgramTimelineStage {
+  monthNumber: 1 | 2 | 3;
+  title: string;
+  subtitle: string;
+  items: string[];
+  status: 'completed' | 'active' | 'upcoming';
+  startDateLabel: string;
+  endDateLabel: string;
+}
+
+export function computeProgramTimelineStages(
+  startIso?: string,
+  endIso?: string,
+  nowMs = Date.now()
+): ProgramTimelineStage[] {
+  const start = startIso && !Number.isNaN(Date.parse(startIso)) ? new Date(startIso) : new Date('2027-01-01T00:00:00.000Z');
+  const end = endIso && !Number.isNaN(Date.parse(endIso)) ? new Date(endIso) : new Date('2027-03-31T23:59:59.000Z');
+  const startMs = start.getTime();
+  const totalMs = Math.max(3 * 86400_000, end.getTime() - startMs);
+  const seg = totalMs / 3;
+
+  const fmt = (ms: number) =>
+    new Date(ms).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
+
+  const defs: Array<{ monthNumber: 1 | 2 | 3; title: string; subtitle: string; items: string[] }> = [
+    {
+      monthNumber: 1,
+      title: 'MONTH 1 — FOUNDATION',
+      subtitle: 'Setup & Campus Launch',
+      items: ['Orientation', 'Campus introduction', 'Student awareness', 'Community building'],
+    },
+    {
+      monthNumber: 2,
+      title: 'MONTH 2 — GROWTH',
+      subtitle: 'Outreach & Participation',
+      items: ['Campus outreach', 'Student engagement', 'Project participation awareness', 'Feedback collection'],
+    },
+    {
+      monthNumber: 3,
+      title: 'MONTH 3 — LEADERSHIP',
+      subtitle: 'Assessment & Certification',
+      items: ['Final performance evaluation', 'Leadership assessment', 'Completion review', 'Certificate issuance'],
+    },
+  ];
+
+  return defs.map((def, idx) => {
+    const segStart = startMs + idx * seg;
+    const segEnd = idx === 2 ? end.getTime() : startMs + (idx + 1) * seg;
+    let status: ProgramTimelineStage['status'] = 'upcoming';
+    if (nowMs >= segEnd) status = 'completed';
+    else if (nowMs >= segStart) status = 'active';
+    return {
+      ...def,
+      status,
+      startDateLabel: fmt(segStart),
+      endDateLabel: fmt(segEnd),
+    };
+  });
+}
+
+export function computeAmbassadorAchievements(
+  ambassador: AmbassadorRecord,
+  activities: AmbassadorActivityRecord[] = [],
+  certificates: AmbassadorCertificate[] = [],
+  settings: Partial<AmbassadorProgramSettings> = DEFAULT_AMBASSADOR_SETTINGS
+): AmbassadorAchievementItem[] {
+  const items: AmbassadorAchievementItem[] = [];
+  const tier = ambassador.recognitionTier || computeRecognitionTier(ambassador.performancePoints || 0, settings);
+  if (tier === 'active' || tier === 'outstanding' || tier === 'star') {
+    items.push({
+      id: 'tier_active',
+      name: 'Active Ambassador',
+      description: RECOGNITION_TIER_META.active.description,
+      dateEarned: ambassador.updatedAt || ambassador.createdAt,
+      status: 'verified',
+      category: 'tier',
+    });
+  }
+  if (tier === 'outstanding' || tier === 'star') {
+    items.push({
+      id: 'tier_outstanding',
+      name: 'Outstanding Ambassador',
+      description: RECOGNITION_TIER_META.outstanding.description,
+      dateEarned: ambassador.updatedAt || ambassador.createdAt,
+      status: 'verified',
+      category: 'tier',
+    });
+  }
+  if (tier === 'star') {
+    items.push({
+      id: 'tier_star',
+      name: 'Star Campus Ambassador',
+      description: RECOGNITION_TIER_META.star.description,
+      dateEarned: ambassador.updatedAt || ambassador.createdAt,
+      status: 'verified',
+      category: 'tier',
+    });
+  }
+  if (ambassador.designation === 'Lead Campus Ambassador') {
+    items.push({
+      id: 'designation_lead',
+      name: 'Lead Campus Ambassador',
+      description:
+        ambassador.designationNote ||
+        'Leadership designation awarded by VirIntern administrators for consistency and leadership.',
+      dateEarned: ambassador.designationAwardedAt || ambassador.updatedAt,
+      status: 'awarded',
+      category: 'designation',
+    });
+  }
+  for (const badge of ambassador.badges || []) {
+    items.push({
+      id: `badge_${badge.id}`,
+      name: badge.label,
+      description: badge.description,
+      dateEarned: badge.earnedAt || ambassador.updatedAt || ambassador.createdAt,
+      status: 'verified',
+      category: 'milestone',
+    });
+  }
+  const approvedActs = activities.filter((a) => a.status === 'approved');
+  if (approvedActs.length > 0) {
+    items.push({
+      id: 'first_verified_activity',
+      name: `${approvedActs.length} Verified Campus Activit${approvedActs.length === 1 ? 'y' : 'ies'}`,
+      description: 'Submitted campus activities reviewed and approved by VirIntern admins.',
+      dateEarned: approvedActs[0].reviewedAt || approvedActs[0].updatedAt,
+      status: 'verified',
+      category: 'activity',
+    });
+  }
+  for (const cert of certificates.filter((c) => c.status === 'active')) {
+    const cType = cert.certificateType || 'appointment';
+    items.push({
+      id: `cert_${cert.certificateId}`,
+      name: CERTIFICATE_TYPE_META[cType]?.title || 'Ambassador Certificate',
+      description: `Serial: ${cert.certificateId} · Verified official VirIntern credential.`,
+      dateEarned: cert.issuedAt,
+      status: 'verified',
+      category: 'certificate',
+    });
+  }
+  return items;
+}
+
+/**
+ * Produces a privacy-safe public leaderboard projection ranked by verified
+ * performance points, then eligible completed purchase revenue, then sales count.
  * Never exposes email, phone, bank/UPI, or referred student data.
  */
 export function buildPublicAmbassadorLeaderboard(
@@ -458,6 +865,8 @@ export function buildPublicAmbassadorLeaderboard(
   const active = ambassadors
     .filter((a) => a.status === 'active')
     .sort((a, b) => {
+      const ptsDiff = (Number(b.performancePoints) || 0) - (Number(a.performancePoints) || 0);
+      if (ptsDiff !== 0) return ptsDiff;
       const revDiff = (Number(b.totalConversionRevenue) || 0) - (Number(a.totalConversionRevenue) || 0);
       if (revDiff !== 0) return revDiff;
       const salesDiff =
@@ -468,17 +877,33 @@ export function buildPublicAmbassadorLeaderboard(
       return Date.parse(a.createdAt || '') - Date.parse(b.createdAt || '');
     });
 
-  return active.map((a, idx) => ({
-    rank: idx + 1,
-    ambassadorId: a.ambassadorId,
-    name: a.name,
-    college: a.college,
-    verifiedRegistrations: Number(a.verifiedRegistrations) || 0,
-    successfulPaidConversions: Number(a.successfulPaidConversions) || 0,
-    totalConversionRevenue: roundInr(Number(a.totalConversionRevenue) || 0),
-    achievementLevel: computeAchievementLevel(a.verifiedRegistrations, settings),
-    badgesCount: Array.isArray(a.badges) ? a.badges.length : 0,
-  }));
+  return active.map((a, idx) => {
+    const pts = Math.max(0, Number(a.performancePoints) || 0);
+    return {
+      rank: idx + 1,
+      ambassadorId: a.ambassadorId,
+      name: a.name,
+      college: a.college,
+      cohortName: a.cohortName || settings.cohortName || DEFAULT_AMBASSADOR_SETTINGS.cohortName,
+      verifiedRegistrations: Number(a.verifiedRegistrations) || 0,
+      verifiedActivitiesCount: Number(a.verifiedActivitiesCount) || 0,
+      performancePoints: pts,
+      successfulPaidConversions: Number(a.successfulPaidConversions) || 0,
+      totalConversionRevenue: roundInr(Number(a.totalConversionRevenue) || 0),
+      achievementLevel: computeAchievementLevel(a.verifiedRegistrations, settings),
+      recognitionTier: a.recognitionTier || computeRecognitionTier(pts, settings),
+      designation: a.designation || 'Student Ambassador',
+      badgesCount: Array.isArray(a.badges) ? a.badges.length : 0,
+    };
+  });
+}
+
+export function generateCertificateVerificationUrl(
+  certificateId: string,
+  origin = 'https://virintern.in'
+): string {
+  const safeOrigin = String(origin || 'https://virintern.in').replace(/\/+$/, '');
+  return `${safeOrigin}/ambassador?verifyCert=${encodeURIComponent(String(certificateId || '').trim().toUpperCase())}`;
 }
 
 export function buildReferralLink(code: string, origin = 'https://virintern.in'): string {

@@ -8928,7 +8928,7 @@ vtuPaymentHooks = registerVtuStoreRoutes(app, {
   firestoreAdapter: defaultVeieFirestoreAdapter,
 });
 
-// VirIntern Student Ambassador Program API (reuses Firebase Auth, Firestore & Razorpay conversion hooks)
+// VirIntern Student Ambassador Program API (reuses Firebase Auth, Firestore, Notifications & Razorpay conversion hooks)
 ambassadorPaymentHooks = registerAmbassadorRoutes(app, {
   loadJsonFile,
   saveJsonFile,
@@ -8937,6 +8937,17 @@ ambassadorPaymentHooks = registerAmbassadorRoutes(app, {
   lookupRateLimiter,
   paymentRateLimiter,
   firestoreAdapter: defaultVeieFirestoreAdapter,
+  dispatchNotification: (input) => {
+    dispatchServerNotification({
+      userId: input.userId,
+      title: input.title,
+      message: input.message,
+      type: input.type || 'reward',
+      eventKey: input.eventKey,
+      link: input.link || '/ambassador',
+      recipientRole: 'student',
+    });
+  },
 });
 
 // Multi-Provider Free-First AI Evaluation Infrastructure API
