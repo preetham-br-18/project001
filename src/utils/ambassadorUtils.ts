@@ -931,6 +931,7 @@ export function computeIdVerificationStatus(
 ): AmbassadorVerificationStatus {
   if (!ambassador) return 'NOT_FOUND';
   if (idCardDoc && idCardDoc.status === 'revoked') return 'REVOKED';
+  if ((ambassador.status as string) === 'revoked') return 'REVOKED';
   if (ambassador.status === 'suspended') return 'SUSPENDED';
 
   const endRaw = String(idCardDoc?.validUntil || ambassador.programEndDate || '').trim();
@@ -946,6 +947,104 @@ export function computeIdVerificationStatus(
   }
 
   return 'VALID';
+}
+
+export interface AmbassadorPublicVerificationProjection {
+  ambassadorId: string;
+  name: string;
+  college: string;
+  programName: string;
+  programDuration: string;
+  cohortName: string;
+  designation: string;
+  status: Exclude<AmbassadorVerificationStatus, 'NOT_FOUND'>;
+  appointmentStatus: string;
+  validFrom: string;
+  validUntil: string;
+  issuedAt: string;
+  idCardSerial?: string;
+  idCardStatus?: AmbassadorDocumentRecord['status'];
+  revokedReason?: string;
+  updatedAt: string;
+}
+
+/**
+ * Builds the strictly sanitized public QR verification projection stored in
+ * /ambassador_verification_public/{ambassadorId}.
+ * Guarantees ZERO PII (no email, phone, referralCode, earnings, wallet, bank/UPI, or auth UID).
+ */
+export function buildPublicVerificationProjection(params: {
+  ambassador: AmbassadorRecord;
+  idCard?: AmbassadorDocumentRecord | null;
+  appointmentLetter?: AmbassadorDocumentRecord | null;
+  settings?: Partial<AmbassadorProgramSettings>;
+  nowIso?: string;
+}): AmbassadorPublicVerificationProjection {
+  const { ambassador, idCard, appointmentLetter, settings } = params;
+  const nowIso = params.nowIso || new Date().toISOString();
+  const status = computeIdVerificationStatus(ambassador, idCard);
+  const durationMonths = Number(settings?.durationMonths ?? DEFAULT_AMBASSADOR_SETTINGS.durationMonths ?? 3);
+  const programDuration = `${durationMonths} Month${durationMonths === 1 ? '' : 's'}`;
+  const programName =
+    settings?.programName ||
+    DEFAULT_AMBASSADOR_SETTINGS.programName ||
+    'VirIntern Student Ambassador Program 2027';
+
+  const appointmentStatus =
+    status === 'REVOKED'
+      ? 'Revoked'
+      : status === 'SUSPENDED'
+      ? 'Suspended'
+      : status === 'EXPIRED'
+      ? 'Completed / Expired'
+      : 'Approved & Active';
+
+  const out: AmbassadorPublicVerificationProjection = {
+    ambassadorId: String(ambassador.ambassadorId || '').trim().toUpperCase(),
+    name: String(ambassador.name || '').trim(),
+    college: String(ambassador.college || '').trim(),
+    programName,
+    programDuration,
+    cohortName:
+      idCard?.cohortName ||
+      ambassador.cohortName ||
+      settings?.cohortName ||
+      DEFAULT_AMBASSADOR_SETTINGS.cohortName ||
+      'January–March 2027',
+    designation: idCard?.designation || ambassador.designation || 'Student Ambassador',
+    status: status === 'NOT_FOUND' ? 'REVOKED' : status,
+    appointmentStatus,
+    validFrom:
+      idCard?.validFrom ||
+      ambassador.programStartDate ||
+      settings?.cohortStartDate ||
+      DEFAULT_AMBASSADOR_SETTINGS.cohortStartDate ||
+      '2027-01-01',
+    validUntil:
+      idCard?.validUntil ||
+      ambassador.programEndDate ||
+      settings?.cohortEndDate ||
+      DEFAULT_AMBASSADOR_SETTINGS.cohortEndDate ||
+      '2027-03-31',
+    issuedAt:
+      appointmentLetter?.issuedAt ||
+      idCard?.issuedAt ||
+      ambassador.joiningDate ||
+      ambassador.createdAt ||
+      nowIso,
+    updatedAt: nowIso,
+  };
+
+  if (idCard?.serialNumber) out.idCardSerial = idCard.serialNumber;
+  if (idCard?.status) out.idCardStatus = idCard.status;
+  if (status === 'REVOKED') {
+    out.revokedReason =
+      idCard?.revokedReason ||
+      ambassador.statusAuditReason ||
+      'Appointment revoked by VirIntern administrator.';
+  }
+
+  return out;
 }
 
 export function formatDocumentDisplayDate(raw?: string | null): string {

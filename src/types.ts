@@ -1858,6 +1858,7 @@ export type AmbassadorDocumentStatus = 'active' | 'revoked' | 'superseded';
 
 export type AmbassadorVerificationStatus =
   | 'VALID'
+  | 'VERIFIED'
   | 'EXPIRED'
   | 'SUSPENDED'
   | 'REVOKED'
@@ -1908,6 +1909,10 @@ export interface AmbassadorPublicVerificationPayload {
   ambassadorId?: string;
   name?: string;
   college?: string;
+  programName?: string;
+  programDuration?: string;
+  appointmentStatus?: string;
+  issuedAt?: string;
   designation?: string;
   cohortName?: string;
   validFrom?: string;

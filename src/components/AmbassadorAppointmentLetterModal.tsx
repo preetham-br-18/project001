@@ -1,16 +1,23 @@
 import React, { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
 import {
+  Award,
+  CheckCircle2,
   Download,
   ExternalLink,
   Loader2,
   Printer,
+  QrCode,
   ShieldAlert,
+  ShieldCheck,
   X,
 } from 'lucide-react';
 import type { AmbassadorDocumentRecord, AmbassadorProgramSettings } from '../types';
-import { downloadAppointmentLetterPdf } from '../utils/ambassadorDocumentExport';
-import { formatDocumentDisplayDate } from '../utils/ambassadorUtils';
+import {
+  downloadAmbassadorQrPng,
+  downloadAppointmentLetterPdf,
+} from '../utils/ambassadorDocumentExport';
+import { DEFAULT_AMBASSADOR_SETTINGS, formatDocumentDisplayDate } from '../utils/ambassadorUtils';
 import { VIRINTERN_LOGO_ICON_PATH } from './VirInternLogo';
 
 interface AmbassadorAppointmentLetterModalProps {
@@ -24,16 +31,16 @@ export const AmbassadorAppointmentLetterModal: React.FC<AmbassadorAppointmentLet
   settings,
   onClose,
 }) => {
-  const [downloading, setDownloading] = useState(false);
+  const [downloading, setDownloading] = useState<'pdf' | 'qr' | null>(null);
   const [qrUrl, setQrUrl] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
     QRCode.toDataURL(doc.verificationUrl, {
-      errorCorrectionLevel: 'M',
-      margin: 1,
-      width: 140,
-      color: { dark: '#0B1F3A', light: '#FFFFFF' },
+      errorCorrectionLevel: 'H',
+      margin: 2,
+      width: 240,
+      color: { dark: '#08182E', light: '#FFFFFF' },
     })
       .then((url) => {
         if (active) setQrUrl(url);
@@ -45,68 +52,115 @@ export const AmbassadorAppointmentLetterModal: React.FC<AmbassadorAppointmentLet
   }, [doc.verificationUrl]);
 
   const handleDownloadPdf = async () => {
-    setDownloading(true);
+    setDownloading('pdf');
     try {
       await downloadAppointmentLetterPdf(doc, settings);
     } finally {
-      setDownloading(false);
+      setDownloading(null);
     }
   };
+
+  const handleDownloadQr = async () => {
+    setDownloading('qr');
+    try {
+      await downloadAmbassadorQrPng(doc.ambassadorId, doc.verificationUrl);
+    } finally {
+      setDownloading(null);
+    }
+  };
+
+  const programName =
+    settings?.programName ||
+    DEFAULT_AMBASSADOR_SETTINGS.programName ||
+    'VirIntern Student Ambassador Program 2027';
+  const durationMonths = Number(
+    settings?.durationMonths ?? DEFAULT_AMBASSADOR_SETTINGS.durationMonths ?? 3
+  );
+  const programDuration = `${durationMonths} Month${durationMonths === 1 ? '' : 's'}`;
+  const programMode = settings?.programModel || DEFAULT_AMBASSADOR_SETTINGS.programModel || 'Hybrid';
+  const commissionPercent = Number(
+    settings?.commissionPercent ?? DEFAULT_AMBASSADOR_SETTINGS.commissionPercent ?? 10
+  );
+  const minWithdrawalInr = Number(
+    settings?.minWithdrawalInr ?? DEFAULT_AMBASSADOR_SETTINGS.minWithdrawalInr ?? 500
+  );
 
   const signatoryName =
     doc.signatoryName || settings?.authorizedSignatoryName || 'Preetham B R';
   const signatoryTitle =
-    doc.signatoryTitle || settings?.authorizedSignatoryTitle || 'CEO & Founder, VirIntern';
+    doc.signatoryTitle || settings?.authorizedSignatoryTitle || 'CEO of VirIntern';
   const signatoryNote = doc.signatoryNote ?? settings?.authorizedSignatoryNote ?? '';
   const isRevoked = doc.status === 'revoked';
 
-  const details: Array<[string, string]> = [
-    ['Ambassador Name', doc.name],
-    ['Ambassador ID', doc.ambassadorId],
-    ['Official Designation', doc.designation || 'Campus Ambassador'],
-    ['College', doc.college],
-    ['Department', doc.department || '—'],
-    ['Program Cohort', doc.cohortName || 'January–March 2027'],
-    ['Appointment Date', formatDocumentDisplayDate(doc.validFrom)],
-    ['Program End Date', formatDocumentDisplayDate(doc.validUntil)],
-    ['Referral Code', doc.referralCode],
+  const appointmentStatusLabel = isRevoked
+    ? 'Revoked'
+    : doc.status === 'superseded'
+    ? 'Superseded (Archived)'
+    : 'Approved & Active';
+
+  const appointmentDetails: Array<[string, string, boolean?]> = [
+    ['Appointment Ref. No.', doc.serialNumber, true],
+    ['Full Name', doc.name, false],
+    ['Ambassador ID', doc.ambassadorId, true],
+    ['Official Designation', doc.designation || 'Student Ambassador', false],
+    ['College / Institution', doc.college, false],
+    ['Department / Branch', doc.department || doc.university || '—', false],
+    ['Program Commencement', formatDocumentDisplayDate(doc.validFrom), false],
+    ['Program Completion', formatDocumentDisplayDate(doc.validUntil), false],
+    ['Program Duration', programDuration, false],
+    ['Program Mode', programMode, false],
+    ['Appointment Status', appointmentStatusLabel, false],
+    ['Assigned Referral Code', doc.referralCode, true],
   ];
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-sm p-3 sm:p-5 overflow-y-auto"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 backdrop-blur-sm p-2.5 sm:p-5 overflow-y-auto print:bg-white print:p-0"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-3xl max-h-[92vh] flex flex-col rounded-2xl bg-white shadow-2xl border border-slate-200 overflow-hidden"
+        className="w-full max-w-[820px] max-h-[94vh] flex flex-col rounded-2xl bg-white shadow-2xl border border-slate-200 overflow-hidden print:max-h-none print:max-w-none print:shadow-none print:border-0 print:rounded-none"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Modal Header */}
-        <div className="flex items-center justify-between px-5 py-3.5 bg-[#0B1F3A] text-white shrink-0">
-          <div>
-            <h3 className="text-base font-bold leading-tight">
+        {/* Modal Action Bar (hidden on print) */}
+        <div className="flex flex-wrap items-center justify-between gap-2 px-4 sm:px-5 py-3 bg-gradient-to-r from-[#08182E] via-[#0B1F3A] to-[#0E315E] text-white border-b-2 border-[#C9A227] shrink-0 print:hidden">
+          <div className="min-w-0">
+            <h3 className="text-sm sm:text-base font-extrabold leading-tight truncate">
               Official Appointment Letter (A4)
             </h3>
-            <p className="text-xs text-sky-200/90">
-              {doc.serialNumber} · Version {doc.version} · {doc.status.toUpperCase()}
+            <p className="text-[11px] text-sky-200/90 truncate">
+              {doc.serialNumber} · Version {doc.version} · {appointmentStatusLabel.toUpperCase()}
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 sm:gap-2">
+            <button
+              type="button"
+              onClick={handleDownloadQr}
+              disabled={downloading !== null}
+              className="hidden sm:inline-flex items-center gap-1.5 rounded-lg bg-white/10 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-white/20 cursor-pointer disabled:opacity-60"
+            >
+              {downloading === 'qr' ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <QrCode className="w-3.5 h-3.5" />
+              )}
+              QR PNG
+            </button>
             <button
               type="button"
               onClick={() => window.print()}
-              className="hidden sm:inline-flex items-center gap-1.5 rounded-lg bg-white/10 px-3 py-1.5 text-xs font-semibold text-white hover:bg-white/20"
+              className="hidden sm:inline-flex items-center gap-1.5 rounded-lg bg-white/10 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-white/20 cursor-pointer"
             >
               <Printer className="w-3.5 h-3.5" />
-              Print
+              Print A4
             </button>
             <button
               type="button"
               onClick={handleDownloadPdf}
-              disabled={downloading}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#0A66C2] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#084c92] disabled:opacity-60"
+              disabled={downloading !== null}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-[#0A66C2] to-[#0E86D4] px-3 py-1.5 text-xs font-bold text-white hover:opacity-95 disabled:opacity-60 cursor-pointer"
             >
-              {downloading ? (
+              {downloading === 'pdf' ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
               ) : (
                 <Download className="w-3.5 h-3.5" />
@@ -116,7 +170,7 @@ export const AmbassadorAppointmentLetterModal: React.FC<AmbassadorAppointmentLet
             <button
               type="button"
               onClick={onClose}
-              className="p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/10"
+              className="p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/10 cursor-pointer"
               aria-label="Close letter preview"
             >
               <X className="w-5 h-5" />
@@ -124,157 +178,282 @@ export const AmbassadorAppointmentLetterModal: React.FC<AmbassadorAppointmentLet
           </div>
         </div>
 
-        {/* Scrollable A4 Sheet */}
-        <div className="overflow-y-auto bg-slate-100 p-4 sm:p-6">
-          <article className="mx-auto max-w-[680px] bg-white shadow-lg border border-slate-200 overflow-hidden print:shadow-none print:border-0">
-            {/* Navy Corporate Header */}
-            <header className="bg-[#0B1F3A] text-white px-6 sm:px-9 py-6 border-b-4 border-[#0A66C2] flex items-center justify-between gap-4">
-              <div className="flex items-center gap-3.5">
-                <div className="w-12 h-12 rounded-xl bg-white p-1.5 flex items-center justify-center shrink-0">
-                  <img
-                    src={VIRINTERN_LOGO_ICON_PATH}
-                    alt="VirIntern logo"
-                    className="w-full h-full object-contain"
-                  />
-                </div>
-                <div>
-                  <div className="text-xl font-extrabold tracking-wide leading-tight">
-                    VIRINTERN
+        {/* Scrollable Executive A4 Paper Container */}
+        <div className="overflow-y-auto bg-slate-200/80 p-3 sm:p-6 print:overflow-visible print:bg-white print:p-0">
+          <article className="relative mx-auto max-w-[740px] bg-white shadow-xl border border-slate-300/80 overflow-hidden print:shadow-none print:border-0 print:max-w-none">
+            {/* Subtle Inner Security Border */}
+            <div className="pointer-events-none absolute inset-2.5 sm:inset-3.5 border border-[#C9A227]/35 print:inset-2" />
+            {/* Subtle Diagonal Geometric Watermark */}
+            <div
+              aria-hidden="true"
+              className="pointer-events-none select-none absolute inset-0 flex items-center justify-center overflow-hidden"
+            >
+              <span className="-rotate-[32deg] text-[72px] sm:text-[96px] font-black tracking-[0.22em] text-[#0B1F3A]/[0.032] whitespace-nowrap">
+                VIRINTERN
+              </span>
+            </div>
+
+            {/* Executive Corporate Header */}
+            <header className="relative bg-gradient-to-br from-[#08182E] via-[#0B1F3A] to-[#0E315E] text-white px-6 sm:px-10 py-6 sm:py-7 overflow-hidden">
+              {/* Geometric Header Rings */}
+              <div className="pointer-events-none absolute -right-12 -top-12 w-48 h-48 rounded-full border border-sky-400/20" />
+              <div className="pointer-events-none absolute -right-4 -top-4 w-32 h-32 rounded-full border border-[#D4AF37]/25" />
+
+              <div className="relative flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="flex items-center gap-4">
+                  <div className="w-14 h-14 rounded-xl bg-white p-2 shadow-lg ring-2 ring-[#D4AF37]/40 flex items-center justify-center shrink-0">
+                    <img
+                      src={VIRINTERN_LOGO_ICON_PATH}
+                      alt="VirIntern Official Logo"
+                      className="w-full h-full object-contain"
+                    />
                   </div>
-                  <div className="text-[11px] font-bold tracking-[0.12em] text-sky-300 uppercase mt-0.5">
-                    Official Student Ambassador Appointment Letter
+                  <div>
+                    <div className="text-2xl font-black tracking-[0.08em] leading-none">
+                      VIR<span className="text-[#38BDF8]">INTERN</span>
+                    </div>
+                    <div className="text-[10px] sm:text-[11px] font-bold tracking-[0.18em] text-[#E5C76B] uppercase mt-1.5">
+                      {programName}
+                    </div>
+                    <div className="text-[10px] text-sky-200/80 tracking-wide mt-0.5">
+                      Official Campus Leadership Network · https://virintern.in
+                    </div>
                   </div>
                 </div>
-              </div>
-              <div className="text-right text-[11px] text-slate-300 shrink-0 hidden sm:block">
-                <div className="font-mono font-semibold text-white">{doc.serialNumber}</div>
-                <div>https://virintern.in</div>
+                <div className="sm:text-right text-[11px] shrink-0 border-l-2 sm:border-l-0 sm:border-r-2 border-[#D4AF37]/70 pl-3 sm:pl-0 sm:pr-3">
+                  <div className="text-[9px] font-bold uppercase tracking-[0.16em] text-sky-300">
+                    Reference No.
+                  </div>
+                  <div className="font-mono font-bold text-white text-xs sm:text-[13px]">
+                    {doc.serialNumber}
+                  </div>
+                  <div className="text-[10px] text-slate-300 mt-0.5">
+                    Issued: {formatDocumentDisplayDate(doc.issuedAt)}
+                  </div>
+                </div>
               </div>
             </header>
 
-            <div className="px-6 sm:px-9 py-7 text-slate-800 space-y-5 text-sm leading-relaxed">
+            {/* Cyan & Gold Dual Gradient Accent Bar */}
+            <div className="h-1.5 bg-gradient-to-r from-[#C9A227] via-[#0A66C2] to-[#38BDF8]" />
+
+            {/* Letter Body */}
+            <div className="relative px-6 sm:px-10 py-6 sm:py-8 text-slate-800 space-y-5 text-[13px] sm:text-[13.5px] leading-relaxed">
+              {/* Official Heading Banner */}
+              <div className="text-center pb-3 border-b border-[#C9A227]/35">
+                <p className="text-[10px] font-extrabold uppercase tracking-[0.26em] text-[#B38B1D]">
+                  Executive Credential Document
+                </p>
+                <h2 className="text-lg sm:text-2xl font-black tracking-[0.06em] text-[#08182E] uppercase mt-1">
+                  Official Appointment Letter
+                </h2>
+              </div>
+
               {isRevoked && (
-                <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-red-800 flex items-start gap-2.5">
-                  <ShieldAlert className="w-4 h-4 mt-0.5 shrink-0 text-red-600" />
+                <div className="rounded-xl border-2 border-red-300 bg-red-50 px-4 py-3 text-red-900 flex items-start gap-2.5">
+                  <ShieldAlert className="w-5 h-5 mt-0.5 shrink-0 text-red-600" />
                   <div>
-                    <span className="font-bold">REVOKED DOCUMENT.</span>{' '}
-                    {doc.revokedReason || 'This appointment letter is no longer valid.'}
+                    <span className="font-extrabold uppercase tracking-wide">Revoked Document.</span>{' '}
+                    {doc.revokedReason || 'This appointment letter has been revoked by VirIntern.'}
                   </div>
                 </div>
               )}
 
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 font-semibold">
-                <span>Date of Issue: {formatDocumentDisplayDate(doc.issuedAt)}</span>
-                <span className="sm:hidden font-mono">{doc.serialNumber}</span>
+              {/* Addressee & Date Row */}
+              <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                <div>
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">To,</p>
+                  <p className="text-base font-extrabold text-[#08182E] mt-0.5">{doc.name}</p>
+                  <p className="text-slate-600 font-medium">{doc.college}</p>
+                  {(doc.department || doc.university) && (
+                    <p className="text-xs text-slate-500">
+                      {[doc.department, doc.university].filter(Boolean).join(' · ')}
+                    </p>
+                  )}
+                </div>
+                <div className="sm:text-right text-xs text-slate-600 space-y-0.5 shrink-0">
+                  <div>
+                    <span className="font-semibold text-slate-500">Date of Issue:</span>{' '}
+                    <span className="font-bold text-[#08182E]">
+                      {formatDocumentDisplayDate(doc.issuedAt)}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="font-semibold text-slate-500">Cohort:</span>{' '}
+                    <span className="font-bold text-[#08182E]">
+                      {doc.cohortName || 'January–March 2027'}
+                    </span>
+                  </div>
+                </div>
               </div>
 
-              <div>
-                <p className="font-semibold text-slate-900">To,</p>
-                <p className="font-bold text-slate-900 text-base mt-0.5">{doc.name}</p>
-                <p className="text-slate-600">{doc.college}</p>
+              {/* Subject Bar */}
+              <div className="rounded-lg border border-[#BFDBFE] border-l-4 border-l-[#0A66C2] bg-gradient-to-r from-[#F0F7FF] to-white px-4 py-2.5 text-[#08182E] font-bold text-xs sm:text-sm">
+                Subject: Appointment as {doc.designation || 'Student Ambassador'} — {programName}
               </div>
-
-              <div className="rounded-lg border border-[#BFDBFE] bg-[#F0F7FF] px-4 py-2.5 font-bold text-[#0B1F3A]">
-                Subject: Appointment as VirIntern Student Ambassador.
-              </div>
-
-              <p>Dear <span className="font-semibold">{doc.name}</span>,</p>
 
               <p>
-                We are pleased to welcome you to the{' '}
-                <strong className="text-[#0B1F3A]">VirIntern Student Ambassador Program 2027</strong>.
-                Following the review and approval of your application, you have been officially
-                appointed to represent VirIntern on your campus as part of our three-month campus
-                leadership cohort.
+                Dear <strong className="text-[#08182E]">{doc.name}</strong>,
               </p>
 
-              {/* Official Details Block */}
-              <div className="rounded-xl border border-slate-200 bg-slate-50 border-l-4 border-l-[#0A66C2] overflow-hidden">
-                <dl className="divide-y divide-slate-200/70">
-                  {details.map(([label, val]) => (
+              <p>
+                We are honored to confirm your official selection and appointment as a{' '}
+                <strong className="text-[#08182E]">
+                  {doc.designation || 'Student Ambassador'}
+                </strong>{' '}
+                under the <strong className="text-[#08182E]">{programName}</strong>. Following the
+                successful review and administrator approval of your application, you are authorized
+                to represent VirIntern across your campus community during the designated{' '}
+                {programDuration.toLowerCase()} leadership cohort.
+              </p>
+
+              {/* Appointment Details Grid */}
+              <div className="rounded-xl border border-slate-200 overflow-hidden shadow-xs">
+                <div className="bg-[#0B1F3A] text-white px-4 py-2 flex items-center justify-between">
+                  <span className="text-[11px] font-bold uppercase tracking-[0.16em] text-[#E5C76B]">
+                    Appointment &amp; Program Details
+                  </span>
+                  <span className="text-[10px] font-mono text-sky-200">
+                    VERIFIED RECORD · v{doc.version}
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 divide-y sm:divide-y-0 divide-slate-100 bg-slate-50/70">
+                  {appointmentDetails.map(([label, val, mono], idx) => (
                     <div
                       key={label}
-                      className="grid grid-cols-1 sm:grid-cols-3 gap-1 px-4 py-2 text-xs sm:text-sm"
+                      className={`px-4 py-2.5 border-b border-slate-200/70 ${
+                        idx % 2 === 0 ? 'sm:border-r sm:border-slate-200/70' : ''
+                      }`}
                     >
-                      <dt className="font-semibold text-slate-600">{label}</dt>
-                      <dd
-                        className={`sm:col-span-2 text-[#0B1F3A] ${
-                          label === 'Ambassador ID' || label === 'Referral Code'
-                            ? 'font-mono font-bold'
-                            : 'font-medium'
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                        {label}
+                      </div>
+                      <div
+                        className={`text-xs sm:text-[13px] mt-0.5 break-words ${
+                          mono
+                            ? 'font-mono font-extrabold text-[#0A66C2]'
+                            : label === 'Appointment Status'
+                            ? isRevoked
+                              ? 'font-extrabold text-red-700'
+                              : 'font-extrabold text-emerald-700'
+                            : 'font-semibold text-[#08182E]'
                         }`}
                       >
                         {val}
-                      </dd>
+                      </div>
                     </div>
                   ))}
-                </dl>
+                </div>
               </div>
 
-              <p>
-                The VirIntern Student Ambassador Program aims to build a community of proactive
-                student leaders who help peers discover practical virtual internships, career
-                resources, and skill-building opportunities while developing communication, outreach,
-                and leadership experience.
-              </p>
-
-              <div>
-                <h4 className="font-bold text-[#0B1F3A] mb-2">Key Program Expectations:</h4>
-                <ul className="space-y-1.5 list-disc pl-5 text-slate-700 text-[13px]">
-                  <li>
-                    Represent VirIntern ethically and professionally across your college campus and
-                    student communities.
-                  </li>
-                  <li>
-                    Share accurate information about VirIntern internships, programs, and official
-                    digital learning resources.
-                  </li>
-                  <li>
-                    Drive genuine student awareness and participation using your assigned Ambassador
-                    Referral Code.
-                  </li>
-                  <li>
-                    Submit verified campus outreach activities and feedback reports through the
-                    Ambassador Portal.
-                  </li>
-                  <li>
-                    Uphold VirIntern community guidelines — spam, misrepresentation, and
-                    self-referrals are strictly prohibited.
-                  </li>
-                </ul>
-              </div>
-
-              {/* Signature & Verification Row (NO fake signatures or fabricated seals) */}
-              <div className="pt-4 flex flex-col sm:flex-row sm:items-end justify-between gap-6 border-t border-slate-100">
-                <div className="space-y-0.5 text-sm">
-                  <p className="text-slate-600 mb-6">Sincerely,</p>
-                  <div className="w-52 border-b border-slate-400 mb-2" />
-                  <p className="font-bold text-[#0B1F3A]">Authorized Representative</p>
-                  <p className="text-slate-700">VirIntern</p>
-                  <p className="text-[#0A66C2] font-medium">https://virintern.in</p>
-                  <p className="font-semibold text-[#0B1F3A]">
-                    {signatoryTitle.includes('CEO') ? 'CEO & Founder: ' : ''}
-                    {signatoryName}
-                  </p>
-                  {signatoryTitle && !signatoryTitle.includes('CEO') && (
-                    <p className="text-xs text-slate-600">{signatoryTitle}</p>
-                  )}
-                  {signatoryNote && (
-                    <p className="text-xs italic text-slate-500 pt-0.5">{signatoryNote}</p>
-                  )}
+              {/* Two-column Executive Section: Roles & Incentives */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
+                <div className="rounded-xl border border-slate-200 bg-white p-4">
+                  <h4 className="text-xs font-extrabold uppercase tracking-wider text-[#0B1F3A] flex items-center gap-1.5 border-b border-[#C9A227]/40 pb-1.5 mb-2.5">
+                    <CheckCircle2 className="w-4 h-4 text-[#0A66C2]" />
+                    Roles &amp; Responsibilities
+                  </h4>
+                  <ul className="space-y-1.5 text-[12px] text-slate-700 list-disc pl-4">
+                    <li>Represent VirIntern professionally across campus clubs and peer networks.</li>
+                    <li>Promote verified virtual internships and practical project learning opportunities.</li>
+                    <li>Share accurate program updates using your assigned Ambassador Referral Code.</li>
+                    <li>Submit authentic campus outreach activities and feedback via the portal.</li>
+                  </ul>
                 </div>
 
+                <div className="rounded-xl border border-[#E5C76B]/50 bg-[#FFFDF6] p-4">
+                  <h4 className="text-xs font-extrabold uppercase tracking-wider text-[#0B1F3A] flex items-center gap-1.5 border-b border-[#C9A227]/40 pb-1.5 mb-2.5">
+                    <Award className="w-4 h-4 text-[#B38B1D]" />
+                    Recognition &amp; Incentives
+                  </h4>
+                  <ul className="space-y-1.5 text-[12px] text-slate-700 list-disc pl-4">
+                    <li>
+                      <strong>{commissionPercent}% commission</strong> on eligible verified paid
+                      orders attributed to your referral code.
+                    </li>
+                    <li>
+                      Wallet payout eligibility starting from{' '}
+                      <strong>₹{minWithdrawalInr}</strong> minimum balance.
+                    </li>
+                    <li>Official verified certificates for Appointment, Excellence &amp; Completion.</li>
+                    <li>Leaderboard recognition, Lead Ambassador eligibility &amp; approved competitions.</li>
+                  </ul>
+                </div>
+              </div>
+
+              {/* Expectations & Guidelines */}
+              <div className="rounded-xl bg-slate-50 border border-slate-200 px-4 py-3 text-[12px] text-slate-700">
+                <p className="font-bold text-[#08182E] uppercase tracking-wider text-[10.5px] mb-1">
+                  Expectations &amp; Code of Conduct
+                </p>
+                <p>
+                  Ambassadors must uphold integrity, transparency, and respect for student
+                  communities at all times. Misrepresentation, spam, fabricated activity claims, or
+                  self-referrals violate program guidelines and may result in immediate revocation
+                  of this appointment and associated credentials.
+                </p>
+              </div>
+
+              {/* Official Signatory, Digital Seal & QR Verification Footer Row */}
+              <div className="pt-4 border-t border-slate-200 flex flex-col sm:flex-row sm:items-end justify-between gap-6">
+                {/* Authorized Signatory + Official Digital Seal */}
+                <div className="flex items-end gap-5 flex-wrap">
+                  <div className="space-y-0.5 text-sm">
+                    <p className="text-xs text-slate-500 mb-3">Issued with authority by,</p>
+                    <p className="text-base font-black text-[#08182E] tracking-tight">
+                      {signatoryName}
+                    </p>
+                    <div className="w-48 h-0.5 bg-gradient-to-r from-[#C9A227] via-[#0A66C2] to-transparent my-1" />
+                    <p className="text-xs font-bold text-[#0A66C2]">
+                      {signatoryTitle || 'CEO of VirIntern'}
+                    </p>
+                    <p className="text-xs font-semibold text-slate-600">VirIntern · https://virintern.in</p>
+                    {signatoryNote && (
+                      <p className="text-[11px] italic text-slate-500 pt-0.5">{signatoryNote}</p>
+                    )}
+                  </div>
+
+                  {/* Official Digital Corporate Seal Emblem */}
+                  <div
+                    className={`w-24 h-24 rounded-full border-[2.5px] border-dashed flex flex-col items-center justify-center text-center p-2 shrink-0 ${
+                      isRevoked
+                        ? 'border-red-500 bg-red-50 text-red-700'
+                        : 'border-[#C9A227] bg-[#0B1F3A]/[0.03] text-[#08182E]'
+                    }`}
+                  >
+                    {isRevoked ? (
+                      <ShieldAlert className="w-5 h-5 text-red-600 mb-0.5" />
+                    ) : (
+                      <ShieldCheck className="w-5 h-5 text-[#0A66C2] mb-0.5" />
+                    )}
+                    <span className="text-[7px] font-black tracking-[0.14em] uppercase leading-tight">
+                      VirIntern Official
+                    </span>
+                    <span className="text-[8px] font-extrabold tracking-widest uppercase text-[#B38B1D] mt-0.5">
+                      {isRevoked ? 'REVOKED' : 'DIGITAL SEAL'}
+                    </span>
+                    <span className="text-[6.5px] font-mono text-slate-500 mt-0.5">
+                      {doc.ambassadorId}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Scannable QR Verification Card */}
                 {qrUrl && (
-                  <div className="flex flex-col items-center rounded-xl border border-slate-200 bg-slate-50 p-3 shrink-0 self-start sm:self-end">
-                    <img src={qrUrl} alt="QR Verification Code" className="w-24 h-24" />
-                    <span className="mt-1.5 text-[10px] font-bold tracking-wider text-[#0B1F3A]">
-                      SCAN TO VERIFY
+                  <div className="flex flex-col items-center rounded-xl border-2 border-[#0B1F3A]/15 bg-white p-2.5 shadow-xs shrink-0 self-start sm:self-end">
+                    <img
+                      src={qrUrl}
+                      alt={`Verify ${doc.ambassadorId} QR Code`}
+                      className="w-24 h-24"
+                    />
+                    <span className="mt-1.5 text-[9.5px] font-black tracking-[0.14em] text-[#08182E] uppercase">
+                      Scan to Verify
                     </span>
                     <a
                       href={`/verify-ambassador/${encodeURIComponent(doc.ambassadorId)}`}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="mt-0.5 inline-flex items-center gap-1 text-[10px] font-semibold text-[#0A66C2] hover:underline"
+                      className="mt-0.5 inline-flex items-center gap-1 text-[10px] font-mono font-bold text-[#0A66C2] hover:underline"
                     >
                       {doc.ambassadorId}
                       <ExternalLink className="w-2.5 h-2.5" />
@@ -284,18 +463,24 @@ export const AmbassadorAppointmentLetterModal: React.FC<AmbassadorAppointmentLet
               </div>
             </div>
 
-            {/* Footer */}
-            <footer className="bg-slate-50 border-t border-slate-200 px-6 sm:px-9 py-3.5 text-center text-[11px] text-slate-500">
-              This appointment letter confirms honorary student participation in the VirIntern
-              Student Ambassador Program 2027. Verify authenticity online at{' '}
-              <a
-                href={`/verify-ambassador/${encodeURIComponent(doc.ambassadorId)}`}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="text-[#0A66C2] font-medium hover:underline"
-              >
-                {doc.verificationUrl}
-              </a>
+            {/* Executive Corporate Footer */}
+            <footer className="relative bg-[#08182E] text-slate-300 px-6 sm:px-10 py-3.5 text-center text-[10.5px] border-t-2 border-[#C9A227]">
+              <p>
+                This official appointment letter confirms honorary student leadership participation in
+                the {programName}. It is not an employment contract or government-issued identity
+                credential.
+              </p>
+              <p className="mt-1">
+                Verify authenticity independently at{' '}
+                <a
+                  href={`/verify-ambassador/${encodeURIComponent(doc.ambassadorId)}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-[#38BDF8] font-mono font-semibold hover:underline"
+                >
+                  {doc.verificationUrl}
+                </a>
+              </p>
             </footer>
           </article>
         </div>

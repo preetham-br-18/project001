@@ -1,4 +1,5 @@
-import { auth } from '../firebase/firebase';
+import { doc, getDoc } from 'firebase/firestore';
+import { auth, db } from '../firebase/firebase';
 import type {
   AmbassadorActivityRecord,
   AmbassadorActivityStatus,
@@ -203,22 +204,93 @@ export const ambassadorService = {
   },
 
   async verifyAmbassadorId(ambassadorId: string): Promise<AmbassadorPublicVerificationPayload> {
-    const res = await fetch(
-      `/api/ambassador/verify/${encodeURIComponent(String(ambassadorId || '').trim().toUpperCase())}`,
-      { cache: 'no-store' }
-    );
-    const data = await res.json().catch(() => null);
-    if (data && typeof data.status === 'string') {
-      return data as AmbassadorPublicVerificationPayload;
+    const cleanId = String(ambassadorId || '').trim().toUpperCase();
+    const disclaimer =
+      'Official digital identification issued exclusively for the VirIntern Student Ambassador Program. This is not a government-issued identity card.';
+    const verifiedAt = new Date().toISOString();
+
+    if (!cleanId || cleanId.length < 3) {
+      return {
+        status: 'NOT_FOUND',
+        verified: false,
+        ambassadorId: cleanId,
+        verifiedAt,
+        disclaimer,
+        message: 'Invalid Ambassador ID format.',
+      };
     }
+
+    try {
+      const res = await fetch(
+        `/api/ambassador/verify/${encodeURIComponent(cleanId)}`,
+        { cache: 'no-store' }
+      );
+      const data = await res.json().catch(() => null);
+      if (data && typeof data.status === 'string' && data.status !== 'NOT_FOUND') {
+        return data as AmbassadorPublicVerificationPayload;
+      }
+    } catch {
+      // Proceed to direct Firestore public projection lookup
+    }
+
+    // Direct client-side Firestore lookup of sanitized /ambassador_verification_public/{ID}
+    // Works completely independently of login state and serverless cold starts.
+    if (db && /^[a-zA-Z0-9_-]{1,128}$/.test(cleanId)) {
+      try {
+        const snap = await getDoc(doc(db, 'ambassador_verification_public', cleanId));
+        if (snap.exists()) {
+          const p = snap.data() as Record<string, any>;
+          const rawStatus = String(p.status || 'VALID').toUpperCase() as AmbassadorVerificationStatus;
+          const isVerified = rawStatus === 'VALID' || rawStatus === 'VERIFIED';
+          return {
+            status: rawStatus,
+            verified: isVerified,
+            ambassadorId: String(p.ambassadorId || cleanId).toUpperCase(),
+            name: String(p.name || ''),
+            college: String(p.college || ''),
+            programName: String(p.programName || 'VirIntern Student Ambassador Program 2027'),
+            programDuration: String(p.programDuration || '3 Months'),
+            appointmentStatus: String(
+              p.appointmentStatus ||
+                (isVerified
+                  ? 'Approved & Active'
+                  : rawStatus === 'REVOKED'
+                  ? 'Revoked'
+                  : rawStatus === 'SUSPENDED'
+                  ? 'Suspended'
+                  : 'Completed / Expired')
+            ),
+            issuedAt: p.issuedAt ? String(p.issuedAt) : undefined,
+            designation: String(p.designation || 'Student Ambassador'),
+            cohortName: String(p.cohortName || 'January–March 2027'),
+            validFrom: p.validFrom ? String(p.validFrom) : undefined,
+            validUntil: p.validUntil ? String(p.validUntil) : undefined,
+            idCardSerial: p.idCardSerial ? String(p.idCardSerial) : undefined,
+            idCardStatus: p.idCardStatus,
+            revokedReason: rawStatus === 'REVOKED' ? String(p.revokedReason || '') || undefined : undefined,
+            verifiedAt,
+            disclaimer,
+            message: isVerified
+              ? 'Verified active VirIntern Student Ambassador.'
+              : rawStatus === 'REVOKED'
+              ? 'This Ambassador appointment / ID card has been revoked by VirIntern.'
+              : rawStatus === 'SUSPENDED'
+              ? 'This Ambassador account is currently suspended.'
+              : 'This Ambassador program validity period has expired.',
+          };
+        }
+      } catch {
+        // Ignore if rules not yet deployed or offline
+      }
+    }
+
     return {
       status: 'NOT_FOUND',
       verified: false,
-      ambassadorId: String(ambassadorId || '').trim().toUpperCase(),
-      verifiedAt: new Date().toISOString(),
-      disclaimer:
-        'Official digital identification issued exclusively for the VirIntern Student Ambassador Program. This is not a government-issued identity card.',
-      message: 'Unable to verify Ambassador ID at this time.',
+      ambassadorId: cleanId,
+      verifiedAt,
+      disclaimer,
+      message: 'No VirIntern Student Ambassador record found for this ID.',
     };
   },
 
@@ -661,6 +733,34 @@ export const ambassadorService = {
     );
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data?.error || 'Failed to revoke documents.');
+    return data;
+  },
+
+  async revokeAmbassadorAppointment(
+    ambassadorDocId: string,
+    reason: string
+  ): Promise<{
+    success: boolean;
+    firestoreSynced?: boolean;
+    storageWarning?: string;
+    ambassador: AmbassadorRecord;
+    revokedDocumentsCount: number;
+    idCard: AmbassadorDocumentRecord | null;
+    appointmentLetter: AmbassadorDocumentRecord | null;
+    documents: AmbassadorDocumentRecord[];
+    verificationStatus: AmbassadorVerificationStatus;
+  }> {
+    const headers = await getHeaders(true);
+    const res = await fetch(
+      `/api/ambassador/admin/ambassadors/${encodeURIComponent(ambassadorDocId)}/revoke`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ reason }),
+      }
+    );
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data?.error || 'Failed to revoke ambassador appointment.');
     return data;
   },
 

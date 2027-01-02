@@ -250,6 +250,23 @@ export class VeieFirestoreAdapter {
     }
   }
 
+  public async getPublicDocument<T = Record<string, any>>(
+    collection: string,
+    docId: string
+  ): Promise<T | null> {
+    try {
+      const resp = await fetch(this.buildDocUrl(collection, docId), {
+        signal: AbortSignal.timeout(6000),
+      });
+      if (!resp.ok) return null;
+      const json: any = await resp.json().catch(() => null);
+      const decoded = this.decodeDoc<T>(json);
+      return decoded ? decoded.data : null;
+    } catch {
+      return null;
+    }
+  }
+
   public async deleteDocumentWithResult(
     collection: string,
     docId: string,

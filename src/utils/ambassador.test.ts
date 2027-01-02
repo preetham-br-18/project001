@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
+import QRCode from 'qrcode';
 import {
   DEFAULT_AMBASSADOR_SETTINGS,
   buildPublicAmbassadorLeaderboard,
+  buildPublicVerificationProjection,
   buildReferralLink,
   checkReferralFraudGuard,
   computeAchievementLevel,
@@ -315,9 +317,17 @@ test('firestore.rules is balanced and secures all ambassador wallet, commission,
     'ambassador_points',
     'ambassador_audit_logs',
     'ambassador_documents',
+    'ambassador_verification_public',
   ]) {
     assert.ok(rules.includes(`match /${col}/`), `Missing rule block for ${col}`);
   }
+  const pubBlockMatch = rules.match(/match \/ambassador_verification_public\/\{ambassadorId\}\s*\{[\s\S]*?\}/);
+  assert.ok(pubBlockMatch, 'Expected ambassador_verification_public match block');
+  const pubBlock = pubBlockMatch[0];
+  assert.ok(pubBlock.includes('allow list: if false;'), 'Public verification collection must disallow listing');
+  assert.ok(pubBlock.includes("!('email' in incoming())"), 'Public verification writes must reject email');
+  assert.ok(pubBlock.includes("!('phone' in incoming())"), 'Public verification writes must reject phone');
+  assert.ok(pubBlock.includes("!('referralCode' in incoming())"), 'Public verification writes must reject referralCode');
 });
 
 test('2027 helpers: recognition tiers, activity validation, points, timeline & cert verification URL', () => {
@@ -1102,4 +1112,224 @@ test('ID card verification helpers handle VALID, EXPIRED, SUSPENDED, REVOKED, NO
     'REVOKED'
   );
 });
+
+test('buildPublicVerificationProjection strips all PII and preserves required public fields', () => {
+  const amb = makeAmbassador({
+    ambassadorId: 'VA-2027-0001',
+    name: 'Style and Shelves',
+    college: 'Bangalore Institute of Technology',
+    email: 'private.student@example.com',
+    phone: '+919876500000',
+    referralCode: 'AMB-PRIVATE01',
+    programStartDate: '2027-01-01',
+    programEndDate: '2027-03-31',
+    status: 'active',
+  });
+  const proj = buildPublicVerificationProjection({
+    ambassador: amb,
+    settings: DEFAULT_AMBASSADOR_SETTINGS,
+    nowIso: '2027-01-05T00:00:00.000Z',
+  });
+
+  assert.equal(proj.ambassadorId, 'VA-2027-0001');
+  assert.equal(proj.name, 'Style and Shelves');
+  assert.equal(proj.college, 'Bangalore Institute of Technology');
+  assert.equal(proj.programName, 'VirIntern Student Ambassador Program 2027');
+  assert.equal(proj.programDuration, '3 Months');
+  assert.equal(proj.appointmentStatus, 'Approved & Active');
+  assert.equal(proj.status, 'VALID');
+  assert.ok(proj.issuedAt);
+
+  // Zero PII contract
+  for (const forbidden of ['email', 'phone', 'referralCode', 'rewardsEarned', 'wallet', 'userId', 'upiId']) {
+    assert.equal(forbidden in proj, false, `Public projection must NEVER contain ${forbidden}`);
+  }
+});
+
+test('Public verification works WITHOUT service account via sanitized ambassador_verification_public projection and handles revoke', async () => {
+  const expressMod = await import('express');
+  const http = await import('node:http');
+  const { registerAmbassadorRoutes } = await import('../server/ambassadorRoutes.ts');
+
+  const publicDocs = new Map<string, Record<string, any>>();
+  publicDocs.set('VA-2027-0001', {
+    ambassadorId: 'VA-2027-0001',
+    name: 'Style and Shelves',
+    college: 'Test Engineering College',
+    programName: 'VirIntern Student Ambassador Program 2027',
+    programDuration: '3 Months',
+    cohortName: 'January–March 2027',
+    designation: 'Student Ambassador',
+    status: 'VALID',
+    appointmentStatus: 'Approved & Active',
+    validFrom: '2027-01-01',
+    validUntil: '2027-03-31',
+    issuedAt: '2027-01-02T00:00:00.000Z',
+    updatedAt: '2027-01-02T00:00:00.000Z',
+  });
+
+  const app = expressMod.default();
+  app.use(expressMod.default.json());
+  registerAmbassadorRoutes(app, {
+    loadJsonFile: (_name, fallback) => fallback, // Cold empty local cache!
+    saveJsonFile: () => {},
+    verifyFirebaseAuthRequest: async (req) => {
+      const tok = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+      return tok === 'admin-tok' ? { uid: 'admin-1', email: 'admin@virintern.in', emailVerified: true } : null;
+    },
+    isServerAuthorizedAdminForRequest: async (_req, user) => Boolean(user && user.uid === 'admin-1'),
+    lookupRateLimiter: (_req, _res, next) => next(),
+    paymentRateLimiter: (_req, _res, next) => next(),
+    firestoreAdapter: {
+      isConfigured: () => false, // Simulate missing FIREBASE_SERVICE_ACCOUNT_JSON!
+      getDocument: async () => null,
+      getPublicDocument: async <T>(col: string, id: string): Promise<T | null> =>
+        col === 'ambassador_verification_public' ? ((publicDocs.get(id) as T) || null) : null,
+      saveDocument: async (col, id, data) => {
+        if (col === 'ambassador_verification_public') publicDocs.set(id, structuredClone(data));
+        return true;
+      },
+      saveDocumentWithResult: async (col, id, data) => {
+        if (col === 'ambassador_verification_public') publicDocs.set(id, structuredClone(data));
+        return { ok: true, status: 200 };
+      },
+    },
+  });
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. Unauthenticated QR verification finds VA-2027-0001 from public projection even with empty local cache & no service account
+    const okRes = await fetch(`${baseUrl}/api/ambassador/verify/va-2027-0001`);
+    assert.equal(okRes.status, 200);
+    const okBody: any = await okRes.json();
+    assert.equal(okBody.status, 'VALID');
+    assert.equal(okBody.verified, true);
+    assert.equal(okBody.ambassadorId, 'VA-2027-0001');
+    assert.equal(okBody.name, 'Style and Shelves');
+    assert.equal(okBody.programName, 'VirIntern Student Ambassador Program 2027');
+    assert.equal(okBody.programDuration, '3 Months');
+    assert.equal(okBody.appointmentStatus, 'Approved & Active');
+    assert.equal('email' in okBody, false);
+    assert.equal('phone' in okBody, false);
+    assert.equal('referralCode' in okBody, false);
+
+    // 2. Non-existent ID returns NOT_FOUND
+    const missRes = await fetch(`${baseUrl}/api/ambassador/verify/VA-2027-9999`);
+    assert.equal(missRes.status, 404);
+    const missBody: any = await missRes.json();
+    assert.equal(missBody.status, 'NOT_FOUND');
+
+    // 3. Real QR code generation encodes exact verification URL
+    const verifyUrl = generateAmbassadorIdVerifyUrl('VA-2027-0001');
+    assert.equal(verifyUrl, 'https://virintern.in/verify-ambassador/VA-2027-0001');
+    const qrDataUrl = await QRCode.toDataURL(verifyUrl, { errorCorrectionLevel: 'H', width: 240 });
+    assert.ok(qrDataUrl.startsWith('data:image/png;base64,'), 'QR code must render as a valid PNG data URL');
+    assert.ok(qrDataUrl.length > 500, 'QR PNG payload must be non-trivial');
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('One-step revoke endpoint revokes profile, documents, and public verification record', async () => {
+  const expressMod = await import('express');
+  const http = await import('node:http');
+  const { registerAmbassadorRoutes } = await import('../server/ambassadorRoutes.ts');
+
+  const remote = new Map<string, Map<string, Record<string, any>>>();
+  const col = (name: string) => {
+    if (!remote.has(name)) remote.set(name, new Map());
+    return remote.get(name)!;
+  };
+  const now = new Date().toISOString();
+  col('ambassador_applications').set('app-1', {
+    id: 'app-1',
+    applicantUid: 'stu-1',
+    fullName: 'Priya Nair',
+    email: 'priya@college.edu',
+    phone: '+919876543210',
+    college: 'NITK Surathkal',
+    university: 'NITK',
+    department: 'ECE',
+    yearSemester: '6th Sem',
+    motivation: 'Looking forward to leading student awareness activities on our campus.',
+    status: 'pending',
+    createdAt: now,
+    updatedAt: now,
+  });
+
+  const app = expressMod.default();
+  app.use(expressMod.default.json());
+  registerAmbassadorRoutes(app, {
+    loadJsonFile: (_name, fallback) => fallback,
+    saveJsonFile: () => {},
+    verifyFirebaseAuthRequest: async (req) => {
+      const tok = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+      return tok === 'admin-tok' ? { uid: 'admin-1', email: 'admin@virintern.in', emailVerified: true } : null;
+    },
+    isServerAuthorizedAdminForRequest: async (_req, user) => Boolean(user && user.uid === 'admin-1'),
+    lookupRateLimiter: (_req, _res, next) => next(),
+    paymentRateLimiter: (_req, _res, next) => next(),
+    firestoreAdapter: {
+      isConfigured: () => true,
+      getDocument: async (c, id) => (col(c).get(id) as any) || null,
+      getPublicDocument: async (c, id) => (col(c).get(id) as any) || null,
+      saveDocument: async (c, id, data) => { col(c).set(id, structuredClone(data)); return true; },
+      saveDocumentWithResult: async (c, id, data) => { col(c).set(id, structuredClone(data)); return { ok: true, status: 200 }; },
+      deleteDocumentWithResult: async (c, id) => { col(c).delete(id); return { ok: true, status: 200 }; },
+      listDocuments: async (c) => ({
+        ok: true,
+        docs: Array.from(col(c).entries()).map(([id, data]) => ({ id, data: structuredClone(data) as any })),
+      }),
+    },
+  });
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // Approve application -> auto generates VA-2027-0001 + documents + public verification projection
+    const appRes = await fetch(`${baseUrl}/api/ambassador/admin/applications/app-1/review`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer admin-tok' },
+      body: JSON.stringify({ decision: 'approve' }),
+    });
+    assert.equal(appRes.status, 200);
+    const appBody: any = await appRes.json();
+    const ambId = appBody.ambassador.ambassadorId;
+    assert.match(ambId, /^VA-\d{4}-0001$/);
+    assert.ok(col('ambassador_verification_public').has(ambId), 'Public verification doc must be synced on approval');
+    const syncedPub = col('ambassador_verification_public').get(ambId)!;
+    assert.equal(syncedPub.status, 'VALID');
+    assert.equal('email' in syncedPub, false);
+    assert.equal('referralCode' in syncedPub, false);
+
+    // One-step revoke appointment
+    const revRes = await fetch(`${baseUrl}/api/ambassador/admin/ambassadors/${encodeURIComponent(ambId)}/revoke`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer admin-tok' },
+      body: JSON.stringify({ reason: 'Completed audit test revocation' }),
+    });
+    assert.equal(revRes.status, 200);
+    const revBody: any = await revRes.json();
+    assert.equal(revBody.verificationStatus, 'REVOKED');
+    assert.equal(revBody.revokedDocumentsCount, 2);
+
+    // Public verification record immediately shows REVOKED
+    assert.equal(col('ambassador_verification_public').get(ambId)?.status, 'REVOKED');
+    const verRes = await fetch(`${baseUrl}/api/ambassador/verify/${encodeURIComponent(ambId)}`);
+    const verBody: any = await verRes.json();
+    assert.equal(verBody.status, 'REVOKED');
+    assert.equal(verBody.verified, false);
+    assert.equal(verBody.appointmentStatus, 'Revoked');
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
 

@@ -1924,6 +1924,19 @@ service cloud.firestore {
       allow create, update, delete: if isAdmin() && isValidId(docId);
     }
 
+    match /ambassador_verification_public/{ambassadorId} {
+      // Public QR verification projection: exact-ID lookup only (NO collection listing, NO email/phone/referralCode/commission)
+      allow get: if isValidId(ambassadorId);
+      allow list: if false;
+      allow create, update, delete: if isAdmin() &&
+        isValidId(ambassadorId) &&
+        !('email' in incoming()) &&
+        !('phone' in incoming()) &&
+        !('referralCode' in incoming()) &&
+        !('rewardsEarned' in incoming()) &&
+        !('wallet' in incoming());
+    }
+
     // =========================================================================
     // Multi-Provider AI Evaluation Infrastructure (additive, zero secrets)
     // All AI provider secrets live strictly in server env / Secret Manager.

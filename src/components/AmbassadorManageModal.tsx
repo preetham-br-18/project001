@@ -1155,14 +1155,15 @@ export const AmbassadorManageModal: React.FC<AmbassadorManageModalProps> = ({
                       {verificationStatus && (
                         <span
                           className={`text-[10px] font-bold uppercase px-2.5 py-1 rounded-full ${
-                            verificationStatus === 'VALID'
+                            verificationStatus === 'VALID' || verificationStatus === 'VERIFIED'
                               ? 'bg-emerald-100 text-emerald-800'
                               : verificationStatus === 'REVOKED'
                               ? 'bg-red-100 text-red-800'
                               : 'bg-amber-100 text-amber-800'
                           }`}
                         >
-                          QR Status: {verificationStatus}
+                          Verify:{' '}
+                          {verificationStatus === 'VALID' ? 'VERIFIED' : verificationStatus}
                         </span>
                       )}
                       <a

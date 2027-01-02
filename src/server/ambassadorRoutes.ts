@@ -35,6 +35,7 @@ import {
   DEFAULT_AMBASSADOR_SETTINGS,
   RECOGNITION_TIER_META,
   buildPublicAmbassadorLeaderboard,
+  buildPublicVerificationProjection,
   checkReferralFraudGuard,
   computeAchievementLevel,
   computeAmbassadorAchievements,
@@ -92,6 +93,7 @@ export interface AmbassadorRoutesDeps {
       docId: string,
       opts?: { bearerToken?: string }
     ) => Promise<T | null>;
+    getPublicDocument?: <T>(collection: string, docId: string) => Promise<T | null>;
     saveDocument: (
       collection: string,
       docId: string,
@@ -167,6 +169,15 @@ function sanitizeDocId(raw?: string | null, prefix = 'amb'): string {
     .slice(0, 100);
   if (cleaned && /^[a-z0-9_-]{1,100}$/.test(cleaned)) return cleaned;
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function normalizePublicVerificationDocId(raw?: string | null): string {
+  return String(raw || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
 }
 
 function extractBearerToken(req: express.Request): string | undefined {
@@ -485,10 +496,11 @@ export function registerAmbassadorRoutes(
     }
     const res = await deps.firestoreAdapter.listDocuments<T>(col, { bearerToken });
     if (!res.ok) {
+      const colError = `[${col}] ${res.error || `Failed listing ${col}`}`;
       storageState.lastSyncOk = false;
-      storageState.lastSyncError = res.error || `Failed listing ${col}`;
-      console.warn(`[Ambassador][Firestore] List failed for ${col}: ${storageState.lastSyncError}`);
-      return { ok: false, status: res.status, error: res.error };
+      storageState.lastSyncError = colError;
+      console.warn(`[Ambassador][Firestore] List failed for ${col}: ${res.error || res.status}`);
+      return { ok: false, status: res.status, error: colError };
     }
     mergeRemoteDocs(store, res.docs, filename);
     return { ok: true };
@@ -602,8 +614,14 @@ export function registerAmbassadorRoutes(
     storageState.firestoreConfigured = deps.firestoreAdapter.isConfigured();
     storageState.lastSyncAt = new Date().toISOString();
     if (firstFailure) {
+      const failedSummary = results
+        .filter((r) => !r.ok && r.error)
+        .slice(0, 3)
+        .map((r) => r.error)
+        .join(' | ');
       storageState.lastSyncOk = false;
-      storageState.lastSyncError = firstFailure.error || 'One or more collections failed to sync.';
+      storageState.lastSyncError =
+        failedSummary || firstFailure.error || 'One or more collections failed to sync.';
     } else {
       storageState.lastSyncOk = true;
       storageState.lastSyncError = null;
@@ -991,22 +1009,59 @@ export function registerAmbassadorRoutes(
     );
   };
 
+  // In-process async mutex ensuring concurrent approvals never assign duplicate Ambassador IDs
+  let approvalMutex: Promise<void> = Promise.resolve();
+  const withApprovalLock = async <T>(fn: () => Promise<T>): Promise<T> => {
+    const prev = approvalMutex;
+    let release!: () => void;
+    approvalMutex = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  };
+
   const generateNextAmbassadorId = (): string => {
     const year = new Date().getFullYear();
     const pattern = new RegExp(`^VA-${year}-(\\d+)$`, 'i');
     let maxSeq = 0;
+    const existingIds = new Set<string>();
+
     for (const amb of ambassadorsStore.values()) {
-      const m = String(amb.ambassadorId || '').trim().match(pattern);
+      const idStr = String(amb.ambassadorId || '').trim().toUpperCase();
+      if (idStr) existingIds.add(idStr);
+      const m = idStr.match(pattern);
       if (m) {
         const n = Number(m[1]);
         if (Number.isFinite(n) && n > maxSeq) maxSeq = n;
       }
     }
-    let nextSeq = Math.max(maxSeq + 1, ambassadorsStore.size + 1);
+    // Also inspect approved applications & existing documents so sequence never moves backwards
+    for (const app of applicationsStore.values()) {
+      const idStr = String(app.assignedAmbassadorId || '').trim().toUpperCase();
+      if (idStr) existingIds.add(idStr);
+      const m = idStr.match(pattern);
+      if (m) {
+        const n = Number(m[1]);
+        if (Number.isFinite(n) && n > maxSeq) maxSeq = n;
+      }
+    }
+    for (const doc of documentsStore.values()) {
+      const idStr = String(doc.ambassadorId || '').trim().toUpperCase();
+      if (idStr) existingIds.add(idStr);
+      const m = idStr.match(pattern);
+      if (m) {
+        const n = Number(m[1]);
+        if (Number.isFinite(n) && n > maxSeq) maxSeq = n;
+      }
+    }
+
+    let nextSeq = Math.max(maxSeq + 1, 1);
     let candidate = generateAmbassadorId(nextSeq, year);
-    const existingIds = new Set(
-      Array.from(ambassadorsStore.values()).map((a) => String(a.ambassadorId || '').toUpperCase())
-    );
     while (existingIds.has(candidate.toUpperCase())) {
       nextSeq += 1;
       candidate = generateAmbassadorId(nextSeq, year);
@@ -1089,6 +1144,34 @@ export function registerAmbassadorRoutes(
         await mirrorDelete('ambassador_leaderboard_public', legacyLbDocId, bearerToken);
       }
     }
+  };
+
+  /**
+   * Synchronizes the sanitized zero-PII public verification projection stored in
+   * /ambassador_verification_public/{ambassadorId}. Allows QR scans & public verification
+   * to work independently of login state and without opening private collections.
+   */
+  const syncPublicVerificationRecord = async (
+    amb: AmbassadorRecord,
+    bearerToken?: string,
+    previousAmbassadorId?: string
+  ): Promise<FirestoreOpResult> => {
+    const cleanId = normalizePublicVerificationDocId(amb.ambassadorId);
+    if (!cleanId) return { ok: false, error: 'Missing ambassadorId for public verification sync.' };
+    if (previousAmbassadorId) {
+      const prevClean = normalizePublicVerificationDocId(previousAmbassadorId);
+      if (prevClean && prevClean !== cleanId) {
+        await mirrorDelete('ambassador_verification_public', prevClean, bearerToken);
+      }
+    }
+    const { idCard, appointmentLetter } = getDocumentsForAmbassador(amb.id);
+    const projection = buildPublicVerificationProjection({
+      ambassador: amb,
+      idCard,
+      appointmentLetter,
+      settings,
+    });
+    return mirror('ambassador_verification_public', cleanId, projection, bearerToken);
   };
 
   const releaseMaturedCommissions = async (ambassadorDocId?: string, bearerToken?: string) => {
@@ -1488,6 +1571,9 @@ export function registerAmbassadorRoutes(
       await Promise.all(writes);
     }
 
+    // Keep public QR verification projection updated whenever documents change
+    await syncPublicVerificationRecord(ambassador, bearerToken);
+
     if (createdTypes.length > 0 && notifyOnInitial && action === 'generate') {
       notifyAmbassador({
         userId: ambassador.userId,
@@ -1824,9 +1910,74 @@ export function registerAmbassadorRoutes(
     }
 
     const ambassador = Array.from(ambassadorsStore.values()).find(
-      (a) => a.ambassadorId.toUpperCase() === rawId
+      (a) => String(a.ambassadorId || '').trim().toUpperCase() === rawId
     );
     if (!ambassador) {
+      // Fallback: read sanitized public verification projection directly from Firestore
+      // so QR scans work even when FIREBASE_SERVICE_ACCOUNT_JSON is unset in serverless/dev containers.
+      const docKey = normalizePublicVerificationDocId(rawId);
+      const publicProj =
+        typeof deps.firestoreAdapter.getPublicDocument === 'function'
+          ? await deps.firestoreAdapter.getPublicDocument<Record<string, any>>(
+              'ambassador_verification_public',
+              docKey
+            )
+          : null;
+
+      if (publicProj && publicProj.ambassadorId) {
+        const projStatus = String(publicProj.status || 'VALID').toUpperCase() as AmbassadorPublicVerificationPayload['status'];
+        const isVerified = projStatus === 'VALID' || projStatus === 'VERIFIED';
+        const payload: AmbassadorPublicVerificationPayload = {
+          status: projStatus,
+          verified: isVerified,
+          ambassadorId: String(publicProj.ambassadorId).toUpperCase(),
+          name: String(publicProj.name || ''),
+          college: String(publicProj.college || ''),
+          programName: String(
+            publicProj.programName ||
+              settings.programName ||
+              DEFAULT_AMBASSADOR_SETTINGS.programName ||
+              'VirIntern Student Ambassador Program 2027'
+          ),
+          programDuration: String(publicProj.programDuration || `${settings.durationMonths || 3} Months`),
+          appointmentStatus: String(
+            publicProj.appointmentStatus ||
+              (isVerified
+                ? 'Approved & Active'
+                : projStatus === 'REVOKED'
+                ? 'Revoked'
+                : projStatus === 'SUSPENDED'
+                ? 'Suspended'
+                : 'Completed / Expired')
+          ),
+          issuedAt: publicProj.issuedAt ? String(publicProj.issuedAt) : undefined,
+          designation: String(publicProj.designation || 'Student Ambassador'),
+          cohortName: String(
+            publicProj.cohortName ||
+              settings.cohortName ||
+              DEFAULT_AMBASSADOR_SETTINGS.cohortName
+          ),
+          validFrom: publicProj.validFrom ? String(publicProj.validFrom) : undefined,
+          validUntil: publicProj.validUntil ? String(publicProj.validUntil) : undefined,
+          idCardSerial: publicProj.idCardSerial ? String(publicProj.idCardSerial) : undefined,
+          idCardStatus: publicProj.idCardStatus,
+          revokedReason:
+            projStatus === 'REVOKED'
+              ? String(publicProj.revokedReason || 'Appointment revoked by VirIntern.')
+              : undefined,
+          verifiedAt,
+          disclaimer,
+          message: isVerified
+            ? 'Verified active VirIntern Student Ambassador.'
+            : projStatus === 'REVOKED'
+            ? 'This Ambassador appointment / ID card has been revoked by VirIntern.'
+            : projStatus === 'SUSPENDED'
+            ? 'This Ambassador account is currently suspended.'
+            : 'This Ambassador program validity period has expired.',
+        };
+        return res.json(payload);
+      }
+
       const payload: AmbassadorPublicVerificationPayload = {
         status: 'NOT_FOUND',
         verified: false,
@@ -1838,45 +1989,42 @@ export function registerAmbassadorRoutes(
       return res.status(404).json(payload);
     }
 
-    const { idCard } = getDocumentsForAmbassador(ambassador.id);
-    const status = computeIdVerificationStatus(ambassador, idCard);
+    const { idCard, appointmentLetter } = getDocumentsForAmbassador(ambassador.id);
+    const proj = buildPublicVerificationProjection({
+      ambassador,
+      idCard,
+      appointmentLetter,
+      settings,
+      nowIso: verifiedAt,
+    });
+    const isVerified = proj.status === 'VALID' || proj.status === 'VERIFIED';
 
     const payload: AmbassadorPublicVerificationPayload = {
-      status,
-      verified: status === 'VALID',
-      ambassadorId: ambassador.ambassadorId,
-      name: ambassador.name,
-      college: ambassador.college,
-      designation: idCard?.designation || ambassador.designation || 'Campus Ambassador',
-      cohortName:
-        idCard?.cohortName ||
-        ambassador.cohortName ||
-        settings.cohortName ||
-        DEFAULT_AMBASSADOR_SETTINGS.cohortName,
-      validFrom:
-        idCard?.validFrom ||
-        ambassador.programStartDate ||
-        settings.cohortStartDate ||
-        DEFAULT_AMBASSADOR_SETTINGS.cohortStartDate,
-      validUntil:
-        idCard?.validUntil ||
-        ambassador.programEndDate ||
-        settings.cohortEndDate ||
-        DEFAULT_AMBASSADOR_SETTINGS.cohortEndDate,
-      idCardSerial: idCard?.serialNumber,
-      idCardStatus: idCard?.status,
-      revokedReason:
-        status === 'REVOKED' ? idCard?.revokedReason || 'ID card revoked by VirIntern.' : undefined,
+      status: proj.status,
+      verified: isVerified,
+      ambassadorId: proj.ambassadorId,
+      name: proj.name,
+      college: proj.college,
+      programName: proj.programName,
+      programDuration: proj.programDuration,
+      appointmentStatus: proj.appointmentStatus,
+      issuedAt: proj.issuedAt,
+      designation: proj.designation,
+      cohortName: proj.cohortName,
+      validFrom: proj.validFrom,
+      validUntil: proj.validUntil,
+      idCardSerial: proj.idCardSerial,
+      idCardStatus: proj.idCardStatus,
+      revokedReason: proj.revokedReason,
       verifiedAt,
       disclaimer,
-      message:
-        status === 'VALID'
-          ? 'Verified active VirIntern Student Ambassador.'
-          : status === 'REVOKED'
-          ? 'This Ambassador ID Card has been revoked by VirIntern.'
-          : status === 'SUSPENDED'
-          ? 'This Ambassador account is currently suspended.'
-          : 'This Ambassador program validity period has expired.',
+      message: isVerified
+        ? 'Verified active VirIntern Student Ambassador.'
+        : proj.status === 'REVOKED'
+        ? 'This Ambassador appointment / ID card has been revoked by VirIntern.'
+        : proj.status === 'SUSPENDED'
+        ? 'This Ambassador account is currently suspended.'
+        : 'This Ambassador program validity period has expired.',
     };
 
     return res.json(payload);
@@ -2557,6 +2705,15 @@ export function registerAmbassadorRoutes(
     const storageStatus = await syncAllFromFirestore(adminCtx.bearerToken);
     await releaseMaturedCommissions(undefined, adminCtx.bearerToken);
 
+    // Backfill sanitized public verification projections for approved ambassadors (idempotent, best-effort)
+    if (canAttemptFirestore(adminCtx.bearerToken)) {
+      await Promise.all(
+        Array.from(ambassadorsStore.values()).map((a) =>
+          syncPublicVerificationRecord(a, adminCtx.bearerToken).catch(() => ({ ok: false }))
+        )
+      );
+    }
+
     const applications = Array.from(applicationsStore.values()).sort(
       (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)
     );
@@ -2821,7 +2978,8 @@ export function registerAmbassadorRoutes(
       });
     }
 
-    // APPROVE — strictly idempotent to prevent duplicate ambassador profiles
+    // APPROVE — strictly serialized via in-process mutex & idempotent to prevent duplicate IDs/profiles
+    return withApprovalLock(async () => {
     const existingAmb = findExistingAmbassadorForApplication(application);
     if (existingAmb) {
       const linkedToDifferentApp =
@@ -2853,6 +3011,7 @@ export function registerAmbassadorRoutes(
         bearerToken,
         notifyOnInitial: true,
       });
+      await syncPublicVerificationRecord(existingAmb, bearerToken);
       const freshAmb = (await recomputeAmbassadorStats(existingAmb.id, bearerToken)) || existingAmb;
       return res.json({
         success: true,
@@ -3007,6 +3166,7 @@ export function registerAmbassadorRoutes(
       appointmentLetter: docBundle.appointmentLetter,
       documents: docBundle.documents,
     });
+    }); // end withApprovalLock
   });
 
   const handleUpdateAmbassador = async (req: express.Request, res: express.Response) => {
@@ -3153,6 +3313,11 @@ export function registerAmbassadorRoutes(
     deps.saveJsonFile('ambassadors.json', Object.fromEntries(ambassadorsStore));
     const writeRes = await mirror('ambassadors', amb.id, updated, bearerToken);
     await syncLeaderboardEntry(updated, bearerToken);
+    await syncPublicVerificationRecord(
+      updated,
+      bearerToken,
+      nextAmbId !== amb.ambassadorId ? amb.ambassadorId : undefined
+    );
 
     const changeNotes: string[] = [];
     if (nextStatus !== amb.status) changeNotes.push(`status: ${amb.status} → ${nextStatus}`);
@@ -4216,6 +4381,7 @@ export function registerAmbassadorRoutes(
 
     deps.saveJsonFile('ambassador_documents.json', Object.fromEntries(documentsStore));
     await Promise.all(writes);
+    await syncPublicVerificationRecord(amb, bearerToken);
 
     const bundle = getDocumentsForAmbassador(amb.id);
     notifyAmbassador({
@@ -4234,6 +4400,104 @@ export function registerAmbassadorRoutes(
       appointmentLetter: bundle.appointmentLetter,
       documents: bundle.documents,
       verificationStatus: computeIdVerificationStatus(amb, bundle.idCard),
+    });
+  });
+
+  // Admin: One-step revoke ambassador appointment (suspends profile, revokes active documents & flips public QR to REVOKED)
+  app.post('/api/ambassador/admin/ambassadors/:id/revoke', async (req, res) => {
+    const adminCtx = await requireAdmin(req, res);
+    if (!adminCtx) return;
+    const { user: admin, bearerToken } = adminCtx;
+
+    await Promise.all([
+      syncCollectionFromFirestore('ambassadors', ambassadorsStore, 'ambassadors.json', bearerToken),
+      syncCollectionFromFirestore(
+        'ambassador_documents',
+        documentsStore,
+        'ambassador_documents.json',
+        bearerToken
+      ),
+    ]);
+
+    const requestedId = String(req.params.id || '').trim();
+    const resolved = resolveAmbassadorByAnyId(requestedId);
+    if (!resolved) {
+      return res.status(404).json({ error: `Ambassador not found for "${requestedId}".` });
+    }
+    const amb = resolved.ambassador;
+    const cleanReason =
+      String(req.body?.reason || '').trim().slice(0, 300) ||
+      'Appointment revoked by VirIntern administrator.';
+    const now = new Date().toISOString();
+
+    const updatedAmb: AmbassadorRecord = {
+      ...amb,
+      status: 'suspended',
+      statusAuditReason: cleanReason,
+      updatedAt: now,
+    };
+    ambassadorsStore.set(amb.id, updatedAmb);
+    deps.saveJsonFile('ambassadors.json', Object.fromEntries(ambassadorsStore));
+
+    const writes: Array<Promise<FirestoreOpResult>> = [
+      mirror('ambassadors', amb.id, updatedAmb, bearerToken),
+    ];
+
+    const activeDocs = Array.from(documentsStore.values()).filter(
+      (d) => d.ambassadorDocId === amb.id && d.status === 'active'
+    );
+    for (const doc of activeDocs) {
+      const revoked: AmbassadorDocumentRecord = {
+        ...doc,
+        status: 'revoked',
+        revokedAt: now,
+        revokedBy: admin.email || admin.uid,
+        revokedReason: cleanReason,
+        updatedAt: now,
+      };
+      documentsStore.set(doc.id, revoked);
+      writes.push(mirror('ambassador_documents', doc.id, revoked, bearerToken));
+    }
+
+    if (activeDocs.length > 0) {
+      deps.saveJsonFile('ambassador_documents.json', Object.fromEntries(documentsStore));
+    }
+    await Promise.all(writes);
+    await syncLeaderboardEntry(updatedAmb, bearerToken);
+    const pubSync = await syncPublicVerificationRecord(updatedAmb, bearerToken);
+
+    await appendAuditLog({
+      action: 'document_revoked',
+      actor: admin,
+      targetType: 'ambassador',
+      targetId: amb.ambassadorId,
+      ambassadorDocId: amb.id,
+      ambassadorId: amb.ambassadorId,
+      summary: `Revoked Student Ambassador appointment for ${amb.name} (${amb.ambassadorId}) and invalidated ${activeDocs.length} active document(s).`,
+      reason: cleanReason,
+      bearerToken,
+    });
+
+    notifyAmbassador({
+      userId: amb.userId,
+      eventKey: `amb_appt_revoked_${amb.id}_${Date.now().toString(36)}`,
+      title: 'Student Ambassador Appointment Revoked',
+      message: `Your VirIntern Student Ambassador appointment (${amb.ambassadorId}) has been revoked. Reason: ${cleanReason}.`,
+      type: 'status',
+      link: '/ambassador',
+    });
+
+    const bundle = getDocumentsForAmbassador(amb.id);
+    return res.json({
+      success: true,
+      firestoreSynced: pubSync.ok,
+      storageWarning: pubSync.ok ? undefined : pubSync.error,
+      ambassador: updatedAmb,
+      revokedDocumentsCount: activeDocs.length,
+      idCard: bundle.idCard,
+      appointmentLetter: bundle.appointmentLetter,
+      documents: bundle.documents,
+      verificationStatus: computeIdVerificationStatus(updatedAmb, bundle.idCard),
     });
   });
 
