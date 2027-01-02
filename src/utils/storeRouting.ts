@@ -11,6 +11,7 @@ export type OfficialAppTab =
   | 'verify'
   | 'opportunities'
   | 'ambassador'
+  | 'verify-ambassador'
   | 'admin'
   | 'company'
   | 'profile'
@@ -26,6 +27,7 @@ export interface ParsedOfficialRoute {
   productSlug: string | null;
   hasPaymentReturn: boolean;
   verifyCredentialId: string | null;
+  verifyAmbassadorId?: string | null;
 }
 
 const PROTECTED_APP_TABS: ReadonlySet<OfficialAppTab> = new Set([
@@ -61,6 +63,7 @@ const VALID_QUERY_TABS: OfficialAppTab[] = [
   'verify',
   'opportunities',
   'ambassador',
+  'verify-ambassador',
   'admin',
   'company',
   'profile',
@@ -269,6 +272,26 @@ export function parseOfficialRoute(
       productSlug: null,
       hasPaymentReturn,
       verifyCredentialId,
+    };
+  }
+
+  const verifyAmbassadorMatch = pathname.match(/^\/verify-ambassador(?:\/([^/?#]+))?$/i);
+  if (verifyAmbassadorMatch) {
+    let decodedId: string | null = verifyAmbassadorMatch[1] || null;
+    if (decodedId) {
+      try {
+        decodedId = decodeURIComponent(decodedId).trim().toUpperCase();
+      } catch {
+        decodedId = decodedId.trim().toUpperCase();
+      }
+    }
+    return {
+      tab: 'verify-ambassador',
+      storeSection: 'catalog',
+      productSlug: null,
+      hasPaymentReturn,
+      verifyCredentialId,
+      verifyAmbassadorId: decodedId,
     };
   }
 

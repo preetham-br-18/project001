@@ -6,8 +6,12 @@ import {
   CheckCircle2,
   ClipboardCheck,
   ExternalLink,
+  FileText,
   History,
+  IdCard,
+  RefreshCw,
   Save,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
   UserCheck,
@@ -24,11 +28,13 @@ import type {
   AmbassadorCommissionRecord,
   AmbassadorCompletionStatus,
   AmbassadorDesignation,
+  AmbassadorDocumentRecord,
   AmbassadorLedgerEntry,
   AmbassadorPointEntry,
   AmbassadorRecord,
   AmbassadorReferralRecord,
   AmbassadorRewardAward,
+  AmbassadorVerificationStatus,
   AmbassadorWalletSummary,
   AmbassadorWithdrawalRecord,
 } from '../types';
@@ -37,9 +43,12 @@ import {
   ACTIVITY_TYPE_META,
   CERTIFICATE_TYPE_META,
   RECOGNITION_TIER_META,
+  formatDocumentDisplayDate,
 } from '../utils/ambassadorUtils';
 import { getSafeExternalHref } from '../utils/urlValidation';
 import { AmbassadorCertificateModal } from './AmbassadorCertificateModal';
+import { AmbassadorIdCardModal } from './AmbassadorIdCardModal';
+import { AmbassadorAppointmentLetterModal } from './AmbassadorAppointmentLetterModal';
 
 type ManageModalTab = 'profile' | 'points' | 'referrals' | 'commissions' | 'wallet' | 'certificates';
 
@@ -70,9 +79,18 @@ export const AmbassadorManageModal: React.FC<AmbassadorManageModalProps> = ({
   const [activities, setActivities] = useState<AmbassadorActivityRecord[]>([]);
   const [pointsHistory, setPointsHistory] = useState<AmbassadorPointEntry[]>([]);
   const [certificates, setCertificates] = useState<AmbassadorCertificate[]>([]);
+  const [documents, setDocuments] = useState<AmbassadorDocumentRecord[]>([]);
+  const [idCard, setIdCard] = useState<AmbassadorDocumentRecord | null>(null);
+  const [appointmentLetter, setAppointmentLetter] = useState<AmbassadorDocumentRecord | null>(null);
+  const [verificationStatus, setVerificationStatus] =
+    useState<AmbassadorVerificationStatus | null>(null);
   const [auditLogs, setAuditLogs] = useState<AmbassadorAuditLogEntry[]>([]);
   const [wallet, setWallet] = useState<AmbassadorWalletSummary | null>(initialAmb.wallet || null);
   const [previewCert, setPreviewCert] = useState<AmbassadorCertificate | null>(null);
+  const [previewIdCard, setPreviewIdCard] = useState<AmbassadorDocumentRecord | null>(null);
+  const [previewLetter, setPreviewLetter] = useState<AmbassadorDocumentRecord | null>(null);
+  const [docReason, setDocReason] = useState('');
+  const [docTypeTarget, setDocTypeTarget] = useState<'both' | 'id_card' | 'appointment_letter'>('both');
 
   // Editable profile fields
   const [name, setName] = useState(initialAmb.name || '');
@@ -136,6 +154,10 @@ export const AmbassadorManageModal: React.FC<AmbassadorManageModalProps> = ({
       setActivities(detail.activities || []);
       setPointsHistory(detail.pointsHistory || []);
       setCertificates(detail.certificates || (detail.certificate ? [detail.certificate] : []));
+      setDocuments(detail.documents || []);
+      setIdCard(detail.idCard || null);
+      setAppointmentLetter(detail.appointmentLetter || null);
+      setVerificationStatus(detail.verificationStatus || null);
       setAuditLogs(detail.auditLogs || []);
       setWallet(detail.wallet || detail.ambassador.wallet || null);
       syncForm(detail.ambassador);
@@ -1116,6 +1138,270 @@ export const AmbassadorManageModal: React.FC<AmbassadorManageModalProps> = ({
               </div>
             ) : (
               <div className="space-y-5 text-xs">
+                {/* Official Digital ID Card & Appointment Letter Controls */}
+                <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <p className="font-bold text-slate-900 flex items-center gap-1.5 text-sm">
+                        <IdCard className="w-4 h-4 text-[#0A66C2]" />
+                        Official Digital ID Card &amp; Appointment Letter
+                      </p>
+                      <p className="text-[11px] text-slate-500 mt-0.5">
+                        Preview, regenerate, reissue corrected documents, or revoke with a mandatory
+                        audit reason.
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {verificationStatus && (
+                        <span
+                          className={`text-[10px] font-bold uppercase px-2.5 py-1 rounded-full ${
+                            verificationStatus === 'VALID'
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : verificationStatus === 'REVOKED'
+                              ? 'bg-red-100 text-red-800'
+                              : 'bg-amber-100 text-amber-800'
+                          }`}
+                        >
+                          QR Status: {verificationStatus}
+                        </span>
+                      )}
+                      <a
+                        href={`/verify-ambassador/${encodeURIComponent(ambassador.ambassadorId)}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0A66C2] hover:underline"
+                      >
+                        Verify Link
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    </div>
+                  </div>
+
+                  {/* Active Document Tiles */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="font-bold text-slate-900">Digital ID Card (CR80)</p>
+                        {idCard ? (
+                          <p className="font-mono text-[11px] text-slate-600 truncate">
+                            {idCard.serialNumber} · v{idCard.version} · {idCard.status.toUpperCase()}
+                          </p>
+                        ) : (
+                          <p className="text-[11px] text-slate-500">Not generated yet</p>
+                        )}
+                      </div>
+                      {idCard && (
+                        <button
+                          type="button"
+                          onClick={() => setPreviewIdCard(idCard)}
+                          className="px-2.5 py-1.5 rounded-lg bg-[#0B1F3A] text-white font-semibold cursor-pointer shrink-0"
+                        >
+                          Preview
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="font-bold text-slate-900">Appointment Letter (A4)</p>
+                        {appointmentLetter ? (
+                          <p className="font-mono text-[11px] text-slate-600 truncate">
+                            {appointmentLetter.serialNumber} · v{appointmentLetter.version} ·{' '}
+                            {appointmentLetter.status.toUpperCase()}
+                          </p>
+                        ) : (
+                          <p className="text-[11px] text-slate-500">Not generated yet</p>
+                        )}
+                      </div>
+                      {appointmentLetter && (
+                        <button
+                          type="button"
+                          onClick={() => setPreviewLetter(appointmentLetter)}
+                          className="px-2.5 py-1.5 rounded-lg bg-[#0A66C2] text-white font-semibold cursor-pointer shrink-0"
+                        >
+                          Preview
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Regenerate / Reissue / Revoke Controls */}
+                  <div className="rounded-lg bg-slate-50 border border-slate-200 p-3 space-y-2.5">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <select
+                        value={docTypeTarget}
+                        onChange={(e) =>
+                          setDocTypeTarget(e.target.value as 'both' | 'id_card' | 'appointment_letter')
+                        }
+                        className="rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs font-semibold"
+                      >
+                        <option value="both">Both ID Card &amp; Letter</option>
+                        <option value="id_card">Digital ID Card Only</option>
+                        <option value="appointment_letter">Appointment Letter Only</option>
+                      </select>
+                      <input
+                        type="text"
+                        value={docReason}
+                        onChange={(e) => setDocReason(e.target.value)}
+                        placeholder="Reason (required for revocation)"
+                        className="sm:col-span-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs"
+                      />
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={async () => {
+                          setSaving(true);
+                          setError(null);
+                          setNotice(null);
+                          try {
+                            const res = await ambassadorService.regenerateAmbassadorDocuments(
+                              ambassador.id,
+                              {
+                                type: docTypeTarget,
+                                action: 'regenerate',
+                                reason: docReason.trim() || undefined,
+                              }
+                            );
+                            setIdCard(res.idCard);
+                            setAppointmentLetter(res.appointmentLetter);
+                            setDocuments(res.documents);
+                            setVerificationStatus(res.verificationStatus);
+                            setDocReason('');
+                            setNotice('Official document(s) regenerated successfully.');
+                            await onUpdated('Document(s) regenerated.');
+                          } catch (err: any) {
+                            setError(err?.message || 'Failed to regenerate documents.');
+                          } finally {
+                            setSaving(false);
+                          }
+                        }}
+                        className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-100 font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        Regenerate
+                      </button>
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={async () => {
+                          setSaving(true);
+                          setError(null);
+                          setNotice(null);
+                          try {
+                            const res = await ambassadorService.regenerateAmbassadorDocuments(
+                              ambassador.id,
+                              {
+                                type: docTypeTarget,
+                                action: 'reissue',
+                                reason: docReason.trim() || 'Reissued with updated details',
+                              }
+                            );
+                            setIdCard(res.idCard);
+                            setAppointmentLetter(res.appointmentLetter);
+                            setDocuments(res.documents);
+                            setVerificationStatus(res.verificationStatus);
+                            setDocReason('');
+                            setNotice('Corrected document(s) reissued successfully.');
+                            await onUpdated('Document(s) reissued.');
+                          } catch (err: any) {
+                            setError(err?.message || 'Failed to reissue documents.');
+                          } finally {
+                            setSaving(false);
+                          }
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-[#0A66C2] text-white hover:bg-[#084c92] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <FileText className="w-3.5 h-3.5" />
+                        Reissue Corrected
+                      </button>
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={async () => {
+                          if (docReason.trim().length < 4) {
+                            setError('Please enter a revocation reason (minimum 4 characters).');
+                            return;
+                          }
+                          setSaving(true);
+                          setError(null);
+                          setNotice(null);
+                          try {
+                            const res = await ambassadorService.revokeAmbassadorDocuments(
+                              ambassador.id,
+                              {
+                                type: docTypeTarget,
+                                reason: docReason.trim(),
+                              }
+                            );
+                            setIdCard(res.idCard);
+                            setAppointmentLetter(res.appointmentLetter);
+                            setDocuments(res.documents);
+                            setVerificationStatus(res.verificationStatus);
+                            setDocReason('');
+                            setNotice(`Revoked ${res.revokedCount} active document(s).`);
+                            await onUpdated('Document(s) revoked.');
+                          } catch (err: any) {
+                            setError(err?.message || 'Failed to revoke documents.');
+                          } finally {
+                            setSaving(false);
+                          }
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <ShieldAlert className="w-3.5 h-3.5" />
+                        Revoke
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Generation History */}
+                  {documents.length > 0 && (
+                    <div className="space-y-1.5">
+                      <p className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
+                        Document History ({documents.length})
+                      </p>
+                      <div className="max-h-40 overflow-y-auto divide-y divide-slate-100 rounded-lg border border-slate-200">
+                        {documents.map((d) => (
+                          <div
+                            key={d.id}
+                            className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px] bg-white"
+                          >
+                            <div className="min-w-0">
+                              <span className="font-semibold text-slate-900">
+                                {d.type === 'id_card' ? 'ID Card' : 'Appointment Letter'} v{d.version}
+                              </span>{' '}
+                              <span className="font-mono text-slate-500">{d.serialNumber}</span>
+                              <span className="text-slate-400">
+                                {' '}
+                                · {formatDocumentDisplayDate(d.issuedAt)}
+                              </span>
+                              {d.revokedReason && (
+                                <span className="text-rose-600"> · Revoked: {d.revokedReason}</span>
+                              )}
+                              {d.reissueReason && !d.revokedReason && (
+                                <span className="text-slate-500"> · {d.reissueReason}</span>
+                              )}
+                            </div>
+                            <span
+                              className={`font-bold uppercase text-[10px] ${
+                                d.status === 'active'
+                                  ? 'text-emerald-700'
+                                  : d.status === 'revoked'
+                                  ? 'text-rose-700'
+                                  : 'text-slate-500'
+                              }`}
+                            >
+                              {d.status}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
                 {/* Issue Multi-Type Certificate */}
                 <div className="rounded-xl bg-[#F0F7FF] border border-sky-200 p-4 space-y-2.5">
                   <p className="font-bold text-slate-900 flex items-center gap-1.5">
@@ -1247,6 +1533,21 @@ export const AmbassadorManageModal: React.FC<AmbassadorManageModalProps> = ({
         <AmbassadorCertificateModal
           certificate={previewCert}
           onClose={() => setPreviewCert(null)}
+        />
+      )}
+
+      {previewIdCard && (
+        <AmbassadorIdCardModal
+          doc={previewIdCard}
+          photoUrlOverride={ambassador.photoUrl}
+          onClose={() => setPreviewIdCard(null)}
+        />
+      )}
+
+      {previewLetter && (
+        <AmbassadorAppointmentLetterModal
+          doc={previewLetter}
+          onClose={() => setPreviewLetter(null)}
         />
       )}
     </>

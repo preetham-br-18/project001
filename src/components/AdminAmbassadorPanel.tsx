@@ -938,6 +938,36 @@ export const AdminAmbassadorPanel: React.FC = () => {
                     className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
                   />
                 </label>
+                <label className="block space-y-1">
+                  <span className="text-xs font-semibold text-slate-700">Appointment Letter Signatory Name</span>
+                  <input
+                    type="text"
+                    value={draftSettings.authorizedSignatoryName || ''}
+                    onChange={(e) => setDraftSettings((s) => ({ ...s, authorizedSignatoryName: e.target.value }))}
+                    placeholder="Preetham B R"
+                    className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span className="text-xs font-semibold text-slate-700">Signatory Title</span>
+                  <input
+                    type="text"
+                    value={draftSettings.authorizedSignatoryTitle || ''}
+                    onChange={(e) => setDraftSettings((s) => ({ ...s, authorizedSignatoryTitle: e.target.value }))}
+                    placeholder="CEO & Founder, VirIntern"
+                    className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span className="text-xs font-semibold text-slate-700">Optional Signature Note</span>
+                  <input
+                    type="text"
+                    value={draftSettings.authorizedSignatoryNote || ''}
+                    onChange={(e) => setDraftSettings((s) => ({ ...s, authorizedSignatoryNote: e.target.value }))}
+                    placeholder="Leave blank for clean signature line"
+                    className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
+                  />
+                </label>
               </div>
             </div>
 

@@ -12,16 +12,19 @@ import type {
   AmbassadorCompletionStatus,
   AmbassadorDashboardPayload,
   AmbassadorDesignation,
+  AmbassadorDocumentRecord,
   AmbassadorLeaderboardEntry,
   AmbassadorLedgerEntry,
   AmbassadorMonthlySaleRow,
   AmbassadorPayoutMethod,
   AmbassadorPointEntry,
   AmbassadorProgramSettings,
+  AmbassadorPublicVerificationPayload,
   AmbassadorRecord,
   AmbassadorReferralRecord,
   AmbassadorRewardAward,
   AmbassadorRewardType,
+  AmbassadorVerificationStatus,
   AmbassadorWalletSummary,
   AmbassadorWithdrawalRecord,
 } from '../types';
@@ -199,12 +202,44 @@ export const ambassadorService = {
     return res.json().catch(() => ({ valid: false, error: 'Unable to verify certificate.' }));
   },
 
+  async verifyAmbassadorId(ambassadorId: string): Promise<AmbassadorPublicVerificationPayload> {
+    const res = await fetch(
+      `/api/ambassador/verify/${encodeURIComponent(String(ambassadorId || '').trim().toUpperCase())}`,
+      { cache: 'no-store' }
+    );
+    const data = await res.json().catch(() => null);
+    if (data && typeof data.status === 'string') {
+      return data as AmbassadorPublicVerificationPayload;
+    }
+    return {
+      status: 'NOT_FOUND',
+      verified: false,
+      ambassadorId: String(ambassadorId || '').trim().toUpperCase(),
+      verifiedAt: new Date().toISOString(),
+      disclaimer:
+        'Official digital identification issued exclusively for the VirIntern Student Ambassador Program. This is not a government-issued identity card.',
+      message: 'Unable to verify Ambassador ID at this time.',
+    };
+  },
+
+  async getDocumentById(docId: string): Promise<{ document: AmbassadorDocumentRecord }> {
+    const headers = await getHeaders(true);
+    const res = await fetch(`/api/ambassador/documents/${encodeURIComponent(docId)}`, {
+      headers,
+      cache: 'no-store',
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data?.error || 'Unable to load document.');
+    return data;
+  },
+
   // Admin methods
   async getAdminOverview(): Promise<{
     applications: AmbassadorApplication[];
     ambassadors: AmbassadorRecord[];
     referrals: AmbassadorReferralRecord[];
     certificates: AmbassadorCertificate[];
+    documents?: AmbassadorDocumentRecord[];
     commissions: AmbassadorCommissionRecord[];
     withdrawals: AmbassadorWithdrawalRecord[];
     ledger: AmbassadorLedgerEntry[];
@@ -243,6 +278,10 @@ export const ambassadorService = {
     activities: AmbassadorActivityRecord[];
     pointsHistory: AmbassadorPointEntry[];
     certificates: AmbassadorCertificate[];
+    documents?: AmbassadorDocumentRecord[];
+    idCard?: AmbassadorDocumentRecord | null;
+    appointmentLetter?: AmbassadorDocumentRecord | null;
+    verificationStatus?: AmbassadorVerificationStatus;
     auditLogs: AmbassadorAuditLogEntry[];
     certificate: AmbassadorCertificate | null;
     matchedBy?: string;
@@ -271,6 +310,9 @@ export const ambassadorService = {
     storageWarning?: string;
     application: AmbassadorApplication;
     ambassador?: AmbassadorRecord;
+    idCard?: AmbassadorDocumentRecord | null;
+    appointmentLetter?: AmbassadorDocumentRecord | null;
+    documents?: AmbassadorDocumentRecord[];
   }> {
     const headers = await getHeaders(true);
     const res = await fetch(
@@ -562,6 +604,63 @@ export const ambassadorService = {
     );
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data?.error || 'Failed to update certificate.');
+    return data;
+  },
+
+  async regenerateAmbassadorDocuments(
+    ambassadorDocId: string,
+    payload: {
+      type?: 'id_card' | 'appointment_letter' | 'both';
+      action?: 'regenerate' | 'reissue';
+      reason?: string;
+    }
+  ): Promise<{
+    success: boolean;
+    idCard: AmbassadorDocumentRecord | null;
+    appointmentLetter: AmbassadorDocumentRecord | null;
+    documents: AmbassadorDocumentRecord[];
+    verificationStatus: AmbassadorVerificationStatus;
+  }> {
+    const headers = await getHeaders(true);
+    const res = await fetch(
+      `/api/ambassador/admin/ambassadors/${encodeURIComponent(ambassadorDocId)}/documents/regenerate`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+      }
+    );
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data?.error || 'Failed to regenerate documents.');
+    return data;
+  },
+
+  async revokeAmbassadorDocuments(
+    ambassadorDocId: string,
+    payload: {
+      type?: 'id_card' | 'appointment_letter' | 'both';
+      documentId?: string;
+      reason: string;
+    }
+  ): Promise<{
+    success: boolean;
+    revokedCount: number;
+    idCard: AmbassadorDocumentRecord | null;
+    appointmentLetter: AmbassadorDocumentRecord | null;
+    documents: AmbassadorDocumentRecord[];
+    verificationStatus: AmbassadorVerificationStatus;
+  }> {
+    const headers = await getHeaders(true);
+    const res = await fetch(
+      `/api/ambassador/admin/ambassadors/${encodeURIComponent(ambassadorDocId)}/documents/revoke`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+      }
+    );
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data?.error || 'Failed to revoke documents.');
     return data;
   },
 

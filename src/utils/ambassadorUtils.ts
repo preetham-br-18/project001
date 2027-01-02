@@ -8,12 +8,14 @@ import type {
   AmbassadorCertificate,
   AmbassadorCertificateType,
   AmbassadorCommissionRecord,
+  AmbassadorDocumentRecord,
   AmbassadorLeaderboardEntry,
   AmbassadorPayoutMethod,
   AmbassadorProgramSettings,
   AmbassadorRecognitionTier,
   AmbassadorRecord,
   AmbassadorRewardAward,
+  AmbassadorVerificationStatus,
   AmbassadorWalletSummary,
   AmbassadorWithdrawalRecord,
 } from '../types.ts';
@@ -31,6 +33,9 @@ export const DEFAULT_AMBASSADOR_SETTINGS: AmbassadorProgramSettings = {
   programAnnouncement: '',
   incentiveEligibilityNote:
     'Monthly incentives and prizes are awarded strictly for verified performance competitions published and approved by VirIntern administrators.',
+  authorizedSignatoryName: 'Preetham B R',
+  authorizedSignatoryTitle: 'CEO & Founder, VirIntern',
+  authorizedSignatoryNote: '',
   programOpen: true,
   leaderboardPublic: true,
   minVerifiedBronze: 5,
@@ -904,6 +909,57 @@ export function generateCertificateVerificationUrl(
 ): string {
   const safeOrigin = String(origin || 'https://virintern.in').replace(/\/+$/, '');
   return `${safeOrigin}/ambassador?verifyCert=${encodeURIComponent(String(certificateId || '').trim().toUpperCase())}`;
+}
+
+export function generateAmbassadorIdVerifyUrl(
+  ambassadorId: string,
+  origin = 'https://virintern.in'
+): string {
+  const safeOrigin = String(origin || 'https://virintern.in').replace(/\/+$/, '');
+  const cleanId = String(ambassadorId || '').trim().toUpperCase();
+  return `${safeOrigin}/verify-ambassador/${encodeURIComponent(cleanId)}`;
+}
+
+/**
+ * Authoritative status check for public QR verification of an Ambassador Digital ID Card.
+ * Precedence: NOT_FOUND -> REVOKED -> SUSPENDED -> EXPIRED -> VALID.
+ */
+export function computeIdVerificationStatus(
+  ambassador: Pick<AmbassadorRecord, 'status' | 'programEndDate'> | null | undefined,
+  idCardDoc: Pick<AmbassadorDocumentRecord, 'status' | 'validUntil'> | null | undefined,
+  nowMs = Date.now()
+): AmbassadorVerificationStatus {
+  if (!ambassador) return 'NOT_FOUND';
+  if (idCardDoc && idCardDoc.status === 'revoked') return 'REVOKED';
+  if (ambassador.status === 'suspended') return 'SUSPENDED';
+
+  const endRaw = String(idCardDoc?.validUntil || ambassador.programEndDate || '').trim();
+  if (endRaw) {
+    // Treat YYYY-MM-DD as valid through end of day UTC
+    const normalized = /^\d{4}-\d{2}-\d{2}$/.test(endRaw)
+      ? `${endRaw}T23:59:59.999Z`
+      : endRaw;
+    const endMs = Date.parse(normalized);
+    if (Number.isFinite(endMs) && nowMs > endMs) {
+      return 'EXPIRED';
+    }
+  }
+
+  return 'VALID';
+}
+
+export function formatDocumentDisplayDate(raw?: string | null): string {
+  const s = String(raw || '').trim();
+  if (!s) return '—';
+  const normalized = /^\d{4}-\d{2}-\d{2}$/.test(s) ? `${s}T00:00:00.000Z` : s;
+  const d = new Date(normalized);
+  if (Number.isNaN(d.getTime())) return s;
+  return d.toLocaleDateString('en-IN', {
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+    timeZone: 'UTC',
+  });
 }
 
 export function buildReferralLink(code: string, origin = 'https://virintern.in'): string {

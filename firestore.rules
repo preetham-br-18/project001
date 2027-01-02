@@ -1913,6 +1913,17 @@ service cloud.firestore {
       allow create, update, delete: if isAdmin() && isValidId(logId);
     }
 
+    match /ambassador_documents/{docId} {
+      // Digital ID Cards & Appointment Letters: strictly owner or admin read; server/admin write only
+      allow get: if isAuthenticated() && isValidId(docId) && (
+        isAdmin() || (resource != null && resource.data.userId == request.auth.uid)
+      );
+      allow list: if isAuthenticated() && (
+        isAdmin() || resource.data.userId == request.auth.uid
+      );
+      allow create, update, delete: if isAdmin() && isValidId(docId);
+    }
+
     // =========================================================================
     // Multi-Provider AI Evaluation Infrastructure (additive, zero secrets)
     // All AI provider secrets live strictly in server env / Secret Manager.

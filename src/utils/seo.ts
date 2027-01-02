@@ -47,6 +47,12 @@ export const ROUTE_SEO_META: Record<OfficialAppTab, RouteSeoMeta> = {
       'Represent VirIntern on your campus, help fellow students discover verified internships and study kits, and earn rewards, leaderboard recognition, and official certificates.',
     canonicalPath: '/ambassador',
   },
+  'verify-ambassador': {
+    title: 'Verify Student Ambassador ID | VirIntern',
+    description:
+      'Verify the active status and official credentials of any VirIntern Student Ambassador ID Card via the official public registry.',
+    canonicalPath: '/verify-ambassador',
+  },
   dashboard: {
     title: 'Student Dashboard | VirIntern',
     description: DEFAULT_SEO.description,

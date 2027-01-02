@@ -1626,6 +1626,7 @@ export interface AmbassadorAuditLogEntry {
     | 'commission'
     | 'withdrawal'
     | 'certificate'
+    | 'document'
     | 'competition'
     | 'reward'
     | 'settings';
@@ -1804,6 +1805,74 @@ export interface AmbassadorCertificate {
   updatedAt: string;
 }
 
+export type AmbassadorDocumentType = 'id_card' | 'appointment_letter';
+
+export type AmbassadorDocumentStatus = 'active' | 'revoked' | 'superseded';
+
+export type AmbassadorVerificationStatus =
+  | 'VALID'
+  | 'EXPIRED'
+  | 'SUSPENDED'
+  | 'REVOKED'
+  | 'NOT_FOUND';
+
+export interface AmbassadorDocumentRecord {
+  id: string;
+  serialNumber: string;
+  type: AmbassadorDocumentType;
+  ambassadorDocId: string;
+  ambassadorId: string;
+  userId?: string;
+  version: number;
+  status: AmbassadorDocumentStatus;
+  /** Program cohort & validity metadata */
+  cohortName: string;
+  validFrom: string;
+  validUntil: string;
+  issuedAt: string;
+  issuedBy: string;
+  revokedAt?: string;
+  revokedBy?: string;
+  revokedReason?: string;
+  regeneratedFromId?: string;
+  reissueReason?: string;
+  /** Public verification URL (no sensitive PII embedded) */
+  verificationUrl: string;
+  /** Immutable snapshot of approved ambassador details at generation time */
+  name: string;
+  college: string;
+  university: string;
+  department: string;
+  yearSemester?: string;
+  designation: string;
+  referralCode: string;
+  photoUrl?: string;
+  /** Optional admin-configured signatory details for Appointment Letter */
+  signatoryName?: string;
+  signatoryTitle?: string;
+  signatoryNote?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AmbassadorPublicVerificationPayload {
+  status: AmbassadorVerificationStatus;
+  verified: boolean;
+  ambassadorId?: string;
+  name?: string;
+  college?: string;
+  designation?: string;
+  cohortName?: string;
+  validFrom?: string;
+  validUntil?: string;
+  idCardSerial?: string;
+  idCardStatus?: AmbassadorDocumentStatus;
+  revokedReason?: string;
+  verifiedAt: string;
+  disclaimer: string;
+  message?: string;
+}
+
 export interface AmbassadorProgramSettings {
   id: string;
   programName?: string;
@@ -1814,6 +1883,10 @@ export interface AmbassadorProgramSettings {
   durationMonths?: number;
   programAnnouncement?: string;
   incentiveEligibilityNote?: string;
+  /** Optional admin-configurable authorized signatory for appointment letters */
+  authorizedSignatoryName?: string;
+  authorizedSignatoryTitle?: string;
+  authorizedSignatoryNote?: string;
   programOpen: boolean;
   leaderboardPublic: boolean;
   minVerifiedBronze: number;
@@ -1857,12 +1930,16 @@ export interface AmbassadorDashboardPayload {
   activities?: AmbassadorActivityRecord[];
   pointsHistory?: AmbassadorPointEntry[];
   certificates?: AmbassadorCertificate[];
+  documents?: AmbassadorDocumentRecord[];
+  idCard?: AmbassadorDocumentRecord | null;
+  appointmentLetter?: AmbassadorDocumentRecord | null;
   achievements?: AmbassadorAchievementItem[];
   leaderboardRank: number | null;
   totalActiveAmbassadors: number;
   certificate: AmbassadorCertificate | null;
   settings: AmbassadorProgramSettings;
 }
+
 
 
 

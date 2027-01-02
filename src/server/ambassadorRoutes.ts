@@ -12,6 +12,8 @@ import type {
   AmbassadorCompetition,
   AmbassadorCompletionStatus,
   AmbassadorDesignation,
+  AmbassadorDocumentRecord,
+  AmbassadorDocumentType,
   AmbassadorLeaderboardEntry,
   AmbassadorLedgerEntry,
   AmbassadorLedgerEntryType,
@@ -20,6 +22,7 @@ import type {
   AmbassadorPointActionType,
   AmbassadorPointEntry,
   AmbassadorProgramSettings,
+  AmbassadorPublicVerificationPayload,
   AmbassadorRecord,
   AmbassadorReferralRecord,
   AmbassadorRewardAward,
@@ -37,10 +40,12 @@ import {
   computeAmbassadorAchievements,
   computeAmbassadorBadges,
   computeAmbassadorWallet,
+  computeIdVerificationStatus,
   computePurchaseCommission,
   computeRecognitionTier,
   generateAmbassadorCode,
   generateAmbassadorId,
+  generateAmbassadorIdVerifyUrl,
   generateCertificateVerificationUrl,
   getActivityPoints,
   getMonthKey,
@@ -247,6 +252,18 @@ function normalizeSettings(
       typeof raw.incentiveEligibilityNote === 'string'
         ? raw.incentiveEligibilityNote.trim().slice(0, 600)
         : DEFAULT_AMBASSADOR_SETTINGS.incentiveEligibilityNote,
+    authorizedSignatoryName:
+      typeof raw.authorizedSignatoryName === 'string'
+        ? raw.authorizedSignatoryName.trim().slice(0, 120)
+        : DEFAULT_AMBASSADOR_SETTINGS.authorizedSignatoryName,
+    authorizedSignatoryTitle:
+      typeof raw.authorizedSignatoryTitle === 'string'
+        ? raw.authorizedSignatoryTitle.trim().slice(0, 160)
+        : DEFAULT_AMBASSADOR_SETTINGS.authorizedSignatoryTitle,
+    authorizedSignatoryNote:
+      typeof raw.authorizedSignatoryNote === 'string'
+        ? raw.authorizedSignatoryNote.trim().slice(0, 300)
+        : DEFAULT_AMBASSADOR_SETTINGS.authorizedSignatoryNote,
     programOpen:
       typeof raw.programOpen === 'boolean'
         ? raw.programOpen
@@ -343,6 +360,11 @@ export function registerAmbassadorRoutes(
   const auditLogsStore = new Map<string, AmbassadorAuditLogEntry>(
     Object.entries(
       deps.loadJsonFile<Record<string, AmbassadorAuditLogEntry>>('ambassador_audit_logs.json', {})
+    )
+  );
+  const documentsStore = new Map<string, AmbassadorDocumentRecord>(
+    Object.entries(
+      deps.loadJsonFile<Record<string, AmbassadorDocumentRecord>>('ambassador_documents.json', {})
     )
   );
 
@@ -567,6 +589,12 @@ export function registerAmbassadorRoutes(
         'ambassador_audit_logs.json',
         bearerToken
       ),
+      syncCollectionFromFirestore(
+        'ambassador_documents',
+        documentsStore,
+        'ambassador_documents.json',
+        bearerToken
+      ),
       syncSettingsFromFirestore(bearerToken),
     ]);
 
@@ -595,7 +623,7 @@ export function registerAmbassadorRoutes(
     if (typeof deps.firestoreAdapter.queryByField !== 'function' || !bearerToken) return;
 
     const uid = authUser.uid;
-    const [appsRes, ambRes, refRes, commRes, wdRes, ledRes, rwdRes, certRes, actRes, ptsRes, compRes] =
+    const [appsRes, ambRes, refRes, commRes, wdRes, ledRes, rwdRes, certRes, actRes, ptsRes, docRes, compRes] =
       await Promise.all([
         deps.firestoreAdapter.queryByField<AmbassadorApplication>(
           'ambassador_applications',
@@ -654,6 +682,12 @@ export function registerAmbassadorRoutes(
           uid,
           { bearerToken }
         ),
+        deps.firestoreAdapter.queryByField<AmbassadorDocumentRecord>(
+          'ambassador_documents',
+          'userId',
+          uid,
+          { bearerToken }
+        ),
         typeof deps.firestoreAdapter.listDocuments === 'function'
           ? deps.firestoreAdapter.listDocuments<AmbassadorCompetition>('ambassador_competitions', {
               bearerToken,
@@ -672,6 +706,7 @@ export function registerAmbassadorRoutes(
     if (certRes.ok) mergeRemoteDocs(certificatesStore, certRes.docs, 'ambassador_certificates.json');
     if (actRes.ok) mergeRemoteDocs(activitiesStore, actRes.docs, 'ambassador_activities.json');
     if (ptsRes.ok) mergeRemoteDocs(pointsStore, ptsRes.docs, 'ambassador_points.json');
+    if (docRes.ok) mergeRemoteDocs(documentsStore, docRes.docs, 'ambassador_documents.json');
     if (compRes.ok) mergeRemoteDocs(competitionsStore, compRes.docs, 'ambassador_competitions.json');
   };
 
@@ -680,6 +715,7 @@ export function registerAmbassadorRoutes(
     deps.saveJsonFile('ambassadors.json', Object.fromEntries(ambassadorsStore));
     deps.saveJsonFile('ambassador_referrals.json', Object.fromEntries(referralsStore));
     deps.saveJsonFile('ambassador_certificates.json', Object.fromEntries(certificatesStore));
+    deps.saveJsonFile('ambassador_documents.json', Object.fromEntries(documentsStore));
     deps.saveJsonFile('ambassador_commissions.json', Object.fromEntries(commissionsStore));
     deps.saveJsonFile('ambassador_withdrawals.json', Object.fromEntries(withdrawalsStore));
     deps.saveJsonFile('ambassador_ledger.json', Object.fromEntries(ledgerStore));
@@ -1244,10 +1280,241 @@ export function registerAmbassadorRoutes(
         writes.push(mirror('ambassador_points', pt.id, updated, bearerToken));
       }
     }
+    for (const doc of documentsStore.values()) {
+      if (doc.ambassadorDocId === amb.id && !doc.userId) {
+        const updated = { ...doc, userId: uid, updatedAt: new Date().toISOString() };
+        documentsStore.set(doc.id, updated);
+        writes.push(mirror('ambassador_documents', doc.id, updated, bearerToken));
+      }
+    }
     if (writes.length > 0) {
       persistAll();
       await Promise.all(writes);
     }
+  };
+
+  // =========================================================================
+  // OFFICIAL DIGITAL AMBASSADOR ID CARD & APPOINTMENT LETTER ENGINE
+  // =========================================================================
+  const generateUniqueDocumentSerial = (type: AmbassadorDocumentType, year = 2027): string => {
+    const prefix = type === 'id_card' ? `VIR-ID-${year}-` : `VIR-LTR-${year}-`;
+    let serial = '';
+    for (let i = 0; i < 20; i += 1) {
+      const code = crypto.randomBytes(3).toString('hex').toUpperCase();
+      const candidate = `${prefix}${code}`;
+      const exists = Array.from(documentsStore.values()).some(
+        (d) => d.serialNumber.toUpperCase() === candidate
+      );
+      if (!exists) {
+        serial = candidate;
+        break;
+      }
+    }
+    return serial || `${prefix}${Date.now().toString(36).toUpperCase().slice(-6)}`;
+  };
+
+  const getDocumentsForAmbassador = (ambassadorDocId: string) => {
+    const list = Array.from(documentsStore.values())
+      .filter((d) => d.ambassadorDocId === ambassadorDocId)
+      .sort((a, b) => {
+        if (a.version !== b.version) return b.version - a.version;
+        return Date.parse(b.issuedAt) - Date.parse(a.issuedAt);
+      });
+    const activeIdCard =
+      list.find((d) => d.type === 'id_card' && d.status === 'active') ||
+      list.find((d) => d.type === 'id_card' && d.status === 'revoked') ||
+      null;
+    const activeLetter =
+      list.find((d) => d.type === 'appointment_letter' && d.status === 'active') ||
+      list.find((d) => d.type === 'appointment_letter' && d.status === 'revoked') ||
+      null;
+    return {
+      documents: list,
+      idCard: activeIdCard,
+      appointmentLetter: activeLetter,
+    };
+  };
+
+  const ensureAmbassadorDocuments = async (params: {
+    ambassador: AmbassadorRecord;
+    actor?: AmbassadorAuthUser | { uid: string; email?: string };
+    issuedBy: string;
+    bearerToken?: string;
+    types?: AmbassadorDocumentType[];
+    forceRegenerate?: boolean;
+    action?: 'generate' | 'regenerate' | 'reissue';
+    reason?: string;
+    notifyOnInitial?: boolean;
+  }): Promise<{
+    idCard: AmbassadorDocumentRecord | null;
+    appointmentLetter: AmbassadorDocumentRecord | null;
+    createdTypes: AmbassadorDocumentType[];
+    documents: AmbassadorDocumentRecord[];
+  }> => {
+    const {
+      ambassador,
+      actor,
+      issuedBy,
+      bearerToken,
+      forceRegenerate = false,
+      action = 'generate',
+      reason,
+      notifyOnInitial = true,
+    } = params;
+    const targetTypes: AmbassadorDocumentType[] =
+      params.types && params.types.length > 0
+        ? params.types
+        : ['id_card', 'appointment_letter'];
+    const now = new Date().toISOString();
+    const cohortName =
+      ambassador.cohortName || settings.cohortName || DEFAULT_AMBASSADOR_SETTINGS.cohortName || 'January–March 2027';
+    const validFrom =
+      ambassador.programStartDate ||
+      settings.cohortStartDate ||
+      DEFAULT_AMBASSADOR_SETTINGS.cohortStartDate ||
+      '2027-01-01';
+    const validUntil =
+      ambassador.programEndDate ||
+      settings.cohortEndDate ||
+      DEFAULT_AMBASSADOR_SETTINGS.cohortEndDate ||
+      '2027-03-31';
+    const yearMatch = validFrom.match(/^(\d{4})/);
+    const serialYear = yearMatch ? Number(yearMatch[1]) : 2027;
+    const verificationUrl = generateAmbassadorIdVerifyUrl(ambassador.ambassadorId);
+    const createdTypes: AmbassadorDocumentType[] = [];
+    const writes: Array<Promise<FirestoreOpResult>> = [];
+
+    for (const docType of targetTypes) {
+      const existingForType = Array.from(documentsStore.values())
+        .filter((d) => d.ambassadorDocId === ambassador.id && d.type === docType)
+        .sort((a, b) => b.version - a.version);
+      const currentActive = existingForType.find((d) => d.status === 'active');
+
+      // Strictly idempotent when not forcing regeneration (do not overwrite revoked docs either unless admin reissues)
+      if (!forceRegenerate && (currentActive || existingForType.some((d) => d.status === 'revoked'))) {
+        continue;
+      }
+
+      const maxVersion = existingForType.reduce((m, d) => Math.max(m, d.version || 1), 0);
+      const nextVersion = maxVersion + 1;
+      const supersededDoc = currentActive || existingForType[0] || undefined;
+
+      if (currentActive) {
+        const superseded: AmbassadorDocumentRecord = {
+          ...currentActive,
+          status: 'superseded',
+          updatedAt: now,
+        };
+        documentsStore.set(superseded.id, superseded);
+        writes.push(mirror('ambassador_documents', superseded.id, superseded, bearerToken));
+      }
+
+      const serialNumber = generateUniqueDocumentSerial(docType, serialYear);
+      const docId = sanitizeDocId(
+        `${docType === 'id_card' ? 'ambdoc_id' : 'ambdoc_ltr'}_${ambassador.id}_v${nextVersion}_${crypto
+          .randomBytes(2)
+          .toString('hex')}`,
+        'ambdoc'
+      );
+
+      const newDoc: AmbassadorDocumentRecord = {
+        id: docId,
+        serialNumber,
+        type: docType,
+        ambassadorDocId: ambassador.id,
+        ambassadorId: ambassador.ambassadorId,
+        userId: ambassador.userId,
+        version: nextVersion,
+        status: 'active',
+        cohortName,
+        validFrom,
+        validUntil,
+        issuedAt: now,
+        issuedBy,
+        regeneratedFromId: supersededDoc?.id,
+        reissueReason: reason ? String(reason).trim().slice(0, 300) : undefined,
+        verificationUrl,
+        name: ambassador.name,
+        college: ambassador.college,
+        university: ambassador.university,
+        department: ambassador.department,
+        yearSemester: ambassador.yearSemester,
+        designation: ambassador.designation || 'Campus Ambassador',
+        referralCode: ambassador.referralCode,
+        photoUrl: ambassador.photoUrl,
+        signatoryName:
+          docType === 'appointment_letter'
+            ? settings.authorizedSignatoryName || DEFAULT_AMBASSADOR_SETTINGS.authorizedSignatoryName
+            : undefined,
+        signatoryTitle:
+          docType === 'appointment_letter'
+            ? settings.authorizedSignatoryTitle || DEFAULT_AMBASSADOR_SETTINGS.authorizedSignatoryTitle
+            : undefined,
+        signatoryNote:
+          docType === 'appointment_letter' ? settings.authorizedSignatoryNote || '' : undefined,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      documentsStore.set(docId, newDoc);
+      writes.push(mirror('ambassador_documents', docId, newDoc, bearerToken));
+      createdTypes.push(docType);
+
+      if (actor) {
+        const actionName =
+          action === 'reissue'
+            ? 'document_reissued'
+            : action === 'regenerate'
+            ? 'document_regenerated'
+            : 'document_generated';
+        const label =
+          docType === 'id_card' ? 'Digital Ambassador ID Card' : 'Official Appointment Letter';
+        await appendAuditLog({
+          action: actionName,
+          actor,
+          targetType: 'document',
+          targetId: serialNumber,
+          ambassadorDocId: ambassador.id,
+          ambassadorId: ambassador.ambassadorId,
+          summary: `${action === 'reissue' ? 'Reissued' : action === 'regenerate' ? 'Regenerated' : 'Generated'} ${label} (${serialNumber}, v${nextVersion}) for ${ambassador.name} (${ambassador.ambassadorId}).`,
+          reason: reason ? String(reason).trim().slice(0, 300) : undefined,
+          bearerToken,
+        });
+      }
+    }
+
+    if (writes.length > 0) {
+      deps.saveJsonFile('ambassador_documents.json', Object.fromEntries(documentsStore));
+      await Promise.all(writes);
+    }
+
+    if (createdTypes.length > 0 && notifyOnInitial && action === 'generate') {
+      notifyAmbassador({
+        userId: ambassador.userId,
+        eventKey: `amb_docs_ready_${ambassador.id}`,
+        title: 'Your Digital ID Card & Appointment Letter Are Ready',
+        message: `Official VirIntern Student Ambassador documents for ${ambassador.ambassadorId} (${cohortName}) have been generated and are available to view and download in your Ambassador Dashboard.`,
+        type: 'reward',
+        link: '/ambassador',
+      });
+    } else if (createdTypes.length > 0 && (action === 'regenerate' || action === 'reissue')) {
+      notifyAmbassador({
+        userId: ambassador.userId,
+        eventKey: `amb_docs_${action}_${ambassador.id}_${Date.now().toString(36)}`,
+        title:
+          action === 'reissue'
+            ? 'Updated Ambassador Document Reissued'
+            : 'Ambassador Document Regenerated',
+        message: `Your updated official VirIntern document(s) for ${ambassador.ambassadorId} are now ready in your Ambassador Dashboard.`,
+        type: 'status',
+        link: '/ambassador',
+      });
+    }
+
+    return {
+      ...getDocumentsForAmbassador(ambassador.id),
+      createdTypes,
+    };
   };
 
   // One-time idempotent migration: preserve existing converted referrals as commission records
@@ -1527,6 +1794,139 @@ export function registerAmbassadorRoutes(
     }
   );
 
+  // Public QR Verification endpoint for Digital Ambassador ID Cards (ZERO sensitive PII exposed)
+  app.get('/api/ambassador/verify/:ambassadorId', deps.lookupRateLimiter, async (req, res) => {
+    const rawId = String(req.params.ambassadorId || '').trim().toUpperCase();
+    const verifiedAt = new Date().toISOString();
+    const disclaimer =
+      'Official digital identification issued exclusively for the VirIntern Student Ambassador Program. This is not a government-issued identity card.';
+
+    if (!rawId || rawId.length < 3 || rawId.length > 64) {
+      const payload: AmbassadorPublicVerificationPayload = {
+        status: 'NOT_FOUND',
+        verified: false,
+        verifiedAt,
+        disclaimer,
+        message: 'Invalid Ambassador ID format.',
+      };
+      return res.status(404).json(payload);
+    }
+
+    if (deps.firestoreAdapter.isConfigured()) {
+      await Promise.all([
+        syncCollectionFromFirestore('ambassadors', ambassadorsStore, 'ambassadors.json'),
+        syncCollectionFromFirestore(
+          'ambassador_documents',
+          documentsStore,
+          'ambassador_documents.json'
+        ),
+      ]);
+    }
+
+    const ambassador = Array.from(ambassadorsStore.values()).find(
+      (a) => a.ambassadorId.toUpperCase() === rawId
+    );
+    if (!ambassador) {
+      const payload: AmbassadorPublicVerificationPayload = {
+        status: 'NOT_FOUND',
+        verified: false,
+        ambassadorId: rawId,
+        verifiedAt,
+        disclaimer,
+        message: 'No VirIntern Student Ambassador record found for this ID.',
+      };
+      return res.status(404).json(payload);
+    }
+
+    const { idCard } = getDocumentsForAmbassador(ambassador.id);
+    const status = computeIdVerificationStatus(ambassador, idCard);
+
+    const payload: AmbassadorPublicVerificationPayload = {
+      status,
+      verified: status === 'VALID',
+      ambassadorId: ambassador.ambassadorId,
+      name: ambassador.name,
+      college: ambassador.college,
+      designation: idCard?.designation || ambassador.designation || 'Campus Ambassador',
+      cohortName:
+        idCard?.cohortName ||
+        ambassador.cohortName ||
+        settings.cohortName ||
+        DEFAULT_AMBASSADOR_SETTINGS.cohortName,
+      validFrom:
+        idCard?.validFrom ||
+        ambassador.programStartDate ||
+        settings.cohortStartDate ||
+        DEFAULT_AMBASSADOR_SETTINGS.cohortStartDate,
+      validUntil:
+        idCard?.validUntil ||
+        ambassador.programEndDate ||
+        settings.cohortEndDate ||
+        DEFAULT_AMBASSADOR_SETTINGS.cohortEndDate,
+      idCardSerial: idCard?.serialNumber,
+      idCardStatus: idCard?.status,
+      revokedReason:
+        status === 'REVOKED' ? idCard?.revokedReason || 'ID card revoked by VirIntern.' : undefined,
+      verifiedAt,
+      disclaimer,
+      message:
+        status === 'VALID'
+          ? 'Verified active VirIntern Student Ambassador.'
+          : status === 'REVOKED'
+          ? 'This Ambassador ID Card has been revoked by VirIntern.'
+          : status === 'SUSPENDED'
+          ? 'This Ambassador account is currently suspended.'
+          : 'This Ambassador program validity period has expired.',
+    };
+
+    return res.json(payload);
+  });
+
+  // Protected document lookup — strictly owner OR admin (prevents cross-ambassador document access)
+  app.get('/api/ambassador/documents/:docId', async (req, res) => {
+    const authUser = await deps.verifyFirebaseAuthRequest(req);
+    if (!authUser) {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+    const bearerToken = extractBearerToken(req);
+    const isAdmin = await deps.isServerAuthorizedAdminForRequest(req, authUser);
+
+    if (deps.firestoreAdapter.isConfigured()) {
+      await syncCollectionFromFirestore(
+        'ambassador_documents',
+        documentsStore,
+        'ambassador_documents.json',
+        bearerToken
+      );
+    } else if (bearerToken) {
+      await syncUserScopeFromFirestore(authUser, bearerToken);
+    }
+
+    const reqId = String(req.params.docId || '').trim();
+    const doc =
+      documentsStore.get(reqId) ||
+      Array.from(documentsStore.values()).find(
+        (d) => d.serialNumber.toUpperCase() === reqId.toUpperCase()
+      );
+    if (!doc) {
+      return res.status(404).json({ error: 'Document not found.' });
+    }
+
+    const amb = ambassadorsStore.get(doc.ambassadorDocId);
+    const isOwner =
+      (doc.userId && doc.userId === authUser.uid) ||
+      (amb?.userId && amb.userId === authUser.uid) ||
+      (amb?.email &&
+        authUser.email &&
+        amb.email.toLowerCase() === String(authUser.email).toLowerCase());
+
+    if (!isOwner && !isAdmin) {
+      return res.status(403).json({ error: 'You do not have permission to access this document.' });
+    }
+
+    return res.json({ document: doc });
+  });
+
   app.post('/api/ambassador/apply', deps.lookupRateLimiter, async (req, res) => {
     try {
       const authUser = await deps.verifyFirebaseAuthRequest(req);
@@ -1742,6 +2142,27 @@ export function registerAmbassadorRoutes(
           .sort((a, b) => Date.parse(b.issuedAt) - Date.parse(a.issuedAt))
       : [];
 
+    // Backward-compatible auto-generation for approved ambassadors missing official documents (strictly idempotent)
+    let docBundle: {
+      documents: AmbassadorDocumentRecord[];
+      idCard: AmbassadorDocumentRecord | null;
+      appointmentLetter: AmbassadorDocumentRecord | null;
+    } = { documents: [], idCard: null, appointmentLetter: null };
+    if (ambassador && ambassador.status === 'active') {
+      const existingBundle = getDocumentsForAmbassador(ambassador.id);
+      if (!existingBundle.idCard || !existingBundle.appointmentLetter) {
+        await ensureAmbassadorDocuments({
+          ambassador,
+          issuedBy: 'system_auto_approval',
+          bearerToken,
+          notifyOnInitial: false,
+        });
+      }
+      docBundle = getDocumentsForAmbassador(ambassador.id);
+    } else if (ambassador) {
+      docBundle = getDocumentsForAmbassador(ambassador.id);
+    }
+
     const achievements = ambassador
       ? computeAmbassadorAchievements(ambassador, activities, certificates, settings)
       : [];
@@ -1795,6 +2216,9 @@ export function registerAmbassadorRoutes(
       activities,
       pointsHistory,
       certificates,
+      documents: docBundle.documents,
+      idCard: docBundle.idCard,
+      appointmentLetter: docBundle.appointmentLetter,
       achievements,
       leaderboardRank: rankEntry?.rank ?? null,
       totalActiveAmbassadors: board.length,
@@ -2168,6 +2592,9 @@ export function registerAmbassadorRoutes(
     const certificates = Array.from(certificatesStore.values()).sort(
       (a, b) => Date.parse(b.issuedAt) - Date.parse(a.issuedAt)
     );
+    const documents = Array.from(documentsStore.values()).sort(
+      (a, b) => Date.parse(b.issuedAt) - Date.parse(a.issuedAt)
+    );
     const commissions = Array.from(commissionsStore.values()).sort(
       (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)
     );
@@ -2199,6 +2626,7 @@ export function registerAmbassadorRoutes(
       ambassadors,
       referrals,
       certificates,
+      documents,
       commissions,
       withdrawals,
       ledger,
@@ -2272,6 +2700,22 @@ export function registerAmbassadorRoutes(
       .filter((c) => c.ambassadorDocId === ambId)
       .sort((a, b) => Date.parse(b.issuedAt) - Date.parse(a.issuedAt));
 
+    const existingDocBundle = getDocumentsForAmbassador(ambId);
+    if (
+      ambassador.status === 'active' &&
+      (!existingDocBundle.idCard || !existingDocBundle.appointmentLetter)
+    ) {
+      await ensureAmbassadorDocuments({
+        ambassador,
+        actor: adminCtx.user,
+        issuedBy: adminCtx.user.email || adminCtx.user.uid,
+        bearerToken: adminCtx.bearerToken,
+        notifyOnInitial: false,
+      });
+    }
+    const docBundle = getDocumentsForAmbassador(ambId);
+    const verificationStatus = computeIdVerificationStatus(ambassador, docBundle.idCard);
+
     const auditLogs = Array.from(auditLogsStore.values())
       .filter((l) => l.ambassadorDocId === ambId || l.targetId === ambId)
       .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
@@ -2296,6 +2740,10 @@ export function registerAmbassadorRoutes(
       activities,
       pointsHistory,
       certificates,
+      documents: docBundle.documents,
+      idCard: docBundle.idCard,
+      appointmentLetter: docBundle.appointmentLetter,
+      verificationStatus,
       auditLogs,
       certificate,
       matchedBy: resolved.matchedBy,
@@ -2398,12 +2846,22 @@ export function registerAmbassadorRoutes(
       applicationsStore.set(application.id, updatedApp);
       persistAll();
       await mirror('ambassador_applications', application.id, updatedApp, bearerToken);
+      const docBundle = await ensureAmbassadorDocuments({
+        ambassador: existingAmb,
+        actor: admin,
+        issuedBy: admin.email || admin.uid,
+        bearerToken,
+        notifyOnInitial: true,
+      });
       const freshAmb = (await recomputeAmbassadorStats(existingAmb.id, bearerToken)) || existingAmb;
       return res.json({
         success: true,
         alreadyApproved: true,
         application: updatedApp,
         ambassador: freshAmb,
+        idCard: docBundle.idCard,
+        appointmentLetter: docBundle.appointmentLetter,
+        documents: docBundle.documents,
       });
     }
 
@@ -2506,6 +2964,15 @@ export function registerAmbassadorRoutes(
       bearerToken,
     });
 
+    // Auto-generate official Digital Ambassador ID Card & Appointment Letter (idempotent)
+    const docBundle = await ensureAmbassadorDocuments({
+      ambassador,
+      actor: admin,
+      issuedBy: admin.email || admin.uid,
+      bearerToken,
+      notifyOnInitial: true,
+    });
+
     await appendAuditLog({
       action: 'application_approved',
       actor: admin,
@@ -2522,7 +2989,7 @@ export function registerAmbassadorRoutes(
       userId: ambassador.userId,
       eventKey: `amb_app_approved_${application.id}`,
       title: `Welcome to ${settings.programName || 'VirIntern Student Ambassador Program 2027'}!`,
-      message: `Your application is approved for the ${ambassador.cohortName} cohort. Ambassador ID: ${ambassador.ambassadorId} · Referral Code: ${ambassador.referralCode}.`,
+      message: `Your application is approved for the ${ambassador.cohortName} cohort. Ambassador ID: ${ambassador.ambassadorId} · Referral Code: ${ambassador.referralCode}. Your Digital ID Card and Appointment Letter are ready.`,
       type: 'status',
       link: '/ambassador',
     });
@@ -2536,6 +3003,9 @@ export function registerAmbassadorRoutes(
         writeApp.ok && writeAmb.ok ? undefined : writeAmb.error || writeApp.error,
       application: updatedApp,
       ambassador: finalAmb,
+      idCard: docBundle.idCard,
+      appointmentLetter: docBundle.appointmentLetter,
+      documents: docBundle.documents,
     });
   });
 
@@ -3612,6 +4082,158 @@ export function registerAmbassadorRoutes(
       firestoreSynced: writeOk,
       certificate,
       ambassador: ambassadorsStore.get(amb.id),
+    });
+  });
+
+  // Admin: Regenerate or Reissue official Digital ID Card / Appointment Letter
+  app.post('/api/ambassador/admin/ambassadors/:id/documents/regenerate', async (req, res) => {
+    const adminCtx = await requireAdmin(req, res);
+    if (!adminCtx) return;
+    const { user: admin, bearerToken } = adminCtx;
+
+    await Promise.all([
+      syncCollectionFromFirestore('ambassadors', ambassadorsStore, 'ambassadors.json', bearerToken),
+      syncCollectionFromFirestore(
+        'ambassador_documents',
+        documentsStore,
+        'ambassador_documents.json',
+        bearerToken
+      ),
+      syncSettingsFromFirestore(bearerToken),
+    ]);
+
+    const requestedId = String(req.params.id || '').trim();
+    const resolved = resolveAmbassadorByAnyId(requestedId);
+    if (!resolved) {
+      return res.status(404).json({ error: `Ambassador not found for "${requestedId}".` });
+    }
+    const amb = resolved.ambassador;
+
+    const { type, reason, action } = req.body || {};
+    const targetTypes: AmbassadorDocumentType[] =
+      type === 'id_card'
+        ? ['id_card']
+        : type === 'appointment_letter'
+        ? ['appointment_letter']
+        : ['id_card', 'appointment_letter'];
+    const resolvedAction = action === 'reissue' ? 'reissue' : 'regenerate';
+
+    const result = await ensureAmbassadorDocuments({
+      ambassador: amb,
+      actor: admin,
+      issuedBy: admin.email || admin.uid,
+      bearerToken,
+      types: targetTypes,
+      forceRegenerate: true,
+      action: resolvedAction,
+      reason: String(reason || '').trim().slice(0, 300) || undefined,
+    });
+
+    return res.json({
+      success: true,
+      idCard: result.idCard,
+      appointmentLetter: result.appointmentLetter,
+      documents: result.documents,
+      verificationStatus: computeIdVerificationStatus(amb, result.idCard),
+    });
+  });
+
+  // Admin: Revoke Digital ID Card / Appointment Letter (mandatory reason)
+  app.post('/api/ambassador/admin/ambassadors/:id/documents/revoke', async (req, res) => {
+    const adminCtx = await requireAdmin(req, res);
+    if (!adminCtx) return;
+    const { user: admin, bearerToken } = adminCtx;
+
+    await Promise.all([
+      syncCollectionFromFirestore('ambassadors', ambassadorsStore, 'ambassadors.json', bearerToken),
+      syncCollectionFromFirestore(
+        'ambassador_documents',
+        documentsStore,
+        'ambassador_documents.json',
+        bearerToken
+      ),
+    ]);
+
+    const requestedId = String(req.params.id || '').trim();
+    const resolved = resolveAmbassadorByAnyId(requestedId);
+    if (!resolved) {
+      return res.status(404).json({ error: `Ambassador not found for "${requestedId}".` });
+    }
+    const amb = resolved.ambassador;
+
+    const { type, documentId, reason } = req.body || {};
+    const cleanReason = String(reason || '').trim().slice(0, 300);
+    if (cleanReason.length < 4) {
+      return res.status(400).json({
+        error: 'A revocation reason (at least 4 characters) is required.',
+      });
+    }
+
+    const now = new Date().toISOString();
+    const writes: Array<Promise<FirestoreOpResult>> = [];
+    const revokedDocs: AmbassadorDocumentRecord[] = [];
+
+    const toRevoke = Array.from(documentsStore.values()).filter((d) => {
+      if (d.ambassadorDocId !== amb.id) return false;
+      if (d.status !== 'active') return false;
+      if (documentId) return d.id === documentId || d.serialNumber === documentId;
+      if (type === 'id_card') return d.type === 'id_card';
+      if (type === 'appointment_letter') return d.type === 'appointment_letter';
+      return true;
+    });
+
+    if (toRevoke.length === 0) {
+      return res.status(404).json({ error: 'No active matching document found to revoke.' });
+    }
+
+    for (const doc of toRevoke) {
+      const revoked: AmbassadorDocumentRecord = {
+        ...doc,
+        status: 'revoked',
+        revokedAt: now,
+        revokedBy: admin.email || admin.uid,
+        revokedReason: cleanReason,
+        updatedAt: now,
+      };
+      documentsStore.set(doc.id, revoked);
+      writes.push(mirror('ambassador_documents', doc.id, revoked, bearerToken));
+      revokedDocs.push(revoked);
+
+      const label =
+        doc.type === 'id_card' ? 'Digital Ambassador ID Card' : 'Official Appointment Letter';
+      await appendAuditLog({
+        action: 'document_revoked',
+        actor: admin,
+        targetType: 'document',
+        targetId: doc.serialNumber,
+        ambassadorDocId: amb.id,
+        ambassadorId: amb.ambassadorId,
+        summary: `Revoked ${label} (${doc.serialNumber}) for ${amb.name} (${amb.ambassadorId}).`,
+        reason: cleanReason,
+        bearerToken,
+      });
+    }
+
+    deps.saveJsonFile('ambassador_documents.json', Object.fromEntries(documentsStore));
+    await Promise.all(writes);
+
+    const bundle = getDocumentsForAmbassador(amb.id);
+    notifyAmbassador({
+      userId: amb.userId,
+      eventKey: `amb_doc_revoked_${amb.id}_${Date.now().toString(36)}`,
+      title: 'Official Ambassador Document Revoked',
+      message: `Your VirIntern Ambassador document(s) for ${amb.ambassadorId} were revoked. Reason: ${cleanReason}.`,
+      type: 'status',
+      link: '/ambassador',
+    });
+
+    return res.json({
+      success: true,
+      revokedCount: revokedDocs.length,
+      idCard: bundle.idCard,
+      appointmentLetter: bundle.appointmentLetter,
+      documents: bundle.documents,
+      verificationStatus: computeIdVerificationStatus(amb, bundle.idCard),
     });
   });
 

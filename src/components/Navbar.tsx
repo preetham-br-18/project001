@@ -34,6 +34,7 @@ export type ActiveTab =
   | 'verify'
   | 'opportunities'
   | 'ambassador'
+  | 'verify-ambassador'
   | 'admin'
   | 'company'
   | 'profile'

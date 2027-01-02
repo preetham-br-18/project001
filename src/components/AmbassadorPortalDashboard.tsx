@@ -9,9 +9,13 @@ import {
   ClipboardCheck,
   Clock,
   Copy,
+  Download,
   ExternalLink,
+  FileText,
   Gift,
+  IdCard,
   Link2,
+  Loader2,
   Megaphone,
   Printer,
   Share2,
@@ -31,6 +35,7 @@ import type {
   AmbassadorCertificate,
   AmbassadorCommissionStatus,
   AmbassadorDashboardPayload,
+  AmbassadorDocumentRecord,
   AmbassadorPayoutMethod,
   AmbassadorReferralStatus,
   AmbassadorWithdrawalStatus,
@@ -52,6 +57,14 @@ import {
 import { ambassadorService } from '../services/ambassadorService';
 import { getSafeExternalHref } from '../utils/urlValidation';
 import { AmbassadorCertificateModal } from './AmbassadorCertificateModal';
+import { AmbassadorIdCardModal } from './AmbassadorIdCardModal';
+import { AmbassadorAppointmentLetterModal } from './AmbassadorAppointmentLetterModal';
+import {
+  downloadAppointmentLetterPdf,
+  downloadIdCardPdf,
+  downloadIdCardPng,
+} from '../utils/ambassadorDocumentExport';
+import { formatDocumentDisplayDate } from '../utils/ambassadorUtils';
 
 interface AmbassadorPortalDashboardProps {
   dashboard: AmbassadorDashboardPayload;
@@ -106,6 +119,8 @@ export const AmbassadorPortalDashboard: React.FC<AmbassadorPortalDashboardProps>
     activities = [],
     pointsHistory = [],
     certificates = [],
+    idCard = null,
+    appointmentLetter = null,
     achievements = [],
     leaderboardRank,
     totalActiveAmbassadors,
@@ -115,6 +130,11 @@ export const AmbassadorPortalDashboard: React.FC<AmbassadorPortalDashboardProps>
 
   const [copiedField, setCopiedField] = useState<'code' | 'link' | 'id' | null>(null);
   const [selectedCert, setSelectedCert] = useState<AmbassadorCertificate | null>(null);
+  const [showIdCardModal, setShowIdCardModal] = useState(false);
+  const [showLetterModal, setShowLetterModal] = useState(false);
+  const [downloadingDoc, setDownloadingDoc] = useState<'id_png' | 'id_pdf' | 'letter_pdf' | null>(
+    null
+  );
 
   // Activity submission state
   const [actTitle, setActTitle] = useState('');
@@ -561,6 +581,194 @@ export const AmbassadorPortalDashboard: React.FC<AmbassadorPortalDashboardProps>
           </div>
         </div>
       </section>
+
+      {/* OFFICIAL DIGITAL ID CARD & APPOINTMENT LETTER */}
+      {(idCard || appointmentLetter) && (
+        <section className="bg-white border border-sky-200 rounded-2xl p-5 sm:p-6 shadow-xs space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div>
+              <h3 className="text-lg font-extrabold text-slate-900 flex items-center gap-2">
+                <IdCard className="w-5 h-5 text-[#0A66C2]" />
+                Official Digital Credentials
+              </h3>
+              <p className="text-xs text-slate-600 mt-0.5">
+                Auto-generated upon program approval. Share your QR verification link or download
+                print-ready CR80 ID Card and A4 Appointment Letter.
+              </p>
+            </div>
+            <a
+              href={`/verify-ambassador/${encodeURIComponent(ambassador.ambassadorId)}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#BFDBFE] bg-[#F0F7FF] px-3 py-1.5 text-xs font-semibold text-[#0A66C2] hover:bg-sky-100 self-start sm:self-center"
+            >
+              <ShieldCheck className="w-3.5 h-3.5" />
+              Public QR Verify Page
+              <ExternalLink className="w-3 h-3" />
+            </a>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {/* Digital ID Card Tile */}
+            {idCard && (
+              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 flex flex-col justify-between gap-4">
+                <div className="flex items-start gap-3.5">
+                  <div className="w-12 h-12 rounded-xl bg-[#0B1F3A] text-sky-300 flex items-center justify-center shrink-0">
+                    <IdCard className="w-6 h-6" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h4 className="font-bold text-slate-900 text-sm">
+                        Digital Ambassador ID Card
+                      </h4>
+                      <span
+                        className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full ${
+                          idCard.status === 'active'
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : 'bg-red-100 text-red-800'
+                        }`}
+                      >
+                        {idCard.status}
+                      </span>
+                    </div>
+                    <p className="text-xs font-mono text-slate-600 mt-0.5">
+                      {idCard.serialNumber} · CR80 (85.6 × 54 mm)
+                    </p>
+                    <p className="text-[11px] text-slate-500 mt-1">
+                      Cohort: {idCard.cohortName} · Valid until{' '}
+                      {formatDocumentDisplayDate(idCard.validUntil)}
+                    </p>
+                    {idCard.status === 'revoked' && idCard.revokedReason && (
+                      <p className="text-[11px] font-semibold text-red-700 mt-1">
+                        Revoked: {idCard.revokedReason}
+                      </p>
+                    )}
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowIdCardModal(true)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B1F3A] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#102d52] cursor-pointer"
+                  >
+                    <IdCard className="w-3.5 h-3.5" />
+                    View ID Card
+                  </button>
+                  <button
+                    type="button"
+                    disabled={downloadingDoc !== null}
+                    onClick={async () => {
+                      setDownloadingDoc('id_png');
+                      try {
+                        await downloadIdCardPng(idCard, ambassador.photoUrl);
+                      } finally {
+                        setDownloadingDoc(null);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-60 cursor-pointer"
+                  >
+                    {downloadingDoc === 'id_png' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Download className="w-3.5 h-3.5" />
+                    )}
+                    PNG
+                  </button>
+                  <button
+                    type="button"
+                    disabled={downloadingDoc !== null}
+                    onClick={async () => {
+                      setDownloadingDoc('id_pdf');
+                      try {
+                        await downloadIdCardPdf(idCard, ambassador.photoUrl);
+                      } finally {
+                        setDownloadingDoc(null);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#0A66C2] px-3 py-2 text-xs font-semibold text-white hover:bg-[#084c92] disabled:opacity-60 cursor-pointer"
+                  >
+                    {downloadingDoc === 'id_pdf' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <FileText className="w-3.5 h-3.5" />
+                    )}
+                    PDF
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Official Appointment Letter Tile */}
+            {appointmentLetter && (
+              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 flex flex-col justify-between gap-4">
+                <div className="flex items-start gap-3.5">
+                  <div className="w-12 h-12 rounded-xl bg-[#0A66C2] text-white flex items-center justify-center shrink-0">
+                    <FileText className="w-6 h-6" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h4 className="font-bold text-slate-900 text-sm">
+                        Official Appointment Letter
+                      </h4>
+                      <span
+                        className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full ${
+                          appointmentLetter.status === 'active'
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : 'bg-red-100 text-red-800'
+                        }`}
+                      >
+                        {appointmentLetter.status}
+                      </span>
+                    </div>
+                    <p className="text-xs font-mono text-slate-600 mt-0.5">
+                      {appointmentLetter.serialNumber} · A4 Corporate Format
+                    </p>
+                    <p className="text-[11px] text-slate-500 mt-1">
+                      Issued {formatDocumentDisplayDate(appointmentLetter.issuedAt)} · Designation:{' '}
+                      {appointmentLetter.designation}
+                    </p>
+                    {appointmentLetter.status === 'revoked' && appointmentLetter.revokedReason && (
+                      <p className="text-[11px] font-semibold text-red-700 mt-1">
+                        Revoked: {appointmentLetter.revokedReason}
+                      </p>
+                    )}
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowLetterModal(true)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B1F3A] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#102d52] cursor-pointer"
+                  >
+                    <FileText className="w-3.5 h-3.5" />
+                    View Letter
+                  </button>
+                  <button
+                    type="button"
+                    disabled={downloadingDoc !== null}
+                    onClick={async () => {
+                      setDownloadingDoc('letter_pdf');
+                      try {
+                        await downloadAppointmentLetterPdf(appointmentLetter, settings);
+                      } finally {
+                        setDownloadingDoc(null);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#0A66C2] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#084c92] disabled:opacity-60 cursor-pointer"
+                  >
+                    {downloadingDoc === 'letter_pdf' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Download className="w-3.5 h-3.5" />
+                    )}
+                    Download PDF
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </section>
+      )}
 
       {/* AMBASSADOR WALLET */}
       <section className="bg-white border border-sky-200 rounded-2xl p-5 sm:p-6 space-y-5 shadow-xs">
@@ -1716,6 +1924,24 @@ export const AmbassadorPortalDashboard: React.FC<AmbassadorPortalDashboardProps>
         <AmbassadorCertificateModal
           certificate={selectedCert}
           onClose={() => setSelectedCert(null)}
+        />
+      )}
+
+      {/* Digital Ambassador ID Card Preview Modal */}
+      {showIdCardModal && idCard && (
+        <AmbassadorIdCardModal
+          doc={idCard as AmbassadorDocumentRecord}
+          photoUrlOverride={ambassador.photoUrl}
+          onClose={() => setShowIdCardModal(false)}
+        />
+      )}
+
+      {/* Official Appointment Letter Preview Modal */}
+      {showLetterModal && appointmentLetter && (
+        <AmbassadorAppointmentLetterModal
+          doc={appointmentLetter as AmbassadorDocumentRecord}
+          settings={settings}
+          onClose={() => setShowLetterModal(false)}
         />
       )}
     </div>

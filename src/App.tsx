@@ -11,6 +11,7 @@ import { LeaderboardView } from './components/LeaderboardView';
 import { CareerKitAndCerts } from './components/CareerKitAndCerts';
 import { VirInternStoreView } from './components/VirInternStoreView';
 import { AmbassadorPage } from './components/AmbassadorPage';
+import { AmbassadorVerifyPage } from './components/AmbassadorVerifyPage';
 import { DashboardSkeleton } from './components/SkeletonLoaders';
 import {
   CertificateVerifyView,
@@ -70,6 +71,9 @@ export default function App() {
   const [storeProductSlug, setStoreProductSlug] = useState<string | null>(
     initialRoute.productSlug
   );
+  const [verifyAmbassadorId, setVerifyAmbassadorId] = useState<string | null>(
+    initialRoute.verifyAmbassadorId ?? null
+  );
   const [opportunitiesInitialView, setOpportunitiesInitialView] = useState<'browse' | 'applications'>('browse');
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
@@ -101,6 +105,10 @@ export default function App() {
       targetPath = '/leaderboard';
     } else if (tab === 'ambassador') {
       targetPath = '/ambassador';
+    } else if (tab === 'verify-ambassador') {
+      targetPath = verifyAmbassadorId
+        ? `/verify-ambassador/${encodeURIComponent(verifyAmbassadorId)}`
+        : '/verify-ambassador';
     } else if (tab === 'verify') {
       const verifyId = currentParams.get('verify');
       targetPath = verifyId ? `/verify?verify=${encodeURIComponent(verifyId)}` : '/verify';
@@ -148,6 +156,7 @@ export default function App() {
       setActiveTab(parsed.tab);
       setStoreInitialSection(parsed.storeSection);
       setStoreProductSlug(parsed.productSlug);
+      setVerifyAmbassadorId(parsed.verifyAmbassadorId ?? null);
     };
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
@@ -172,6 +181,12 @@ export default function App() {
 
     if (parsed.tab === 'verify') {
       setActiveTab('verify');
+      return;
+    }
+
+    if (parsed.tab === 'verify-ambassador') {
+      setActiveTab('verify-ambassador');
+      setVerifyAmbassadorId(parsed.verifyAmbassadorId ?? null);
       return;
     }
 
@@ -214,6 +229,7 @@ export default function App() {
         setAuthNotice(null);
         if (
           activeTab !== 'verify' &&
+          activeTab !== 'verify-ambassador' &&
           activeTab !== 'store' &&
           activeTab !== 'ambassador' &&
           !isLegalAppTab(activeTab)
@@ -362,6 +378,22 @@ export default function App() {
               {activeTab === 'leaderboard' && <LeaderboardView />}
               {activeTab === 'ambassador' && (
                 <AmbassadorPage onOpenAuth={openAuth} />
+              )}
+              {activeTab === 'verify-ambassador' && (
+                <AmbassadorVerifyPage
+                  ambassadorId={verifyAmbassadorId}
+                  onNavigateId={(nextId) => {
+                    setVerifyAmbassadorId(nextId);
+                    try {
+                      window.history.pushState(
+                        {},
+                        document.title,
+                        `/verify-ambassador/${encodeURIComponent(nextId)}`
+                      );
+                    } catch {}
+                  }}
+                  onBackHome={() => handleSelectTab('home')}
+                />
               )}
               {activeTab === 'verify' && <CertificateVerifyView />}
               {activeTab === 'dashboard' && isAuthenticatedSession && user && (

@@ -9,11 +9,13 @@ import {
   computeAchievementLevel,
   computeAmbassadorBadges,
   computeAmbassadorWallet,
+  computeIdVerificationStatus,
   computeProgramTimelineStages,
   computePurchaseCommission,
   computeRecognitionTier,
   generateAmbassadorCode,
   generateAmbassadorId,
+  generateAmbassadorIdVerifyUrl,
   generateCertificateVerificationUrl,
   getActivityPoints,
   getNextAchievementTarget,
@@ -312,6 +314,7 @@ test('firestore.rules is balanced and secures all ambassador wallet, commission,
     'ambassador_activities',
     'ambassador_points',
     'ambassador_audit_logs',
+    'ambassador_documents',
   ]) {
     assert.ok(rules.includes(`match /${col}/`), `Missing rule block for ${col}`);
   }
@@ -931,7 +934,172 @@ test('E2E Scenarios A–L: full Ambassador lifecycle, Firestore sync, ID resolut
       }),
     });
     assert.equal(suspendedAct.status, 403);
+
+    // Scenario U (ID Card & Letter): Suspended ambassador verifies as SUSPENDED (never VALID) and zero PII exposed
+    const verifySuspended = await reqJson(`/api/ambassador/verify/${amb.ambassadorId}`);
+    assert.equal(verifySuspended.status, 200);
+    assert.equal(verifySuspended.body.status, 'SUSPENDED');
+    assert.equal(verifySuspended.body.verified, false);
+    assert.equal('email' in verifySuspended.body, false);
+    assert.equal('phone' in verifySuspended.body, false);
+    assert.equal('referralCode' in verifySuspended.body, false);
+    assert.equal('rewardsEarned' in verifySuspended.body, false);
+
+    // Reactivate ambassador for remaining ID Card & Appointment Letter verification tests
+    await reqJson(`/api/ambassador/admin/ambassadors/${amb.id}/status`, {
+      method: 'PATCH',
+      headers: { Authorization: 'Bearer tok-admin' },
+      body: JSON.stringify({ status: 'active' }),
+    });
+
+    // Scenario V (ID Card & Letter): Auto-generated docs exist, no duplicates on retry, owner & admin can access
+    const idCardDoc = portalRes.body.idCard;
+    const letterDoc = portalRes.body.appointmentLetter;
+    assert.ok(idCardDoc, 'Expected Digital ID Card auto-generated on approval');
+    assert.ok(letterDoc, 'Expected Official Appointment Letter auto-generated on approval');
+    assert.match(idCardDoc.serialNumber, /^VIR-ID-\d{4}-/);
+    assert.match(letterDoc.serialNumber, /^VIR-LTR-\d{4}-/);
+    assert.equal(idCardDoc.status, 'active');
+    assert.equal(letterDoc.status, 'active');
+    assert.equal(
+      idCardDoc.verificationUrl,
+      `https://virintern.in/verify-ambassador/${encodeURIComponent(amb.ambassadorId)}`
+    );
+
+    const docsReadyNotif = dispatchedNotifications.filter((n) =>
+      String(n.eventKey || '').startsWith(`amb_docs_ready_${amb.id}`)
+    );
+    assert.equal(docsReadyNotif.length, 1, 'Expected idempotent documents-ready notification');
+
+    // Repeat approve retry must NOT create duplicate ID cards or appointment letters
+    const appIdToRetry = overviewFinal.body.applications.find((a: any) => a.status === 'approved').id;
+    const retryApprove = await reqJson(`/api/ambassador/admin/applications/${appIdToRetry}/review`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok-admin' },
+      body: JSON.stringify({ decision: 'approve' }),
+    });
+    assert.equal(retryApprove.status, 200);
+    assert.equal(retryApprove.body.alreadyApproved, true);
+    assert.equal(retryApprove.body.documents.length, 2, 'Retry must NOT duplicate generated documents');
+
+    // Scenario W (ID Card & Letter): Cross-ambassador / unauthorized document access blocked (403)
+    const crossAccess = await reqJson(`/api/ambassador/documents/${idCardDoc.id}`, {
+      headers: { Authorization: 'Bearer tok-buyer-2' },
+    });
+    assert.equal(crossAccess.status, 403);
+
+    const ownerAccess = await reqJson(`/api/ambassador/documents/${idCardDoc.id}`, {
+      headers: { Authorization: 'Bearer tok-student' },
+    });
+    assert.equal(ownerAccess.status, 200);
+    assert.equal(ownerAccess.body.document.serialNumber, idCardDoc.serialNumber);
+
+    const adminAccess = await reqJson(`/api/ambassador/documents/${letterDoc.id}`, {
+      headers: { Authorization: 'Bearer tok-admin' },
+    });
+    assert.equal(adminAccess.status, 200);
+
+    // Scenario X (ID Card & Letter): Public verification VALID (zero PII) & invalid ID NOT_FOUND (404)
+    const verifyValid = await reqJson(`/api/ambassador/verify/${amb.ambassadorId}`);
+    assert.equal(verifyValid.status, 200);
+    assert.equal(verifyValid.body.status, 'VALID');
+    assert.equal(verifyValid.body.verified, true);
+    assert.equal(verifyValid.body.ambassadorId, amb.ambassadorId);
+    assert.equal('email' in verifyValid.body, false);
+    assert.equal('phone' in verifyValid.body, false);
+    assert.equal('referralCode' in verifyValid.body, false);
+
+    const verifyMissing = await reqJson('/api/ambassador/verify/VA-2027-9999');
+    assert.equal(verifyMissing.status, 404);
+    assert.equal(verifyMissing.body.status, 'NOT_FOUND');
+    assert.equal(verifyMissing.body.verified, false);
+
+    // Scenario Y (ID Card & Letter): Non-admin blocked from revoke/regenerate; admin revoke requires reason
+    const nonAdminRegen = await reqJson(`/api/ambassador/admin/ambassadors/${amb.id}/documents/regenerate`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok-student' },
+      body: JSON.stringify({ type: 'both' }),
+    });
+    assert.equal(nonAdminRegen.status, 403);
+
+    const badRevoke = await reqJson(`/api/ambassador/admin/ambassadors/${amb.id}/documents/revoke`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok-admin' },
+      body: JSON.stringify({ type: 'id_card', reason: '' }),
+    });
+    assert.equal(badRevoke.status, 400);
+
+    const okRevoke = await reqJson(`/api/ambassador/admin/ambassadors/${amb.id}/documents/revoke`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok-admin' },
+      body: JSON.stringify({ type: 'id_card', reason: 'Name spelling correction requested' }),
+    });
+    assert.equal(okRevoke.status, 200);
+    assert.equal(okRevoke.body.verificationStatus, 'REVOKED');
+
+    const verifyAfterRevoke = await reqJson(`/api/ambassador/verify/${amb.ambassadorId}`);
+    assert.equal(verifyAfterRevoke.status, 200);
+    assert.equal(verifyAfterRevoke.body.status, 'REVOKED');
+    assert.equal(verifyAfterRevoke.body.verified, false);
+
+    // Scenario Z (ID Card & Letter): Admin reissue supersedes old version, issues v2, restores VALID
+    const reissueRes = await reqJson(`/api/ambassador/admin/ambassadors/${amb.id}/documents/regenerate`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok-admin' },
+      body: JSON.stringify({
+        type: 'id_card',
+        action: 'reissue',
+        reason: 'Corrected college details',
+      }),
+    });
+    assert.equal(reissueRes.status, 200);
+    assert.equal(reissueRes.body.idCard.version, 2);
+    assert.equal(reissueRes.body.idCard.status, 'active');
+    assert.notEqual(reissueRes.body.idCard.serialNumber, idCardDoc.serialNumber);
+    assert.equal(reissueRes.body.verificationStatus, 'VALID');
+
+    const verifyRestored = await reqJson(`/api/ambassador/verify/${amb.ambassadorId}`);
+    assert.equal(verifyRestored.body.status, 'VALID');
+    assert.equal(verifyRestored.body.verified, true);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test('ID card verification helpers handle VALID, EXPIRED, SUSPENDED, REVOKED, NOT_FOUND precedence', () => {
+  assert.equal(generateAmbassadorIdVerifyUrl('va-2027-0001'), 'https://virintern.in/verify-ambassador/VA-2027-0001');
+  assert.equal(computeIdVerificationStatus(null, null), 'NOT_FOUND');
+  assert.equal(
+    computeIdVerificationStatus(
+      { status: 'active', programEndDate: '2027-03-31' },
+      { status: 'active', validUntil: '2027-03-31' },
+      Date.parse('2027-02-15T12:00:00.000Z')
+    ),
+    'VALID'
+  );
+  assert.equal(
+    computeIdVerificationStatus(
+      { status: 'active', programEndDate: '2027-03-31' },
+      { status: 'active', validUntil: '2027-03-31' },
+      Date.parse('2027-04-02T00:00:00.000Z')
+    ),
+    'EXPIRED'
+  );
+  assert.equal(
+    computeIdVerificationStatus(
+      { status: 'suspended', programEndDate: '2027-03-31' },
+      { status: 'active', validUntil: '2027-03-31' },
+      Date.parse('2027-02-15T12:00:00.000Z')
+    ),
+    'SUSPENDED'
+  );
+  assert.equal(
+    computeIdVerificationStatus(
+      { status: 'suspended', programEndDate: '2027-03-31' },
+      { status: 'revoked', validUntil: '2027-03-31' },
+      Date.parse('2027-02-15T12:00:00.000Z')
+    ),
+    'REVOKED'
+  );
+});
+
